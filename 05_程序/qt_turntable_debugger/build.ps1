@@ -1,7 +1,7 @@
 param(
     [string]$QtBin = 'D:\Qt\Qt5.9.9\5.9.9\mingw53_32\bin',
     [string]$MingwBin = 'D:\Qt\Qt5.9.9\Tools\mingw530_32\bin',
-    [string]$PackageDir = 'dist-dual-axis-ui-fixed',
+    [string]$PackageDir = 'dist-rate-diagnostics-20261102',
     [string]$PackageExeName = 'TurntableDebugger.exe',
     [switch]$RunTests,
     [switch]$Package
@@ -55,6 +55,9 @@ if ($Package) {
     if ($LASTEXITCODE -ne 0) { throw 'windeployqt failed' }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'qt.conf') -Destination (Join-Path $dist 'qt.conf')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $dist '使用说明.md')
+    foreach ($guide in @('20261102_速率测试步骤.md','D4_D5_诊断扩展.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot $guide) -Destination (Join-Path $dist $guide)
+    }
     $hex = Join-Path $projectRoot '../转台程序20261028/H743_baseApp/MDK-ARM/H743_baseApp/H743_baseApp.hex'
     if (Test-Path -LiteralPath $hex) {
         $fwDist = Join-Path $dist 'firmware'

@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QQueue>
 #include <QTimer>
+#include <QSaveFile>
 
 class QComboBox; class QDoubleSpinBox; class QCheckBox; class QLabel;
 class QPlainTextEdit; class QPushButton; class QTableWidget; class QSpinBox;
@@ -26,6 +27,14 @@ private:
     void buildUi();
     QWidget *buildControlTab();
     QWidget *buildExtensionTab();
+    QWidget *buildRateTestTab();
+    void refreshRateTest();
+    void ingestParameters(const tt::ActualParameters &data);
+    void captureAction(int operation);
+    bool startCaptureExport(const QString &path);
+    void requestCaptureChunk();
+    void ingestCapture(const tt::CaptureChunk &data);
+    void finishCaptureExport(const QString &error=QString());
     QWidget *buildContractTab();
     QWidget *buildEncoderTab();
     void refreshPorts();
@@ -66,6 +75,13 @@ private:
     QSerialPort m_serial;
     tt::Parser m_parser;
     QTimer m_uiTimer,m_demoTimer,m_txTimer;
+    QTimer m_captureTimer;
+    QSaveFile m_captureFile;
+    bool m_exporting=false;
+    int m_exportAxis=0,m_exportRetries=0;
+    quint32 m_exportId=0;
+    quint16 m_exportNext=0,m_exportTotal=0;
+    tt::CaptureChunk m_exportMetadata;
     QElapsedTimer m_clock;
     QVector<PlotSample> m_samples;
     struct PidValues { double p=.001,i=.02,d=0; };
@@ -78,6 +94,10 @@ private:
         tt::DebugData debugLatest;
         double lastDebug=-1;
         quint64 requiredFeedbackGeneration=0;
+        tt::ActualParameters actual;
+        double lastActual=-1;
+        int rateShape=1;
+        double rateJerk=10;
     };
     std::array<AxisState,3> m_axes;
     int m_selectedAxis=0;
@@ -104,6 +124,9 @@ private:
     QTabBar *m_axisTabs;
     QGroupBox *m_planningGroup;
     QLabel *m_debugLegend,*m_extensionAxis,*m_controlAxisLabel;
+    QLabel *m_actualValues,*m_captureStatus,*m_pidActual;
+    QComboBox *m_rateShape,*m_captureMode;
+    QDoubleSpinBox *m_rateJerk;
     QCheckBox *m_contractConfirmed,*m_mappingConfirmed,*m_pause,*m_hexLog;
     QCheckBox *m_extensions;
     QLabel *m_debugLabel;

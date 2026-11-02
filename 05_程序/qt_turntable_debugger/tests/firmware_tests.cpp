@@ -15,6 +15,7 @@ PosCtrl_Status_t position0;
 FPGA_IO_Enc_t encoders[3];
 float commandedAcceleration,commandedAcceleration0;
 float velocityPid[3][3],positionPid[3][3];
+float rateJerks[3]={10,10,10};uint8_t rateShapes[3]={1,0,0};
 quint32 tick;
 bool fpgaReady;
 VelCtrl_Status_t &velocityFor(uint8_t axis){return axis==0?velocity0:velocity;}
@@ -31,6 +32,11 @@ uint32_t App_Timer1_GetTick(){return tick;}
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t ch){return &encoders[ch];}
 uint32_t FPGA_IO_ENC_Position(uint8_t ch){return encoders[ch].position;}
 uint8_t FPGA_IO_Ready(){return fpgaReady?1u:0u;}
+void VelCtrl_GetConfigAxis(uint8_t a,VelCtrl_Config_t *c){*c={};c->kp=velocityPid[a][0];c->ki=velocityPid[a][1];c->kd=velocityPid[a][2];c->acceleration=a==0?commandedAcceleration0:commandedAcceleration;c->jerk=rateJerks[a];c->shape=rateShapes[a];c->lpf_alpha=.5;c->i_limit=5;}
+void VelCtrl_GetDiagnosticsAxis(uint8_t,VelCtrl_Diagnostics_t *d){*d={};}
+void PosCtrl_GetPidAxis(uint8_t a,float p[3]){for(int i=0;i<3;++i)p[i]=positionPid[a][i];}
+int VelCtrl_SetJerkAxis(uint8_t a,float v){if(velocityFor(a).enabled||v<.001f||v>1.e7f)return -1;rateJerks[a]=v;return 0;}
+int VelCtrl_SetShapeAxis(uint8_t a,uint8_t v){if(velocityFor(a).enabled||v>1)return -1;rateShapes[a]=v;return 0;}
 void VelCtrl_GetStatusAxis(uint8_t a,VelCtrl_Status_t *s){*s=velocityFor(a);}
 void PosCtrl_GetStatusAxis(uint8_t a,PosCtrl_Status_t *s){*s=positionFor(a);}
 int VelCtrl_SetTargetAxis(uint8_t a,float v){velocityFor(a).target_set=v;return 0;}
@@ -60,6 +66,8 @@ class FirmwareTests:public QObject {
     Q_OBJECT
 private slots:
     void init(){rx.clear();tx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;Binary_Init();}
+    void manualCaptureWrapExportAndGuards();
+    void diagnosticsWireValidation();
     void hostToFirmwareControl();
     void corruptAndFragmentedControl();
     void rejectsUnimplementedAxis();
@@ -84,6 +92,47 @@ private slots:
     void axisDebugWirePreservesLegacyPayload();
     void stopCancelsOnlyItsOwnQueuedParameters();
 };
+void FirmwareTests::manualCaptureWrapExportAndGuards(){
+    QString error;deliverAxes(tt::buildFinePid(1,false,.001,.02,0,&error));deliverAxes(tt::buildMotionParameter(1,6,10,&error));
+    deliverAxes(tt::buildCaptureCommand(1,0,0,0,0));
+    // Both PID and motion parameter changes are refused while capturing this axis.
+    deliverAxes(tt::buildFinePid(1,false,.1,.02,0,&error));QVERIFY(qAbs(velocityPid[0][0]-.001f)<1.e-8f);
+    deliverAxes(tt::buildMotionParameter(1,6,100,&error));QCOMPARE(rateJerks[0],10.f);
+    for(tick=1;tick<=2500;++tick){for(auto &e:encoders)++e.sample_seq;encoders[0].position=tick;Binary_AfterControlAxes();}
+    tt::Parser p;tt::ActualParameters params;for(const auto &f:p.feed(tx))if(f.kind==tt::Packet::Actual&&f.actual.axis==0)params=f.actual;
+    QVERIFY(params.captureId!=0);deliverAxes(tt::buildCaptureCommand(1,1,params.captureId));
+    velocity0.enabled=1;tx.clear();deliverAxes(tt::buildCaptureCommand(1,2,params.captureId));
+    for(int n=0;n<20;++n){++tick;Binary_AfterControlAxes();}
+    p.reset(tt::Profile::Document);for(const auto &f:p.feed(tx)){QVERIFY(f.kind!=tt::Packet::Capture);if(f.kind==tt::Packet::Actual&&f.actual.axis==0)QCOMPARE(f.actual.lastError,quint8(11));}
+    velocity0.enabled=0;velocity.enabled=1;tx.clear();deliverAxes(tt::buildCaptureCommand(1,2,params.captureId));
+    for(int n=0;n<20;++n){++tick;Binary_AfterControlAxes();}p.reset(tt::Profile::Document);for(const auto &f:p.feed(tx))QVERIFY(f.kind!=tt::Packet::Capture);
+    velocity.enabled=0;
+    for(int index=0;index<2048;index+=4){
+        tx.clear();deliverAxes(tt::buildCaptureCommand(1,2,params.captureId,quint16(index)));
+        for(int n=0;n<12;++n){++tick;Binary_AfterControlAxes();}
+        p.reset(tt::Profile::Document);bool found=false;
+        for(const auto &f:p.feed(tx))if(f.kind==tt::Packet::Capture){found=true;const auto &c=f.capture;QCOMPARE(c.first,quint16(index));QCOMPARE(c.total,quint16(2048));QCOMPARE(c.trigger,quint16(65535));QCOMPARE(c.oldestTick,quint32(453));
+            for(int n=0;n<c.samples.size();++n){QCOMPARE(c.samples[n].tick,quint32(453+index+n));QCOMPARE(c.samples[n].rawPosition,c.samples[n].tick);}
+            if(index==0){QVERIFY(c.hasParameters);QVERIFY(qAbs(c.parameters[0]-.001)<1.e-8);}}
+        QVERIFY(found);
+    }
+    tx.clear();deliverAxes(tt::buildCaptureCommand(1,2,params.captureId+1));for(int n=0;n<20;++n){++tick;Binary_AfterControlAxes();}
+    p.reset(tt::Profile::Document);for(const auto &f:p.feed(tx))QVERIFY(f.kind!=tt::Packet::Capture);
+}
+void FirmwareTests::diagnosticsWireValidation(){
+    TT_Parameters params={};params.axis=0;params.value[0]=.001f;params.capture_axis=0;uint8_t out[TT_PARAM_SIZE];TT_EncodeParameters(out,&params);
+    const QByteArray frame(reinterpret_cast<char *>(out),sizeof(out));
+    for(int split=0;split<=frame.size();++split){tt::Parser p;auto r=p.feed(frame.left(split));r+=p.feed(frame.mid(split));QCOMPARE(r.size(),1);QCOMPARE(r[0].kind,tt::Packet::Actual);QVERIFY(qAbs(r[0].actual.value[0]-.001)<1.e-8);}
+    TT_CaptureSample samples[4]={};for(int i=0;i<4;++i){samples[i].tick=0xfffffffeu+quint32(i);samples[i].value[1]=float(-i);}
+    uint8_t data[TT_CAPTURE_MAX_FRAME];const unsigned len=TT_EncodeCapture(data,&params,7,0,4,1,samples,4);QCOMPARE(len,unsigned(297));
+    const QByteArray good(reinterpret_cast<char *>(data),int(len));tt::Parser p;QVERIFY(p.feed(good.left(87)).isEmpty());auto r=p.feed(good.mid(87));QCOMPARE(r.size(),1);QCOMPARE(r[0].capture.samples[3].tick,quint32(1));QCOMPARE(r[0].capture.samples[2].value[1],-2.0);
+    // CRC failure and a checked but inconsistent sample count must resynchronize.
+    QByteArray bad=good;bad[20]=char(quint8(bad[20])^1);QByteArray malformed=good;malformed[14]=5;malformed[296]=char(tt::sum(malformed,2,296));
+    p.reset(tt::Profile::Document);r=p.feed(bad+malformed+good);QCOMPARE(r.size(),1);QVERIFY(p.stats().badChecksums>0);
+    TT_Parser device;TT_ParserInit(&device);TT_Event e;int count=0;auto cmd=tt::buildCaptureCommand(3,2,0x12345678,1020,0);
+    for(char b:cmd)count+=TT_Feed(&device,uint8_t(b),&e);QCOMPARE(count,1);QCOMPARE(e.capture_id,uint32_t(0x12345678));QCOMPARE(e.capture_index,uint16_t(1020));QCOMPARE(e.axis,uint8_t(3));
+    QVERIFY(tt::buildMotionParameter(1,7,.5,nullptr).isEmpty());QVERIFY(!tt::buildMotionParameter(1,7,0,nullptr).isEmpty());QVERIFY(tt::buildCaptureCommand(2,0).isEmpty());
+}
 void FirmwareTests::hostToFirmwareControl(){QString error;std::array<tt::AxisCommand,3>a;a[2].opcode=0x69;a[2].p1=-10;a[2].p2=20;
     const auto b=tt::buildControl(a,fixedContract(),&error);TT_Parser parser;TT_ParserInit(&parser);TT_Event event;int n=0;for(char c:b)n+=TT_Feed(&parser,quint8(c),&event);
     QCOMPARE(n,1);QCOMPARE(event.command[2].p1,-10.f);QCOMPARE(event.command[2].p2,20.f);

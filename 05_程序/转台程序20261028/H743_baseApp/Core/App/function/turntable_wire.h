@@ -19,6 +19,7 @@ typedef struct {
     uint8_t kind, axis, selector, enabled, rate;
     TT_AxisCommand command[3];
     float value, pid[3];
+    uint32_t capture_id;uint16_t capture_index;uint8_t capture_mode;
 } TT_Event;
 typedef struct {
     uint8_t data[128]; uint16_t size;
@@ -36,6 +37,28 @@ typedef struct {
     uint8_t last_error,rejected_low_byte;
     uint16_t encoder_status,encoder_errors,sample_sequence;
 } TT_Debug;
+#define TT_PARAM_SIZE 88u
+#define TT_CAPTURE_CAPACITY 2048u
+#define TT_CAPTURE_RECORD_SIZE 52u
+#define TT_CAPTURE_CHUNK_RECORDS 4u
+#define TT_CAPTURE_MAX_FRAME 297u
+typedef struct {
+    uint32_t tick,revision,capture_id;
+    float value[14];
+    uint16_t capture_count;
+    uint8_t axis,shape,capture_state,capture_axis,last_error,enabled;
+} TT_Parameters;
+typedef struct {
+    uint32_t tick,raw_position;
+    uint16_t sample_seq,flags;
+    /* command,raw_velocity,filtered_velocity,P,I_candidate,D,unclamped,output,command_acceleration,target_set */
+    float value[10];
+} TT_CaptureSample;
+typedef char TT_CaptureSampleSizeCheck[sizeof(TT_CaptureSample)==TT_CAPTURE_RECORD_SIZE?1:-1];
+void TT_EncodeParameters(uint8_t out[TT_PARAM_SIZE],const TT_Parameters *p);
+unsigned TT_EncodeCapture(uint8_t out[TT_CAPTURE_MAX_FRAME],const TT_Parameters *params,
+    uint32_t capture_id,uint16_t first,uint16_t total,uint16_t trigger,
+    const TT_CaptureSample *records,uint8_t count);
 void TT_ParserInit(TT_Parser *p);
 /* 每字节增量处理；返回1表示产生一条经校验的事件；0表示尚无完整事件。 */
 int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *event);

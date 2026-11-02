@@ -21,7 +21,7 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
         if(p->size<2)return 0;
         if(p->data[0]!=0xa5||p->data[1]!=0xa5){drop(p);continue;}
         if(p->size<3)return 0;
-        id=p->data[2];length=opcode(id)?32u:(id==0xc6||id==0xd1||id==0xd3?24u:(id==0xd2?12u:(id==0xc1?20u:0u)));
+        id=p->data[2];length=opcode(id)?32u:(id==0xc6||id==0xd1||id==0xd3?24u:((id==0xd2||id==0xd4)?12u:((id==0xc1||id==0xd5)?20u:0u)));
         if(!length){drop(p);continue;}
         if(p->size<length)return 0;
         if(id==0xc1){uint8_t x=0;for(i=2;i<=16;++i)x^=p->data[i];
@@ -36,6 +36,12 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
             if(id==0xc6||id==0xd3){e->axis=p->data[6];e->selector=p->data[7];for(i=0;i<3;++i)e->pid[i]=id==0xc6?(float)((double)TT_ReadBE32(p->data+8+i*4)/100.0):read_float(p->data+8+i*4);}
             else if(id==0xd1){e->axis=p->data[6];e->selector=p->data[7];e->value=read_float(p->data+8);if(!isfinite(e->value)){drop(p);continue;}}
             else if(id==0xd2){e->enabled=p->data[6];e->rate=p->data[7];}
+            else if(id==0xd4){e->axis=p->data[6];e->selector=p->data[7];}
+            else if(id==0xd5){e->axis=p->data[6];e->selector=p->data[7];
+                e->capture_id=(uint32_t)p->data[8]|((uint32_t)p->data[9]<<8)|((uint32_t)p->data[10]<<16)|((uint32_t)p->data[11]<<24);
+                e->capture_index=(uint16_t)(p->data[12]|((uint16_t)p->data[13]<<8));e->capture_mode=p->data[14];
+                if(p->data[15]||p->data[16]||p->data[17]||p->data[18]){drop(p);continue;}
+            }
             /* C1只识别并计数，由应用层明确拒绝运行期重配置。 */
         }
         p->size=(uint16_t)(p->size-length);if(p->size)memmove(p->data,p->data+length,p->size);++p->valid;return 1;
@@ -58,4 +64,26 @@ void TT_EncodeDebug(uint8_t out[TT_DEBUG_SIZE],const TT_Debug *d){unsigned i;mem
 void TT_EncodeDebugAxis(uint8_t out[TT_DEBUG_AXIS_SIZE],const TT_Debug *d,uint8_t axis){
     TT_EncodeDebug(out,d);out[3]=3;put_le16(out+4,TT_DEBUG_AXIS_SIZE);out[87]=axis;
     out[88]=sum(out,2,88);
+}
+
+void TT_EncodeParameters(uint8_t out[TT_PARAM_SIZE],const TT_Parameters *p){
+    unsigned i;memset(out,0,TT_PARAM_SIZE);out[0]=out[1]=0xa5;out[2]=0xd4;out[3]=2;put_le16(out+4,TT_PARAM_SIZE);
+    out[6]=p->axis;put_le32(out+8,p->tick);put_le32(out+12,p->revision);
+    for(i=0;i<14;++i)put_float(out+16+i*4,p->value[i]);
+    out[72]=p->shape;out[73]=p->capture_state;put_le16(out+74,p->capture_count);put_le32(out+76,p->capture_id);
+    put_le16(out+80,TT_CAPTURE_CAPACITY);put_le16(out+82,1000);out[85]=p->capture_axis;out[86]=p->last_error;
+    out[84]=p->enabled;out[87]=sum(out,2,87);
+}
+unsigned TT_EncodeCapture(uint8_t out[TT_CAPTURE_MAX_FRAME],const TT_Parameters *p,
+    uint32_t id,uint16_t first,uint16_t total,uint16_t trigger,const TT_CaptureSample *records,uint8_t count){
+    unsigned i,j,offset=first==0?88u:32u,length=offset+count*TT_CAPTURE_RECORD_SIZE+1u;
+    if(!count||count>TT_CAPTURE_CHUNK_RECORDS||length>TT_CAPTURE_MAX_FRAME)return 0;
+    memset(out,0,length);out[0]=out[1]=0xa5;out[2]=0xd5;out[3]=2;put_le16(out+4,(uint16_t)length);
+    out[6]=p->axis;out[7]=3;put_le32(out+8,id);put_le16(out+12,first);out[14]=count;out[15]=(uint8_t)((first==0?1u:0u)|(p->shape?2u:0u));
+    put_le16(out+16,total);put_le16(out+18,1);put_le32(out+20,p->revision);put_le16(out+24,trigger);put_le32(out+28,records[0].tick-first);
+    if(first==0){for(j=0;j<14;++j)put_float(out+32+j*4,p->value[j]);}
+    for(i=0;i<count;++i){const TT_CaptureSample *r=&records[i];unsigned b=offset+i*TT_CAPTURE_RECORD_SIZE;
+        put_le32(out+b,r->tick);put_le32(out+b+4,r->raw_position);put_le16(out+b+8,r->sample_seq);put_le16(out+b+10,r->flags);
+        for(j=0;j<10;++j)put_float(out+b+12+j*4,r->value[j]);}
+    out[length-1]=sum(out,2,length-1);return length;
 }

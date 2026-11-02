@@ -78,14 +78,47 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 const quint16 length=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
                 if((version==1&&length==72)||(version==2&&length==88)||(version==3&&length==89))size=int(length);
             }
+            if(type==0xd4||type==0xd5){
+                if(m_buffer.size()<6)break;
+                const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
+                if(quint8(m_buffer.at(3))==2&&((type==0xd4&&n==88)||(type==0xd5&&n>=85&&n<=297)))size=n;
+            }
             if(size==0) { discard(1); continue; }
             if(m_buffer.size()<size) break;
             const QByteArray raw=m_buffer.left(size);
-            if(sum(raw,type==0xd0?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
+            if(sum(raw,(type==0xd0||type==0xd4||type==0xd5)?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
             // 数据反馈第4字节为保留0，拒绝碰巧校验相等的未知帧。
-            if(type!=0xba && type!=0xd0 && raw.at(3)!=0) { discard(1); continue; }
+            if(type!=0xba && type!=0xd0 && type!=0xd4 && type!=0xd5 && raw.at(3)!=0) { discard(1); continue; }
             Packet p; p.raw=raw;
-            if(type==0xd0) {
+            if(type==0xd4||type==0xd5){
+                auto u32=[&](int o){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+o));};
+                auto u16=[&](int o){return qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+o));};
+                auto f32=[&](int o){quint32 u=u32(o);float f;std::memcpy(&f,&u,4);return double(f);};
+                bool valid=quint8(raw[6])==0||quint8(raw[6])==2;
+                if(type==0xd4){
+                    auto &d=p.actual;d.axis=quint8(raw[6]);d.tick=u32(8);d.revision=u32(12);
+                    for(int i=0;i<14;++i){d.value[i]=f32(16+i*4);valid=valid&&std::isfinite(d.value[i]);}
+                    d.shape=quint8(raw[72]);d.captureState=quint8(raw[73]);d.captureCount=u16(74);d.captureId=u32(76);
+                    d.capacity=u16(80);d.sampleHz=u16(82);d.enabled=quint8(raw[84]);d.captureAxis=quint8(raw[85]);d.lastError=quint8(raw[86]);
+                    valid=valid&&raw[7]==0&&d.shape<=1&&d.captureState<=3&&d.captureCount<=2048&&d.capacity==2048&&d.sampleHz==1000&&d.enabled<=1&&(d.captureAxis==0||d.captureAxis==2||d.captureAxis==255);
+                    p.kind=Packet::Actual;
+                }else{
+                    auto &d=p.capture;d.axis=quint8(raw[6]);d.id=u32(8);d.first=u16(12);int count=quint8(raw[14]);
+                    d.hasParameters=(quint8(raw[15])&1)!=0;d.shape=(quint8(raw[15])>>1)&1;
+                    d.total=u16(16);d.period=u16(18);d.revision=u32(20);d.trigger=u16(24);d.oldestTick=u32(28);
+                    int offset=d.hasParameters?88:32;
+                    valid=valid&&raw[7]==3&&d.id!=0&&count>=1&&count<=4&&d.total>=1&&d.total<=2048&&d.first+count<=d.total&&d.period==1&&
+                        (d.trigger==65535||d.trigger<d.total)&&d.hasParameters==(d.first==0)&&quint8(raw[15])<=3&&raw[26]==0&&raw[27]==0&&size==offset+52*count+1;
+                    if(!valid){discard(1);continue;}
+                    if(d.hasParameters)for(int i=0;i<14;++i){d.parameters[i]=f32(32+i*4);valid=valid&&std::isfinite(d.parameters[i]);}
+                    for(int i=0;i<count;++i){int b=offset+i*52;CaptureSample r;r.tick=u32(b);r.rawPosition=u32(b+4);r.sequence=u16(b+8);r.flags=u16(b+10);
+                        valid=valid&&r.tick==quint32(d.oldestTick+d.first+i)&&r.rawPosition<33554432u;
+                        for(int j=0;j<10;++j){r.value[j]=f32(b+12+j*4);valid=valid&&std::isfinite(r.value[j]);}d.samples.append(r);}
+                    p.kind=Packet::Capture;
+                }
+                if(!valid){discard(1);continue;}
+                ++m_stats.parameterFrames;
+            }else if(type==0xd0) {
                 auto read32=[&](int offset){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+offset));};
                 auto read16=[&](int offset){return qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+offset));};
                 auto readFloat=[&](int offset){quint32 u=read32(offset);float f;std::memcpy(&f,&u,4);return double(f);};
@@ -197,6 +230,15 @@ QByteArray legacyPid(bool pos,double p,double i,double d,QString *error) {
     return QByteArray(pos?"$set,PIDP,":"$set,PIDV,")+QByteArray::number(p,'f',6)+","+
         QByteArray::number(i,'f',6)+","+QByteArray::number(d,'f',6)+"\n";
 }
+QByteArray buildParameterQuery(int axis){
+    if(axis!=1&&axis!=3)return {};QByteArray b(12,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd4);b[3]=1;b[4]=12;b[6]=char(axis);b[11]=char(sum(b,2,11));return b;
+}
+QByteArray buildCaptureCommand(int axis,int op,quint32 id,quint16 index,int mode){
+    if((axis!=1&&axis!=3)||op<0||op>3||mode<0||mode>1||index>=2048)return {};
+    QByteArray b(20,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd5);b[3]=1;b[4]=20;b[6]=char(axis);b[7]=char(op);
+    qToLittleEndian<quint32>(id,reinterpret_cast<uchar *>(b.data()+8));qToLittleEndian<quint16>(index,reinterpret_cast<uchar *>(b.data()+12));
+    b[14]=char(mode);b[19]=char(sum(b,2,19));return b;
+}
 QString statusText(quint8 s) {
     const QStringList modes={QStringLiteral("位置"),QStringLiteral("速率"),QStringLiteral("摇摆"),QStringLiteral("阶跃"),
         QStringLiteral("仿真"),QStringLiteral("位置方波"),QStringLiteral("位置三角波"),QStringLiteral("速率梯形波"),QStringLiteral("找零"),QStringLiteral("停车")};
@@ -225,8 +267,8 @@ QByteArray buildFinePid(int axis,bool pos,double p,double i,double d,QString *er
     const double v[3]={p,i,d};for(int n=0;n<3;++n){float f=float(v[n]);quint32 u;std::memcpy(&u,&f,4);qToLittleEndian<quint32>(u,reinterpret_cast<uchar *>(b.data()+8+n*4));}b[23]=char(sum(b,2,23));return b;
 }
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error){
-    if(error)error->clear();double high=parameter==1?2000:(parameter==4?10000000:100000);
-    if(axis<1||axis>3||parameter<1||parameter>5||!std::isfinite(value)||value<.001||value>high){if(error)*error=QStringLiteral("D1运动参数越界");return {};}
+    if(error)error->clear();double high=parameter==1?2000:((parameter==4||parameter==6)?10000000:100000);
+    if(axis<1||axis>3||parameter<1||parameter>7||!std::isfinite(value)||(parameter==7?(value!=0&&value!=1):(value<.001||value>high))){if(error)*error=QStringLiteral("D1运动参数越界");return {};}
     QByteArray b(24,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd1);b[3]=1;b[4]=24;b[6]=char(axis);b[7]=char(parameter);
     float f=float(value);quint32 u;std::memcpy(&u,&f,4);qToLittleEndian<quint32>(u,reinterpret_cast<uchar *>(b.data()+8));b[23]=char(sum(b,2,23));return b;
 }

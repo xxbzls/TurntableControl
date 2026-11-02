@@ -672,3 +672,8 @@ void PosCtrl_ResetPosStat(void)
     PosCtrl_ResetPosStatAxis(2u);
 }
 
+
+void PosCtrl_GetPidAxis(uint8_t axis,float pid[3]){
+    PosCtrl_State_t *s=pos_state(axis);if(!pid)return;pid[0]=pid[1]=pid[2]=0;
+    if(s){pid[0]=s->kp;pid[1]=s->ki;pid[2]=s->kd;}
+}

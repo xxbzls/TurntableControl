@@ -39,8 +39,29 @@ struct Telemetry {
     double speedCommand = 0;
     double positionTarget = 0;
 };
+struct ActualParameters {
+    quint8 axis=0,shape=0,captureState=0,captureAxis=255,lastError=0,enabled=0;
+    quint32 tick=0,revision=0,captureId=0;
+    quint16 captureCount=0,capacity=0,sampleHz=0;
+    std::array<double,14> value{};
+};
+struct CaptureSample {
+    quint32 tick=0,rawPosition=0;
+    quint16 sequence=0,flags=0;
+    std::array<double,10> value{};
+};
+struct CaptureChunk {
+    quint8 axis=0,shape=0;
+    quint32 id=0,revision=0,oldestTick=0;
+    quint16 first=0,total=0,period=0,trigger=65535;
+    bool hasParameters=false;
+    std::array<double,14> parameters{};
+    QVector<CaptureSample> samples;
+};
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture } kind = Text;
+    ActualParameters actual;
+    CaptureChunk capture;
     Telemetry telemetry;
     DebugData debug;
     QByteArray raw;
@@ -77,6 +98,8 @@ QByteArray buildPid(int axis,bool positionLoop,double p,double i,double d,QStrin
 QByteArray buildFinePid(int axis,bool positionLoop,double p,double i,double d,QString *error);
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error);
 QByteArray buildDebugSwitch(bool enabled,int rate);
+QByteArray buildParameterQuery(int axis);
+QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=1);
 QString statusText(quint8 status);
 double wrap180(double angle);
 // 仅用于离线演示和测试；不打开串口、不触发硬件。

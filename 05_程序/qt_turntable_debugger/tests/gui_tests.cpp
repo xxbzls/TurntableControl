@@ -15,6 +15,9 @@
 class GuiTests:public QObject {
     Q_OBJECT
 private slots:
+    void actualPidReadbackAndAxisIsolation();
+    void captureCsvAtomicExportAndSessionValidation();
+    void captureArmOnlySendsDiagnosticRequest();
     void startsDisconnected();
     void ambiguousBinaryBlocked();
     void unsupportedContractsArePreviewOnly();
@@ -41,6 +44,31 @@ private slots:
     void allAxisStopCancelsBothAxesWork();
     void prioritySafetyPreservesPendingFrameBoundaries();
 };
+void GuiTests::actualPidReadbackAndAxisIsolation(){
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();const double pending=w.m_p->value();
+    tt::ActualParameters d;d.axis=0;d.value[0]=.125;d.value[1]=.02;d.shape=1;d.revision=37;w.ingestParameters(d);
+    QCOMPARE(w.m_p->value(),pending);QVERIFY(w.m_actualValues->text().contains("0.125000"));QVERIFY(w.m_actualValues->text().contains("37"));
+    w.m_axis->setCurrentIndex(2);QVERIFY(w.m_actualValues->text().contains(QStringLiteral("尚未收到")));QCOMPARE(w.m_rateShape->currentIndex(),0);
+    d.axis=2;d.value[0]=.005;d.revision=9;w.ingestParameters(d);QVERIFY(w.m_actualValues->text().contains("0.005000"));
+    w.m_axis->setCurrentIndex(0);QVERIFY(w.m_actualValues->text().contains("0.125000"));QCOMPARE(w.m_rateShape->currentIndex(),1);
+    w.m_axes[0].lastActual=-3;w.refreshRateTest();QVERIFY(w.m_actualValues->text().contains(QStringLiteral("尚未收到")));
+}
+void GuiTests::captureCsvAtomicExportAndSessionValidation(){
+    MainWindow w;QTemporaryDir dir;QVERIFY(dir.isValid());const QString path=dir.path()+"/capture.csv";
+    auto prepare=[&]{w.m_captureFile.setFileName(path);QVERIFY(w.m_captureFile.open(QIODevice::WriteOnly));w.m_exporting=true;w.m_exportAxis=0;w.m_exportId=7;w.m_exportNext=0;w.m_exportTotal=4;};
+    prepare();tt::CaptureChunk c;c.axis=0;c.id=8;c.total=4;c.hasParameters=true;c.parameters[0]=.001;c.samples.resize(4);
+    w.ingestCapture(c);QVERIFY(w.m_exporting);QCOMPARE(w.m_exportNext,quint16(0));QVERIFY(!QFile::exists(path));
+    c.id=7;c.revision=12;c.samples[0].value[1]=3.125;c.trigger=1;c.shape=1;
+    w.ingestCapture(c);QVERIFY(!w.m_exporting);QVERIFY(QFile::exists(path));QFile f(path);QVERIFY(f.open(QIODevice::ReadOnly));auto bytes=f.readAll();f.close();QVERIFY(bytes.contains("3.125"));QVERIFY(bytes.contains("0.001"));QCOMPARE(bytes.count('\n'),4);
+    // A cancelled/invalid transfer must preserve the previous completed CSV.
+    prepare();c.first=1;w.ingestCapture(c);QVERIFY(!w.m_exporting);QVERIFY(f.open(QIODevice::ReadOnly));QCOMPARE(f.readAll(),bytes);f.close();
+    prepare();w.m_exportRetries=3;QMetaObject::invokeMethod(&w.m_captureTimer,"timeout",Qt::DirectConnection);QVERIFY(!w.m_exporting);QVERIFY(f.open(QIODevice::ReadOnly));QCOMPARE(f.readAll(),bytes);
+}
+void GuiTests::captureArmOnlySendsDiagnosticRequest(){
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();tt::ActualParameters d;d.axis=0;w.ingestParameters(d);
+    w.captureAction(0);const auto log=w.m_log->toPlainText();QVERIFY(log.contains("A5 A5 D5 01 14 00 01 00"));QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+    w.m_exporting=true;w.sendBinaryAction(0x64,0,0,QStringLiteral("test"));QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("导出中")));w.m_exporting=false;
+}
 void GuiTests::startsDisconnected(){MainWindow w;QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.profile(),tt::Profile::Document);
     QCOMPARE(w.m_axis->currentIndex(),0);QCOMPARE(w.m_axisTabs->currentIndex(),0);QVERIFY(w.m_axisTabs->isEnabled());
     for(auto *value:{w.m_vel,w.m_velAcc,w.m_vmax,w.m_acc,w.m_dec,w.m_jerk})QCOMPARE(value->value(),10.0);

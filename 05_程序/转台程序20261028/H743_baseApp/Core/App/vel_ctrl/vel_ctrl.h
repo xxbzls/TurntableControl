@@ -83,4 +83,19 @@ int VelCtrl_SetPidAxis(uint8_t axis, float kp, float ki, float kd);
 int VelCtrl_EnableAxis(uint8_t axis, uint8_t en);
 void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st);
 
+#define VEL_CTRL_DEF_JERK_DPS3 10.0f
+/* Shape=0 legacy linear; shape=1 jerk limited. CH0 defaults 1, CH2 defaults 0. */
+typedef struct {
+    float kp,ki,kd,acceleration,jerk,lpf_alpha,i_limit;
+    uint8_t shape,enable_pending;
+} VelCtrl_Config_t;
+typedef struct {
+    float raw_velocity,p_term,i_candidate,d_term,unclamped,command_acceleration;
+    uint16_t sample_delta;
+} VelCtrl_Diagnostics_t;
+void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg);
+void VelCtrl_GetDiagnosticsAxis(uint8_t axis,VelCtrl_Diagnostics_t *diag);
+int VelCtrl_SetJerkAxis(uint8_t axis,float jerk);
+int VelCtrl_SetShapeAxis(uint8_t axis,uint8_t shape);
+
 #endif /* __VEL_CTRL_H__ */

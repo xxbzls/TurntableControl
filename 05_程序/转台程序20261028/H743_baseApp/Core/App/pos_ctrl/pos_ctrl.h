@@ -113,4 +113,6 @@ void PosCtrl_GetStatusAxis(uint8_t axis, PosCtrl_Status_t *st);
 void PosCtrl_GetPosStatAxis(uint8_t axis, PosCtrl_PosStat_t *st);
 void PosCtrl_ResetPosStatAxis(uint8_t axis);
 
+void PosCtrl_GetPidAxis(uint8_t axis,float pid[3]);
+
 #endif /* __POS_CTRL_H__ */

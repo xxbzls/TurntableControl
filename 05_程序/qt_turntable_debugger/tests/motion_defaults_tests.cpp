@@ -128,7 +128,52 @@ private slots:
         uartRx.clear();uartTx.clear();appTick=0;velocityMode=1;
         enablePin=enablePin0=GPIO_PIN_RESET;invalidHardwareWrite=false;
         std::memset(dacCodes,0,sizeof(dacCodes));std::memset(dacWrites,0,sizeof(dacWrites));
-        VelCtrl_InitAxis(0);PosCtrl_InitAxis(0);VelCtrl_Init();PosCtrl_Init();Binary_Init();
+        VelCtrl_InitAxis(0);VelCtrl_SetShapeAxis(0,0);PosCtrl_InitAxis(0);VelCtrl_Init();PosCtrl_Init();Binary_Init();
+    }
+    void rateProfileDefaultsAndValidation(){
+        VelCtrl_InitAxis(0);VelCtrl_Config_t a,b;VelCtrl_GetConfigAxis(0,&a);VelCtrl_GetConfigAxis(2,&b);
+        QCOMPARE(a.shape,uint8_t(1));QCOMPARE(b.shape,uint8_t(0));QCOMPARE(a.jerk,10.f);QCOMPARE(a.kp,.001f);QCOMPARE(a.ki,.02f);QCOMPARE(a.kd,0.f);
+        QCOMPARE(VelCtrl_SetJerkAxis(0,0),-1);QCOMPARE(VelCtrl_SetJerkAxis(0,std::numeric_limits<float>::infinity()),-1);QCOMPARE(VelCtrl_SetShapeAxis(0,2),-1);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);QCOMPARE(VelCtrl_SetShapeAxis(0,0),-1);QCOMPARE(VelCtrl_SetJerkAxis(0,20),-1);
+        tickBoth();tickBoth();QCOMPARE(VelCtrl_SetShapeAxis(0,0),-1);
+    }
+    void rateSCurveAccelerationJerkReverseAndRetarget(){
+        VelCtrl_SetShapeAxis(0,1);VelCtrl_SetTargetAxis(0,3);VelCtrl_EnableAxis(0,1);tickBoth();tickBoth();
+        CommandTrace trace;trace.append(axisStatus(0).target_ramp);
+        for(int n=0;n<2200;++n){tickBoth();trace.append(axisStatus(0).target_ramp);}
+        QVERIFY(trace.bounded(10,10,10));QCOMPARE(axisStatus(0).target_ramp,3.f);
+        VelCtrl_Diagnostics_t d;VelCtrl_GetDiagnosticsAxis(0,&d);QVERIFY(std::abs(d.command_acceleration)<.0001f);
+        // Reversal and a second retarget while accelerating must also respect jerk.
+        VelCtrl_SetTargetAxis(0,-3);
+        for(int n=0;n<2800;++n){if(n==300)VelCtrl_SetTargetAxis(0,1);tickBoth();trace.append(axisStatus(0).target_ramp);}
+        QVERIFY(trace.bounded(10,10,10));QCOMPARE(axisStatus(0).target_ramp,1.f);
+        VelCtrl_EnableAxis(0,0);QCOMPARE(axisStatus(0).target_ramp,0.f);QCOMPARE(enablePin0,GPIO_PIN_RESET);tickBoth();QCOMPARE(dacCodes[0],uint16_t(32767));
+        QCOMPARE(axisStatus(2).enabled,uint8_t(0));
+    }
+    void actualParametersAndAutomaticCaptureEndToEnd(){
+        VelCtrl_SetShapeAxis(0,1);VelCtrl_SetPidAxis(0,.001f,.02f,0);
+        receiveControl(tt::buildCaptureCommand(1,0));axesFunctionCycle();
+        std::array<tt::AxisCommand,3> a;a[0].opcode=0x64;receiveControl(axesControlFrame(a));axesFunctionCycle();axesFunctionCycle();
+        a[0]={0x69,3,10};receiveControl(axesControlFrame(a));
+        for(int n=0;n<2300;++n)axesFunctionCycle();
+        receiveControl(tt::buildParameterQuery(1));for(int n=0;n<20;++n)axesFunctionCycle();
+        tt::Parser parser;tt::ActualParameters params;bool got=false;
+        for(const auto &p:parser.feed(uartTx))if(p.kind==tt::Packet::Actual&&p.actual.axis==0){params=p.actual;got=true;}
+        QVERIFY(got);QCOMPARE(params.captureState,quint8(3));QCOMPARE(params.captureCount,quint16(2048));QCOMPARE(params.shape,quint8(1));QVERIFY(qAbs(params.value[0]-.001)<1.e-8);
+        a[0].opcode=0x62;receiveControl(axesControlFrame(a));axesFunctionCycle();uartTx.clear();
+        receiveControl(tt::buildCaptureCommand(1,2,params.captureId));for(int n=0;n<20;++n)axesFunctionCycle();
+        parser.reset(tt::Profile::Document);tt::CaptureChunk chunk;got=false;
+        for(const auto &p:parser.feed(uartTx))if(p.kind==tt::Packet::Capture){chunk=p.capture;got=true;}
+        QVERIFY(got);QCOMPARE(chunk.total,quint16(2048));QCOMPARE(chunk.samples.size(),4);QVERIFY(chunk.hasParameters);QVERIFY(chunk.trigger<2048);QCOMPARE(chunk.revision,params.revision);
+        QVERIFY(qAbs(chunk.parameters[0]-.001)<1.e-8);QCOMPARE(chunk.parameters[7],10.0);QCOMPARE(chunk.shape,quint8(1));
+        // A frozen capture remains immutable even if live PID changes afterwards.
+        QString error;receiveControl(tt::buildFinePid(1,false,.1,.02,0,&error));axesFunctionCycle();uartTx.clear();
+        receiveControl(tt::buildCaptureCommand(1,2,params.captureId));for(int n=0;n<20;++n)axesFunctionCycle();
+        parser.reset(tt::Profile::Document);got=false;for(const auto &p:parser.feed(uartTx))if(p.kind==tt::Packet::Capture){got=true;QVERIFY(qAbs(p.capture.parameters[0]-.001)<1.e-8);QCOMPARE(p.capture.oldestTick,chunk.oldestTick);}
+        QVERIFY(got);
+        uartTx.clear();VelCtrl_EnableAxis(0,1);receiveControl(tt::buildCaptureCommand(1,2,params.captureId));axesFunctionCycle();VelCtrl_EnableAxis(0,0);
+        for(int n=0;n<20;++n)axesFunctionCycle();parser.reset(tt::Profile::Document);
+        for(const auto &p:parser.feed(uartTx))QVERIFY(p.kind!=tt::Packet::Capture);
     }
     void cleanup(){QVERIFY2(!invalidHardwareWrite,"Controller wrote an unexpected GPIO or DAC channel");}
     void startupRemainsDisabled(){const auto s=status();QCOMPARE(s.enabled,uint8_t(0));QCOMPARE(s.target_set,0.f);QCOMPARE(s.target_ramp,0.f);QCOMPARE(enablePin,GPIO_PIN_RESET);}

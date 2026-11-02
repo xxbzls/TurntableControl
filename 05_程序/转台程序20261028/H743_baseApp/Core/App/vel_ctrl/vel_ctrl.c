@@ -19,7 +19,10 @@
 typedef struct {
     float kp, ki, kd;
     float target_set, target_ramp;
-    float target_acceleration;
+    float target_acceleration,jerk;
+    double ramp_velocity,ramp_acceleration;
+    uint8_t shape;
+    VelCtrl_Diagnostics_t diag;
     float i, err_last, out_v;
     uint8_t enabled, en_pending, watchdog;
     float i_limit;
@@ -79,6 +82,8 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     s->i = 0.0f;
     s->err_last = 0.0f;
     s->target_ramp = 0.0f;
+    s->ramp_velocity = s->ramp_acceleration = 0.0;
+    memset(&s->diag,0,sizeof(s->diag));
     s->out_v = 0.0f;
     vel_write_enable(axis, 0u);
 }
@@ -96,6 +101,8 @@ void VelCtrl_InitAxis(uint8_t axis)
     s->wd_seq_now = 0u;
     s->target_set = 0.0f;
     s->target_acceleration = VEL_CTRL_DEF_ACC_DPS2;
+    s->jerk = VEL_CTRL_DEF_JERK_DPS3;
+    s->shape = axis==0u?1u:0u;
     s->kp = VEL_CTRL_DEF_KP;
     s->ki = VEL_CTRL_DEF_KI;
     s->kd = VEL_CTRL_DEF_KD;
@@ -109,9 +116,11 @@ void VelCtrl_InitAxis(uint8_t axis)
 static void vel_measure(VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
 {
     uint16_t dseq = (uint16_t)(e->sample_seq - s->last_seq);
+    s->diag.sample_delta=dseq;
 
     if (s->vel_first != 0u) {
         s->vel_first = 0u;
+        s->diag.sample_delta=0;
         s->last_seq = e->sample_seq;
         s->last_pos = e->position;
         s->vel_filt = 0.0f;
@@ -129,12 +138,63 @@ static void vel_measure(VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
             d -= (int32_t)VEL_CTRL_ENC_MODULO;
         }
         v = (float)d * (360.0f / (float)VEL_CTRL_ENC_MODULO) * (1000.0f / (float)dseq);
+        s->diag.raw_velocity=v;
         s->vel_filt += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_filt);
     }
     /* dseq>20：停采/重配置后的无效时间基准，仅重建基准不出速度 */
     s->last_seq = e->sample_seq;
     s->last_pos = e->position;
 }
+
+static double vel_command_acc_bound(double distance, double jerk)
+{
+    double da = jerk * 0.001;
+    double n;
+    if (distance <= 0.0) return 0.0;
+    n = floor(sqrt(0.25 + 2.0 * distance / (da * 0.001)) - 0.5);
+    return distance / ((n + 1.0) * 0.001) + 0.5 * n * da;
+}
+
+/* 反向先平滑停到0且收尽加速度，再向新方向加速。在线降低上限或
+ * 请求突变时，旧加速度必须按jerk收回，允许物理上必要的暂时超限；
+ * 固定上限的制动包络同时约束两侧，避免追踪请求变化造成额外超速。 */
+static double vel_command_step(VelCtrl_State_t *s, double requested, float vmax, float acc,
+                               float dec, float jerk)
+{
+    double delta, target_acc, limit, bound;
+    double da = (double)jerk * 0.001;
+    double next;
+
+    if (s->ramp_velocity * requested < 0.0 ||
+        (s->ramp_velocity == 0.0 && s->ramp_acceleration != 0.0)) {
+        requested = 0.0;
+    }
+    delta = requested - s->ramp_velocity;
+    /* 同向增速用PACC；减速及反向制动用PDEC。 */
+    limit = (s->ramp_velocity * requested >= 0.0 &&
+             fabs(requested) > fabs(s->ramp_velocity)) ? acc : dec;
+    target_acc = vel_command_acc_bound(fabs(delta), jerk);
+    if (target_acc > limit) target_acc = limit;
+    if (delta < 0.0) target_acc = -target_acc;
+
+    bound = vel_command_acc_bound((double)vmax - s->ramp_velocity, jerk);
+    if (target_acc > bound) target_acc = bound;
+    bound = -vel_command_acc_bound((double)vmax + s->ramp_velocity, jerk);
+    if (target_acc < bound) target_acc = bound;
+
+    if (target_acc > s->ramp_acceleration + da) target_acc = s->ramp_acceleration + da;
+    if (target_acc < s->ramp_acceleration - da) target_acc = s->ramp_acceleration - da;
+    next = s->ramp_velocity + target_acc * 0.001;
+    /* 仅清除积分舍入；加速度仍由本拍实际速度增量计算，不提前清零。 */
+    if (fabs(next - requested) < 1.0e-13 && fabs(target_acc) <= da &&
+        fabs((requested - s->ramp_velocity) / 0.001 - s->ramp_acceleration) <= da * 1.000001) {
+        next = requested;
+        target_acc = (next - s->ramp_velocity) / 0.001;
+    }
+    s->ramp_acceleration = target_acc;
+    return next;
+}
+
 
 void VelCtrl_1msIsrAxis(uint8_t axis)
 {
@@ -180,6 +240,8 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
          * 对应轴DAC每拍仅由pos_ctrl一个写者——消除双写竞态（1ms刷新边界
          * 偶尔落在两写之间时，陈旧/饱和的内环输出会泄漏到真实输出） */
         s->target_ramp = 0.0f;
+        s->ramp_velocity=s->ramp_acceleration=0;
+        s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=0;
         s->i = 0.0f;
         s->err_last = 0.0f;
         s->out_v = 0.0f;
@@ -188,7 +250,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
 
     if (s->enabled != 0u) {
         /* 速度模式目标斜坡：每ms变化量=设置的加速度(°/s²)×0.001s。 */
-        if (s->target_ramp < s->target_set) {
+        const float previous_command=s->target_ramp;
+        if(s->shape){
+            s->ramp_velocity=vel_command_step(s,s->target_set,VEL_CTRL_TARGET_LIMIT,
+                s->target_acceleration,s->target_acceleration,s->jerk);
+            s->target_ramp=(float)s->ramp_velocity;
+        }else if (s->target_ramp < s->target_set) {
             s->target_ramp += s->target_acceleration * 0.001f;
             if (s->target_ramp > s->target_set) s->target_ramp = s->target_set;
         } else if (s->target_ramp > s->target_set) {
@@ -196,6 +263,8 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             if (s->target_ramp < s->target_set) s->target_ramp = s->target_set;
         }
 
+        if(!s->shape){s->ramp_velocity=s->target_ramp;s->ramp_acceleration=0;}
+        s->diag.command_acceleration=s->shape?(float)s->ramp_acceleration:(s->target_ramp-previous_command)*1000.f;
         /* PID（1ms）：P+I(clamping抗饱和)+D */
         {
             float err = s->target_ramp - s->vel_filt;
@@ -211,6 +280,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             else if (i_new < -s->i_limit) i_new = -s->i_limit;
 
             u = p + i_new + d;
+            s->diag.p_term=p;s->diag.i_candidate=i_new;s->diag.d_term=d;s->diag.unclamped=u;
             sat = u;
             if (sat > VEL_CTRL_OUT_V_LIMIT) {
                 sat = VEL_CTRL_OUT_V_LIMIT;
@@ -225,6 +295,8 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     } else {
         /* 未使能：输出0V，控制器保持清零（斜坡从0软起） */
         s->target_ramp = 0.0f;
+        s->ramp_velocity=s->ramp_acceleration=0;
+        s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=0;
         s->i = 0.0f;
         s->err_last = 0.0f;
     }
@@ -264,6 +336,7 @@ void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
     if (dps < -VEL_CTRL_TARGET_LIMIT) dps = -VEL_CTRL_TARGET_LIMIT;
     s->target_set = dps;
     s->target_ramp = dps;
+    s->ramp_velocity=dps;s->ramp_acceleration=0;
 }
 
 int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2)
@@ -411,3 +484,20 @@ void VelCtrl_GetStatus(VelCtrl_Status_t *st)
     VelCtrl_GetStatusAxis(2u, st);
 }
 
+
+void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg){
+    VelCtrl_State_t *s=vel_state(axis);if(!cfg)return;memset(cfg,0,sizeof(*cfg));if(!s)return;
+    cfg->kp=s->kp;cfg->ki=s->ki;cfg->kd=s->kd;cfg->acceleration=s->target_acceleration;
+    cfg->jerk=s->jerk;cfg->lpf_alpha=VEL_CTRL_VEL_LPF_ALPHA;cfg->i_limit=s->i_limit;cfg->shape=s->shape;cfg->enable_pending=s->en_pending;
+}
+void VelCtrl_GetDiagnosticsAxis(uint8_t axis,VelCtrl_Diagnostics_t *diag){
+    VelCtrl_State_t *s=vel_state(axis);if(!diag)return;memset(diag,0,sizeof(*diag));if(s)*diag=s->diag;
+}
+int VelCtrl_SetJerkAxis(uint8_t axis,float jerk){
+    VelCtrl_State_t *s=vel_state(axis);if(!s||!isfinite(jerk)||jerk<.001f||jerk>10000000.f||s->enabled||s->en_pending)return -1;
+    s->jerk=jerk;return 0;
+}
+int VelCtrl_SetShapeAxis(uint8_t axis,uint8_t shape){
+    VelCtrl_State_t *s=vel_state(axis);if(!s||shape>1||s->enabled||s->en_pending)return -1;
+    s->shape=shape;s->ramp_velocity=s->target_ramp;s->ramp_acceleration=0;return 0;
+}
