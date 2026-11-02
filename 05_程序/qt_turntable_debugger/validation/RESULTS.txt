@@ -1,3 +1,22 @@
+2026-11-02 晚间 现场模式恢复修复（待重新烧录验证）
+
+现场PID试验发现位置保持后因约0.001度残差卡住模式切换。
+已修正真实control mode与显示motion ID混用，允许静止、规划已结束状态选择恰为零的速率。
+非零速率、未停稳、仍有指令斜坡或位置规划忙的保护保留；IO/使能与默认PID不变。
+先复现4个失败数据行（mode-recovery-red-tests.log），修复后153通过0失败。
+分项protocol22 GUI30 firmware31 motion47 FPGA9 transport14，见mode-recovery-build.log。
+新增真实控制器用例验证0.0009度残差下恢复零速不切继电器。
+Keil Code50390 RO1146 RW840 ZI204016，0错误0警告，见mode-recovery-keil.log。
+独立HEX：validation/firmware-mode-recovery/H743_baseApp_mode_recovery_20261102.hex
+SHA256 D66A36DA8A8BEA84691D8A8405437F98C9D3A2F2F842F7ECF8C4CB8EA5838CA7
+尚未烧录；重新下载会复位两轴使能，正在等待现场安全复位确认。
+速度整定尚未完成，不能将本修复或4秒试验当成精度达标。
+现场数据只保存在validation/live_COM4_20261102_201129，不上传GitHub。
+此前短测现场均反馈无明显异响。P0.04/I0.22/D0.00005短段波动较原参数小，尚需复测。
+调试期间仅经用户一次授权切换CH0/PC12；未下发CH2/PC10控制或使能命令。
+
+以下为此前版本记录：
+
 2026-11-02 CH0速率诊断测试版
 
 交付目录：dist-rate-diagnostics-20261102。主板/Qt均已更新，需要配套烧录和运行。

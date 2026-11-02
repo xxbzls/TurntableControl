@@ -344,6 +344,16 @@ private slots:
         QCOMPARE(positionStatus().active,uint8_t(0));
         for(int i=0;i<60;++i)functionCycle();QCOMPARE(latestBinaryError(),0);
     }
+    void zeroVelocityRecoversStationaryPositionResidualWithoutRelayCycle(){
+        std::array<tt::AxisCommand,3> a;setAxisAngle(0,90);a[0]={0x64,0,0};receiveControl(axesControlFrame(a));for(int i=0;i<5;++i)axesFunctionCycle();
+        a[0]={0x61,90,10};receiveControl(axesControlFrame(a));for(int i=0;i<60;++i)axesFunctionCycle();
+        setAxisAngle(0,90.0009);for(int i=0;i<60;++i)axesFunctionCycle();
+        const auto pos=axisPositionStatus(0);QVERIFY(std::abs(pos.err)>POS_CTRL_SETTLE_TOL);QCOMPARE(pos.profile_busy,uint8_t(0));QCOMPARE(axisStatus(0).target_ramp,0.f);
+        QCOMPARE(enablePin0,GPIO_PIN_SET);const auto other=axisStatus(2);const auto otherDac=dacWrites[2];
+        a[0]={0x69,0,10};receiveControl(axesControlFrame(a));for(int i=0;i<10;++i)axesFunctionCycle();
+        QCOMPARE(Binary_VelocityMode(0),uint8_t(1));QCOMPARE(axisStatus(0).enabled,uint8_t(1));QCOMPARE(enablePin0,GPIO_PIN_SET);QCOMPARE(axisStatus(0).target_ramp,0.f);
+        QCOMPARE(axisStatus(2).enabled,other.enabled);QCOMPARE(axisStatus(2).target_set,other.target_set);QVERIFY(dacWrites[2]>=otherDac); // normal other-axis ISR only
+    }
     void binaryBusyPositionRejectsRateThenSettledPositionAllowsRate(){
         receiveControl(controlFrame(0x64));functionCycle();functionCycle();
         receiveControl(controlFrame(0x61,1,10));functionCycle();

@@ -183,7 +183,15 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
     }
     if(!vc->enabled)return 4u;
     if(pc->active&&pc->profile_busy)return 7u;
-    if(axis_state[a].motion_mode!=(op==0x69?1u:0u)&&!axis_stopped(vc,pc,axis_state[a].velocity_mode))return 9u;
+    /* Feedback may remain parking=9 after enable; compare the actual control mode.
+     * A physically quiet, finished position profile may select ZERO velocity even
+     * with a residual position error. Nonzero speed still requires settled position.
+     * This changes no enable line and does not bypass the busy-profile rejection. */
+    if(axis_state[a].velocity_mode!=(op==0x69?1u:0u)&&!axis_stopped(vc,pc,axis_state[a].velocity_mode)){
+        const int quiet_zero=op==0x69&&p1==0.f&&!pc->profile_busy&&
+            fabsf(vc->vel_dps)<=STOP_SPEED_DPS&&fabsf(vc->target_ramp)<=COMMAND_ZERO_DPS;
+        if(!quiet_zero)return 9u;
+    }
     if(op==0x61||op==0x63)return p1< -360.f||p1>360.f||p2<.001f||p2>2000.f?2u:0u;
     return p1< -2000.f||p1>2000.f||p2<.001f||p2>100000.f?2u:0u;
 }

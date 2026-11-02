@@ -82,6 +82,10 @@ private slots:
     void initializationFailureRejectsEnableAndMotion();
     void accelerationDoesNotReportSteady();
     void modeChangeRequiresStoppedAxis();
+    void enabledPositionWithResidualCanRealign_data();
+    void enabledPositionWithResidualCanRealign();
+    void stationaryPositionCanSelectZeroSpeed_data();
+    void stationaryPositionCanSelectZeroSpeed();
     void rawPositionScaleAndHostParsing();
     void simultaneousAxisControlAndEnable();
     void simultaneousAxisPositionTargets();
@@ -226,6 +230,28 @@ void FirmwareTests::modeChangeRequiresStoppedAxis(){
     velocity.target_ramp=velocity.vel_dps=0;
     a[2].opcode=0x61;a[2].p1=90;deliver(tt::buildControl(a,fixedContract(),&error),&mode);
     QCOMPARE(mode,uint8_t(0));QCOMPARE(position.target,90.f);
+}
+void FirmwareTests::enabledPositionWithResidualCanRealign_data(){QTest::addColumn<int>("axis");QTest::newRow("CH0")<<0;QTest::newRow("CH2")<<2;}
+void FirmwareTests::enabledPositionWithResidualCanRealign(){
+    QFETCH(int,axis);QString error;std::array<tt::AxisCommand,3>a;auto &v=velocityFor(uint8_t(axis));auto &p=positionFor(uint8_t(axis));
+    v.enabled=1;a[axis]={0x61,90,10};deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(0));
+    a[axis]={0x65,0,0};deliverAxes(tt::buildControl(a,fixedContract(),&error));++tick;Binary_AfterControlAxes(); // feedback ID becomes parking=9
+    p.active=1;p.profile_busy=0;p.err=.001f;v.vel_dps=v.target_ramp=v.target_set=0;
+    a[axis]={0x64,0,0};deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(v.enabled,uint8_t(1));
+    p.err=.001f;a[axis]={0x63,.002,10};deliverAxes(tt::buildControl(a,fixedContract(),&error));
+    QVERIFY(qAbs(p.target-.002f)<1e-8f);QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(0));
+}
+void FirmwareTests::stationaryPositionCanSelectZeroSpeed_data(){QTest::addColumn<int>("axis");QTest::newRow("CH0")<<0;QTest::newRow("CH2")<<2;}
+void FirmwareTests::stationaryPositionCanSelectZeroSpeed(){
+    QFETCH(int,axis);QString error;std::array<tt::AxisCommand,3>a;auto &v=velocityFor(uint8_t(axis));auto &p=positionFor(uint8_t(axis));
+    v.enabled=1;a[axis]={0x61,90,10};deliverAxes(tt::buildControl(a,fixedContract(),&error));p.active=1;p.err=.001f;
+    a[axis]={0x69,0,10};p.profile_busy=1;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(0));
+    p.profile_busy=0;v.vel_dps=.2f;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(0));
+    v.vel_dps=0;v.target_ramp=.01f;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(0));
+    v.target_ramp=0;a[axis].p1=3;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(0));
+    a[axis].p1=0;a[axis].p2=0;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(0));
+    a[axis].p2=10;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(1));QCOMPARE(v.enabled,uint8_t(1));QCOMPARE(v.target_set,0.f);
+    QCOMPARE(Binary_VelocityMode(uint8_t(axis==0?2:0)),uint8_t(1)); // other axis untouched
 }
 void FirmwareTests::rawPositionScaleAndHostParsing(){
     // Exercise channels independently: CH0/CH2 use 25 bits, CH1 retains 24 bits.
