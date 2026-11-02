@@ -1,0 +1,146 @@
+#ifndef __FPGA_IO_H__
+#define __FPGA_IO_H__
+
+/*=============================================================================
+ * FPGA数据交互模块（唯一对外接口）
+ *
+ * 通过FMC总线与FPGA交互的独立模块，主程序只使用本头文件的函数接口：
+ *   1) DIN ：实时读取FPGA外部6路输入IO电平（1ms缓存）；
+ *   2) DOUT：按需设置FPGA外部6路输出IO电平（软件影子+整字原子写）；
+ *   3) DAC ：按需实时设置3路DAC输出码值（影子值，1ms刷新边界生效）；
+ *   4) ENC ：定时1ms获取3路编码器位置（FPGA自动采集，本模块1ms快照读取）。
+ *
+ * 使用方法（2026-10-03起，全部FMC访问归拢到1ms中断）：
+ *   - 上电调用一次FPGA_IO_Init()（内部完成就绪等待、身份校验与四类功能
+ *     初始化；此时TIM1中断尚未启动，天然独占FMC）；
+ *   - TIM1 1ms中断内调用一次FPGA_IO_1msIsrService()：运行期全部FMC读写
+ *     集中于此（编码器快照/DIN/GLOBAL_ERROR/DOUT安全态监视/低频回读/
+ *     写请求执行），典型6~7次、最坏约22次访问（20~30us）；
+ *   - 主循环读数据一律调用Get类接口（读ISR刷新的缓存，零FMC成本）；
+ *   - 主循环写（DAC_Set/DOUT_Set/DOUT_Enable）为请求语义：提交后由ISR
+ *     在1ms节拍内代为执行，DAC实际输出经FPGA刷新边界，合计延迟≤2ms。
+ *
+ * 约束：主循环禁止直接访问FPGA寄存器；FPGA_IO_1msIsrService()仅允许在
+ * TIM1 1ms中断内调用（禁止在主循环或其他中断调用，避免双上下文FMC并发）；
+ * FPGA_IO_ENC_Config()直接访问FMC，仅允许在Init流程内使用，运行期禁止。
+ * 移植说明：本头文件不依赖任何MCU头文件；换平台只需改fpga_io.c内部的
+ * 寄存器访问宏（fpga_fmc_regmap.h）与HAL_GetTick/HAL_Delay/__DSB三个原语。
+ *============================================================================*/
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* FPGA_IO_Init返回值：0=全部成功；否则对应阶段bit置位 */
+#define FPGA_IO_ERR_GLOBAL   0x01u  /* 就绪等待/身份版本校验失败 */
+#define FPGA_IO_ERR_DOUT     0x02u  /* DOUT安全序列初始化失败 */
+#define FPGA_IO_ERR_DIN      0x04u  /* DIN配置失败 */
+#define FPGA_IO_ERR_DAC      0x08u  /* DAC初始化失败（含配置错/安全码回读不符） */
+#define FPGA_IO_ERR_ENC      0x10u  /* 编码器配置失败（含配置非法锁存） */
+
+/* 编码器协议（FPGA_ENC_PROTOCOL 同值） */
+#define FPGA_IO_ENC_PROTOCOL_BISSC    0x01u  /* BiSS-C */
+#define FPGA_IO_ENC_PROTOCOL_ENDAT22  0x03u  /* EnDat 2.2 */
+
+/* 编码器通道数据缓存（FPGA_IO_1msService自动更新）。
+ * 新数据唯一判据：sample_seq变化；status为FPGA STATUS寄存器原值
+ * （bit0/bit1历史有效标志，bit3最近一帧有效，bit4 CRC错，bit9配置错…）。 */
+typedef struct {
+    uint32_t position;      /* 正式位置值（BiSS-C低24位 / EnDat低25位有效） */
+    uint32_t multiturn;     /* 多圈值（当前FPGA单圈模式下恒为0） */
+    uint16_t sample_seq;    /* 有效帧序号，每帧+1回绕 */
+    uint16_t status;        /* STATUS寄存器原值 */
+    uint16_t proto_status;  /* bit3:0协议号、bit9:4位置位数 */
+    uint16_t error_count;   /* 错误帧计数（0xFFFF饱和） */
+    uint16_t window_seq;    /* 本批数据来自0x90窗口的哪个发布序号（15位） */
+    uint8_t  new_sample;    /* 1=该路自身sample_seq变化且尚未被FPGA_IO_ENC_Data()读取 */
+    uint8_t  online;        /* 1=该路历史上有过有效数据 */
+} FPGA_IO_Enc_t;
+
+/*---------------------------------------------------------------------------
+ * 初始化与周期服务
+ *---------------------------------------------------------------------------*/
+/* 上电调用一次：就绪等待(500ms超时)→身份/版本校验→DOUT→DIN→DAC→ENC初始化。
+ * 返回0=全部成功；否则为FPGA_IO_ERR_xxx按位或，失败的功能保持安全态。 */
+int      FPGA_IO_Init(void);
+/* Latched FPGA_IO_ERR_xxx mask; failures inhibit periodic FMC writes and DAC output. */
+uint8_t  FPGA_IO_InitErrors(void);
+
+/* 仅TIM1 1ms中断内调用：执行运行期全部FMC访问——编码器快照、DIN刷新、
+ * DOUT安全态/GLOBAL_ERROR/APPLIED低频回读、主循环写请求执行。
+ * 全程非阻塞，典型6~7次、最坏约22次访问（20~30us）。 */
+void     FPGA_IO_1msIsrService(void);
+
+/*---------------------------------------------------------------------------
+ * 1) DIN：6路输入（1ms缓存）
+ *---------------------------------------------------------------------------*/
+/* 有效电平bit5:0（已按极性掩码归一，1=该路有效） */
+uint8_t  FPGA_IO_DIN_Level(void);
+/* 取走并清除上升沿/下降沿事件缓存（bit5:0粘滞事件合并，读后清零；
+ * 内部短临界区与ISR累积互斥，可在主循环安全调用） */
+uint8_t  FPGA_IO_DIN_TakeRising(void);
+uint8_t  FPGA_IO_DIN_TakeFalling(void);
+
+/*---------------------------------------------------------------------------
+ * 2) DOUT：6路输出（低有效硬件，物理1=负载不动作）
+ *---------------------------------------------------------------------------*/
+/* 按掩码设置目标电平（请求语义）：提交后ISR在1ms节拍内代写FPGA影子。 */
+void     FPGA_IO_DOUT_Set(uint8_t mask, uint8_t value);
+/* 软件影子值（ISR侧维护的目标电平缓存） */
+uint8_t  FPGA_IO_DOUT_GetShadow(void);
+/* 回读FPGA实际输出电平（ISR每100ms回读的缓存，bit5:0） */
+uint8_t  FPGA_IO_DOUT_GetApplied(void);
+/* 总使能开关（请求语义）：1=目标值生效；0=硬件立即回安全值0x3F。 */
+void     FPGA_IO_DOUT_Enable(uint8_t enable);
+/* 1=FPGA当前处于安全态（总使能关/全局错误/复位中；ISR每10ms刷新的缓存） */
+uint8_t  FPGA_IO_DOUT_SafeActive(void);
+
+/*---------------------------------------------------------------------------
+ * 3) DAC：3路输出（写影子值，≤1ms自动刷新边界生效）
+ *---------------------------------------------------------------------------*/
+/* 设置某路输出码值（请求语义）：ch=0/1/2，code为16位DAC码
+ * （内部2.5V基准：0x0000=0V，0x8000=1.25V，0xFFFF=2.5V）。返回0成功/-1参数错。
+ * 提交后ISR在1ms节拍内代写影子，实际输出经FPGA刷新边界，合计延迟≤2ms。 */
+int      FPGA_IO_DAC_Set(uint8_t ch, uint16_t code);
+/* 回读某路最近一次完整发送的码值（ISR每100ms回读的缓存） */
+uint16_t FPGA_IO_DAC_GetApplied(uint8_t ch);
+/* ⚠️ 仅1ms中断上下文调用：控制环直写某路DAC影子（不经请求槽），
+ * 下一个FPGA刷新边界生效。主循环禁止调用（主循环用FPGA_IO_DAC_Set）。 */
+void     FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code);
+
+/*---------------------------------------------------------------------------
+ * 4) ENC：3路编码器（1ms服务自动更新缓存）
+ *---------------------------------------------------------------------------*/
+/* 读取某路数据缓存指针（ch=0/1/2），同时清除该路new_sample标志；
+ * ch越界返回0。sample_seq变化=有新数据 */
+const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t ch);
+/* 便捷取位置值（ch越界返回0） */
+uint32_t FPGA_IO_ENC_Position(uint8_t ch);
+/* 运行时重新配置某路编码器（FPGA影子+COMMIT提交，auto_enable=1时三路同步重启）。
+ * ⚠️ 直接访问FMC，违反运行期"全部FMC访问仅在1ms中断"规则，仅允许在
+ * FPGA_IO_Init()流程内使用，运行期禁止调用（如需运行期改配置，须扩展
+ * 写请求机制）。
+ * protocol取FPGA_IO_ENC_PROTOCOL_xxx；bits=位置位数(1~32)；
+ * clock_div=串行时钟分频(CLK=50MHz/[2*(div+1)]，24=1MHz)；
+ * period_clks=自动采集周期(单位20ns，50000=1ms，0=不自动)；
+ * ACK超时按协议自动取值(BiSS-C=2000/EnDat=250)。返回0成功/-1参数错 */
+int      FPGA_IO_ENC_Config(uint8_t ch, uint8_t protocol, uint8_t bits,
+                            uint16_t clock_div, uint32_t period_clks,
+                            uint8_t auto_enable);
+
+/*---------------------------------------------------------------------------
+ * 诊断
+ *---------------------------------------------------------------------------*/
+/* 1=FPGA_IO_Init全部成功 */
+uint8_t  FPGA_IO_Ready(void);
+/* 最近一次缓存的GLOBAL_ERROR寄存器值（约100ms刷新，不自动清除；
+ * 非零时FPGA已自动令DOUT回安全值、DAC发安全码） */
+uint16_t FPGA_IO_GlobalError(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __FPGA_IO_H__ */

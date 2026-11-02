@@ -1,0 +1,355 @@
+#include "mainwindow.h"
+#include <QtTest>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QLabel>
+#include <QPlainTextEdit>
+#include <QTableWidget>
+#include <QTemporaryDir>
+#include <QDoubleSpinBox>
+#include <QPushButton>
+#include <QTabBar>
+#include <QRegularExpression>
+#include <cmath>
+
+class GuiTests:public QObject {
+    Q_OBJECT
+private slots:
+    void startsDisconnected();
+    void ambiguousBinaryBlocked();
+    void unsupportedContractsArePreviewOnly();
+    void sessionContractKeepsSafetyCommandsAvailable();
+    void motionRequiresFreshClosedLoopFeedback();
+    void rawMotionCannotBypassFeedbackGate();
+    void motionIsNeverQueuedForLaterReplay();
+    void priorityCommandsRespectPartialFrameBoundaries();
+    void partialWriteTimeoutCancelsUrgentAndMotionQueue();
+    void demoNoSerialWrites();
+    void profilesHaveDifferentFeedback();
+    void staleFeedbackVisible();
+    void recordsOnlyAvailableFeedback();
+    void debugSeparatesTrackingAndFinalError();
+    void nonProtocolParametersAreOptional();
+    void standardButtonsSendCombinedProtocolFields();
+    void legacyControlsFollowProtocol();
+    void planningReadbackIsActualAndFresh();
+    void planningCsvSupportsOldAndNewFrames();
+    void axisInputsAndPidStaySeparate();
+    void axisFeedbackAndDebugStaySeparate();
+    void axisCommandsAndFeedbackGatesStaySeparate();
+    void prioritySafetyKeepsOtherAxisWork();
+    void allAxisStopCancelsBothAxesWork();
+    void prioritySafetyPreservesPendingFrameBoundaries();
+};
+void GuiTests::startsDisconnected(){MainWindow w;QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.profile(),tt::Profile::Document);
+    QCOMPARE(w.m_axis->currentIndex(),0);QCOMPARE(w.m_axisTabs->currentIndex(),0);QVERIFY(w.m_axisTabs->isEnabled());
+    for(auto *value:{w.m_vel,w.m_velAcc,w.m_vmax,w.m_acc,w.m_dec,w.m_jerk})QCOMPARE(value->value(),10.0);
+    QVERIFY(w.m_contractConfirmed->isChecked());QCOMPARE(w.contract().length,32);QCOMPARE(w.contract().negative,tt::NegativeEncoding::TwosComplement);QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_samples.isEmpty());QVERIFY(w.m_queue.isEmpty());}
+void GuiTests::ambiguousBinaryBlocked(){MainWindow w;w.m_length->setCurrentIndex(0);w.sendNumber("PSEL",w.m_pos);QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("未确认")));
+    w.sendBinaryAction(0x64,0,0,QStringLiteral("测试"));QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+    w.m_length->setCurrentIndex(1);w.m_negative->setCurrentIndex(1);w.m_contractConfirmed->setChecked(true);w.m_negative->setCurrentIndex(2);QVERIFY(!w.m_contractConfirmed->isChecked());}
+void GuiTests::unsupportedContractsArePreviewOnly(){
+    for(int candidate=0;candidate<4;++candidate){MainWindow w;
+        if(candidate==0)w.m_length->setCurrentIndex(2);
+        if(candidate==1)w.m_negative->setCurrentIndex(2);
+        if(candidate==2)w.m_posMap->setCurrentIndex(2);
+        if(candidate==3)w.m_velMap->setCurrentIndex(1);
+        w.m_contractConfirmed->setChecked(true);w.m_mappingConfirmed->setChecked(true);
+        QVERIFY(w.m_preview->toPlainText().contains(QStringLiteral("候选预览")));
+        if(candidate==0)QVERIFY(w.m_preview->toPlainText().contains(QStringLiteral("35字节")));
+        w.connectSerial();QVERIFY(!w.m_serial.isOpen());QVERIFY(!w.m_sessionLocked);
+        QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("不能连接发送")));
+        w.startDemo();QVERIFY(!w.m_demo); // 演示的发送路径也执行相同合同校验。
+        w.m_demo=true;w.m_log->clear();w.sendBinaryAction(0x62,0,0,QStringLiteral("停车"));
+        QVERIFY(!w.m_log->toPlainText().contains("TX"));QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+    }
+}
+void GuiTests::sessionContractKeepsSafetyCommandsAvailable(){
+    MainWindow w;w.m_axis->setCurrentIndex(2);w.startDemo();w.m_demoTimer.stop();QVERIFY(w.m_sessionLocked);
+    for(auto *combo:{w.m_profileBox,w.m_length,w.m_negative,w.m_posMap,w.m_velMap})QVERIFY(!combo->isEnabled());
+    QVERIFY(!w.m_contractConfirmed->isEnabled());QVERIFY(!w.m_mappingConfirmed->isEnabled());
+    // 禁用控件仍可被程序修改，不能让候选覆盖连接时确认过的合同。
+    w.m_profileBox->setCurrentIndex(1);w.m_length->setCurrentIndex(2);w.m_negative->setCurrentIndex(2);
+    w.m_posMap->setCurrentIndex(2);w.m_velMap->setCurrentIndex(1);
+    QVERIFY(!w.m_contractConfirmed->isChecked());QVERIFY(!w.m_mappingConfirmed->isChecked());QCOMPARE(w.profile(),tt::Profile::Document);
+    w.m_log->clear();w.findChild<QPushButton *>("stopCommand")->click();
+    auto raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);
+    for(int offset:{2,20})QCOMPARE(quint8(raw.at(offset)),quint8(0x62));QCOMPARE(quint8(raw.at(11)),quint8(0));QCOMPARE(quint8(raw.at(31)),tt::sum(raw,0,31));
+    w.m_log->clear();w.findChild<QPushButton *>("disableCommand")->click();
+    raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(20)),quint8(0x65));
+    tt::Telemetry t;t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));
+    w.m_pos->setValue(90);w.m_vmax->setValue(2);w.m_log->clear();w.sendNumber("PSEL",w.m_pos);
+    raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);
+    QCOMPARE(raw.mid(21,4),QByteArray::fromHex("00895440"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("00030d40"));
+    QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+    w.disconnectSerial();QVERIFY(!w.m_sessionLocked);
+    for(auto *combo:{w.m_profileBox,w.m_length,w.m_negative,w.m_posMap,w.m_velMap})QVERIFY(combo->isEnabled());
+    QVERIFY(w.m_contractConfirmed->isEnabled());QVERIFY(w.m_mappingConfirmed->isEnabled());
+    w.m_profileBox->setCurrentIndex(0);w.m_demo=true;w.m_log->clear();w.sendBinaryAction(0x62,0,0,QStringLiteral("停车"));
+    QVERIFY(!w.m_log->toPlainText().contains("TX")); // 断开后不得盲目沿用或采用未确认候选。
+}
+void GuiTests::motionRequiresFreshClosedLoopFeedback(){
+    MainWindow w;w.m_axis->setCurrentIndex(2);w.startDemo();w.m_demoTimer.stop();w.m_log->clear();
+    auto *pos=w.findChild<QPushButton *>("sendPositionCommand");auto *vel=w.findChild<QPushButton *>("sendVelocityCommand");
+    pos->click();QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("反馈缺失")));
+    tt::Telemetry t;t.status[2]=9;w.receive(tt::demoFeedback(tt::Profile::Document,t));w.m_log->clear();vel->click();
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("尚未收到CH2已闭环")));
+    t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));w.m_log->clear();pos->click();QVERIFY(w.m_log->toPlainText().contains("TX"));
+    w.findChild<QPushButton *>("enableCommand")->click();w.m_log->clear();pos->click();QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    // 使能需要主板后续控制周期，前两拍未闭环不能缓存或重放运动。
+    t.status[2]=9;for(int beat=0;beat<2;++beat){w.receive(tt::demoFeedback(tt::Profile::Document,t));w.m_log->clear();vel->click();QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(w.m_queue.isEmpty());}
+    t.status[2]=0x20;w.m_log->clear();w.receive(tt::demoFeedback(tt::Profile::Document,t));QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    vel->click();QVERIFY(w.m_log->toPlainText().contains("TX"));
+    w.m_lastFeedback-=.501;w.m_log->clear();pos->click();QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("超时")));
+    for(const char *name:{"stopCommand","disableCommand"}){w.m_log->clear();w.findChild<QPushButton *>(name)->click();QVERIFY(w.m_log->toPlainText().contains("TX"));}
+    QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+}
+void GuiTests::rawMotionCannotBypassFeedbackGate(){
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();auto *raw=w.findChild<QPushButton *>("sendRawCommand");
+    for(int opcode:{0x61,0x63,0x67,0x68,0x69,0x70}){w.m_rawOpcode[2]->setCurrentIndex(w.m_rawOpcode[2]->findData(opcode));w.m_log->clear();raw->click();QVERIFY(!w.m_log->toPlainText().contains("TX"));}
+    tt::Telemetry t;t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));
+    w.m_rawOpcode[0]->setCurrentIndex(w.m_rawOpcode[0]->findData(0x62));w.m_log->clear();raw->click();
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("不能与停车")));QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    w.m_rawOpcode[0]->setCurrentIndex(0);w.m_rawOpcode[2]->setCurrentIndex(w.m_rawOpcode[2]->findData(0x65));w.m_lastFeedback-=1;
+    w.m_log->clear();raw->click();QVERIFY(w.m_log->toPlainText().contains("TX"));QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::motionIsNeverQueuedForLaterReplay(){
+    MainWindow w;w.m_axis->setCurrentIndex(2);w.startDemo();w.m_demoTimer.stop();tt::Telemetry t;t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));
+    w.m_waiting=true;w.m_pending={QByteArray("pending"),QStringLiteral("已有发送")};w.m_log->clear();w.sendNumber("PSEL",w.m_pos);
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("不排队")));QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(w.m_queue.isEmpty());
+    w.m_waiting=false;w.m_pending={};w.m_log->clear();w.receive(tt::demoFeedback(tt::Profile::Document,t));QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    w.sendNumber("PSEL",w.m_pos);QVERIFY(w.m_log->toPlainText().contains("TX"));QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::priorityCommandsRespectPartialFrameBoundaries(){
+    for(bool legacy:{false,true})for(bool openLoop:{false,true}){
+        MainWindow w;w.m_profileBox->setCurrentIndex(legacy?1:0);QString error;
+        std::array<tt::AxisCommand,3> command;command[2].opcode=0x61;command[2].p1=90;command[2].p2=2;
+        const auto first=legacy?QByteArray("$set,PSEL,90.000000\n"):tt::buildControl(command,w.contract(),&error);
+        command[2].opcode=openLoop?0x65:0x62;command[2].p1=command[2].p2=0;
+        const auto urgent=legacy?QByteArray(openLoop?"$set,ENABLE,0\n":"$set,ESTOP\n"):tt::buildControl(command,w.contract(),&error);
+        for(int offset:{0,1,7,first.size()-1,first.size()}){
+            w.m_queue.clear();w.m_queue.enqueue({first,QStringLiteral("应取消的运动")});
+            w.m_pending={first,QStringLiteral("已开始提交的帧")};w.m_waiting=true;w.m_priorityAfterPending=false;w.m_writeOffset=offset;w.m_txTimer.start();
+            QVERIFY(w.queueTx(urgent,QStringLiteral("优先停车/开环"),true));QCOMPARE(w.m_queue.size(),1);QCOMPARE(w.m_queue.head().bytes,urgent);
+            const bool partial=offset>0&&offset<first.size();
+            if(partial){
+                QVERIFY(w.m_waiting);QCOMPARE(w.m_pending.bytes,first);QCOMPARE(w.m_writeOffset,qint64(offset));QVERIFY(w.m_priorityAfterPending);QVERIFY(w.m_txTimer.isActive());
+                w.finishSubmittedWrite();w.completeReply(true); // 帧尾提交前不能退休pending，迟到ACK也不能截断它。
+                QCOMPARE(w.m_pending.bytes,first);QCOMPARE(w.m_writeOffset,qint64(offset));
+                QByteArray wire=first.left(offset);wire+=w.m_pending.bytes.mid(int(w.m_writeOffset));
+                w.m_writeOffset=w.m_pending.bytes.size();w.finishSubmittedWrite();wire+=w.m_queue.head().bytes;
+                QCOMPARE(wire,first+urgent); // 在完整帧边界插队，不能产生prefix+stop。
+            }
+            QVERIFY(!w.m_waiting);QVERIFY(w.m_pending.bytes.isEmpty());QCOMPARE(w.m_writeOffset,qint64(0));QVERIFY(!w.m_priorityAfterPending);QVERIFY(!w.m_txTimer.isActive());
+            QCOMPARE(w.m_queue.size(),1);QCOMPARE(w.m_queue.head().bytes,urgent);QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));
+        }
+    }
+}
+void GuiTests::partialWriteTimeoutCancelsUrgentAndMotionQueue(){
+    MainWindow w;w.m_pending={QByteArray("partially submitted frame"),QStringLiteral("旧运动")};w.m_waiting=true;w.m_writeOffset=5;
+    w.m_queue.enqueue({QByteArray("unsent motion"),QStringLiteral("未发送运动")});
+    QVERIFY(w.queueTx(QByteArray("stop"),QStringLiteral("停车"),true));QVERIFY(w.m_priorityAfterPending);QCOMPARE(w.m_queue.size(),1);
+    w.m_log->clear();QVERIFY(QMetaObject::invokeMethod(&w.m_txTimer,"timeout",Qt::DirectConnection));
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("通信失败")));QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("停车状态未确认")));
+    QVERIFY(w.m_queue.isEmpty());QVERIFY(!w.m_waiting);QVERIFY(!w.m_priorityAfterPending);QVERIFY(w.m_pending.bytes.isEmpty());QCOMPARE(w.m_writeOffset,qint64(0));
+    w.pumpTx();QCoreApplication::processEvents();QVERIFY(w.m_queue.isEmpty());QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(!w.m_log->toPlainText().contains("TX"));
+}
+void GuiTests::demoNoSerialWrites(){MainWindow w;w.startDemo();QVERIFY(w.m_demo);QTRY_VERIFY(!w.m_samples.isEmpty());QVERIFY(!w.m_serial.isOpen());
+    QVERIFY(!w.send("$set,ENABLE,1\n",QStringLiteral("仅演示")));QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+    w.disconnectSerial();QVERIFY(!w.m_demoTimer.isActive());QVERIFY(!w.m_haveFeedback);}
+void GuiTests::profilesHaveDifferentFeedback(){MainWindow w;w.m_profileBox->setCurrentIndex(1);QCOMPARE(w.m_axis->currentIndex(),2);QVERIFY(!w.m_axis->isEnabled());
+    w.startDemo();QTest::qWait(70);w.updateUi();QVERIFY(w.m_latest.legacy);QVERIFY(w.m_latest.hasVelocity[2]);QVERIFY(!w.m_latest.hasVelocity[0]);
+    QCOMPARE(w.m_feedback->item(0,1)->text(),QStringLiteral("无反馈"));QVERIFY(std::isfinite(w.m_samples.last().error[2]));
+    w.disconnectSerial();w.m_profileBox->setCurrentIndex(0);QVERIFY(w.m_samples.isEmpty());QVERIFY(std::isnan(w.m_localTargets[2]));
+    w.startDemo();QTest::qWait(30);QVERIFY(w.m_latest.hasStatus);QVERIFY(!w.m_latest.legacy);QVERIFY(std::isnan(w.m_samples.last().error[2]));}
+void GuiTests::staleFeedbackVisible(){MainWindow w;w.startDemo();QTest::qWait(40);w.m_demoTimer.stop();QTest::qWait(560);w.updateUi();QVERIFY(w.m_connection->text().contains(QStringLiteral("超时")));}
+void GuiTests::recordsOnlyAvailableFeedback(){MainWindow w;w.m_profileBox->setCurrentIndex(1);QTemporaryDir dir;QVERIFY(dir.isValid());w.m_csv.setFileName(dir.filePath("sample.csv"));QVERIFY(w.m_csv.open(QIODevice::WriteOnly));
+    tt::Telemetry t;t.position={{1,2,3}};t.velocity[2]=.5;t.positionTarget=3.0003;
+    w.receive(tt::demoFeedback(tt::Profile::H743,t));w.m_csv.flush();QFile file(w.m_csv.fileName());QVERIFY(file.open(QIODevice::ReadOnly));const auto fields=file.readAll().trimmed().split(',');
+    QCOMPARE(fields.size(),25);QCOMPARE(fields[5],QByteArray());QCOMPARE(fields[6],QByteArray()); // CH0没有速度/辅助反馈
+    QCOMPARE(fields[16],QByteArray("3.000000000"));QCOMPARE(fields[17],QByteArray("0.500000000"));file.close();w.m_csv.close();}
+void GuiTests::debugSeparatesTrackingAndFinalError(){MainWindow w;w.m_axis->setCurrentIndex(2);tt::DebugData d;d.rawPosition[2]=8388608;d.target=91;d.referencePosition=90.0002;d.command=.1;d.velocity[2]=.09;d.referenceVelocity=.08;d.zone=1;
+    w.ingestDebug(d);QCOMPARE(w.m_axes[2].debugSamples.size(),1);const auto s=w.m_axes[2].debugSamples.last();QVERIFY(qAbs(s.error[0]-.0002)<1e-8);QCOMPARE(s.error[1],1.0);QCOMPARE(s.velocity[0],.1);QCOMPARE(s.velocity[1],.09);QVERIFY(w.m_debugLabel->text().contains("zone=1"));}
+void GuiTests::nonProtocolParametersAreOptional(){
+    MainWindow w;auto *standard=w.findChild<QWidget *>("standardControlPage");auto *extension=w.findChild<QWidget *>("extensionDebugPage");QVERIFY(standard);QVERIFY(extension);
+    QVERIFY(!w.m_extensions->isChecked());
+    for(auto *value:{w.m_acc,w.m_dec,w.m_jerk}){QVERIFY(extension->isAncestorOf(value));QVERIFY(!standard->isAncestorOf(value));QVERIFY(!value->isEnabled());}
+    QVERIFY(standard->isAncestorOf(w.m_velAcc));QVERIFY(standard->isAncestorOf(w.m_vmax));
+    w.m_demo=true;w.m_log->clear();w.sendNumber("PACC",w.m_acc);QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("不是原协议")));QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    w.m_extensions->setChecked(true);QVERIFY(w.m_acc->isEnabled());w.m_log->clear();w.sendNumber("PACC",w.m_acc);
+    const auto raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),24);QCOMPARE(quint8(raw.at(2)),quint8(0xd1));
+}
+void GuiTests::standardButtonsSendCombinedProtocolFields(){
+    MainWindow w;w.m_axis->setCurrentIndex(2);w.startDemo();w.m_demoTimer.stop();tt::Telemetry t;t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));w.m_log->clear();
+    w.m_pos->setValue(90);w.m_vmax->setValue(2);w.m_vel->setValue(-.5);w.m_velAcc->setValue(3);
+    auto *pos=w.findChild<QPushButton *>("sendPositionCommand");auto *vel=w.findChild<QPushButton *>("sendVelocityCommand");QVERIFY(pos);QVERIFY(vel);
+    for(bool extensions:{false,true}){
+        w.m_extensions->setChecked(extensions);w.m_log->clear();pos->click();
+        auto raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(20)),quint8(0x61));
+        QCOMPARE(raw.mid(21,4),QByteArray::fromHex("00895440"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("00030d40"));
+        w.m_log->clear();vel->click();raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(20)),quint8(0x69));
+        QCOMPARE(raw.mid(21,4),QByteArray::fromHex("ffff3cb0"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("000493e0"));
+    }
+}
+void GuiTests::legacyControlsFollowProtocol(){
+    MainWindow w;auto *panel=w.findChild<QWidget *>("legacyModeControls");auto *pos=w.findChild<QPushButton *>("legacyPositionMode");auto *vel=w.findChild<QPushButton *>("legacyVelocityMode");
+    auto *queries=w.findChild<QWidget *>("legacyQueryControls");
+    QVERIFY(panel);QVERIFY(pos);QVERIFY(vel);QVERIFY(queries);QVERIFY(panel->isHidden());QVERIFY(queries->isHidden());
+    w.m_profileBox->setCurrentIndex(1);QVERIFY(!panel->isHidden());QVERIFY(!queries->isHidden());QVERIFY(pos->isEnabled());QVERIFY(vel->isEnabled());
+    w.m_demo=true;w.m_log->clear();pos->click();QCOMPARE(QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1()),QByteArray("$set,MODE,POS\n"));
+    w.m_log->clear();vel->click();QCOMPARE(QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1()),QByteArray("$set,MODE,VEL\n"));
+    const QList<QPair<QString,QByteArray>> commands={{QStringLiteral("流开"),"$set,STREAM,1\n"},{QStringLiteral("流关"),"$set,STREAM,0\n"},{QStringLiteral("状态"),"$get,STATUS\n"},{QStringLiteral("规划"),"$get,PMOTION\n"},{QStringLiteral("残差统计"),"$get,POSSTAT\n"}};
+    const auto buttons=queries->findChildren<QPushButton *>();QCOMPARE(buttons.size(),commands.size());
+    for(int n=0;n<commands.size();++n){
+        QCOMPARE(buttons[n]->text(),commands[n].first);QVERIFY(buttons[n]->isEnabled());w.m_log->clear();buttons[n]->click();
+        QCOMPARE(QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1()),commands[n].second);
+    }
+    w.m_demo=false;w.m_profileBox->setCurrentIndex(0);QVERIFY(panel->isHidden());QVERIFY(queries->isHidden());
+}
+void GuiTests::planningReadbackIsActualAndFresh(){
+    MainWindow w;w.m_axis->setCurrentIndex(2);w.m_demo=true;for(auto *v:w.m_planningValues)QCOMPARE(v->text(),QStringLiteral("—"));
+    tt::DebugData d;d.hasMotionParameters=true;d.vmax=2;d.acc=3;d.dec=4;d.jerk=5;w.ingestDebug(d);
+    for(int n=0;n<4;++n)QCOMPARE(w.m_planningValues[n]->text(),QString::number(n+2,'f',3));
+    QCOMPARE(w.m_vmax->value(),10.0);QCOMPARE(w.m_acc->value(),10.0); // 不把回读写进待发送输入框。
+    QTest::qWait(550);w.updateUi();QVERIFY(w.m_planningState->text().contains(QStringLiteral("超时")));
+    d.hasMotionParameters=false;w.ingestDebug(d);for(auto *v:w.m_planningValues)QCOMPARE(v->text(),QStringLiteral("—"));QVERIFY(w.m_planningState->text().contains(QStringLiteral("旧版")));
+    d.hasMotionParameters=true;w.ingestDebug(d);w.disconnectSerial();w.updateUi();QVERIFY(w.m_planningState->text().contains(QStringLiteral("断开")));
+    w.resetSession();for(auto *v:w.m_planningValues)QCOMPARE(v->text(),QStringLiteral("—"));
+}
+void GuiTests::planningCsvSupportsOldAndNewFrames(){
+    MainWindow w;QTemporaryDir dir;QVERIFY(dir.isValid());w.m_debugCsv.setFileName(dir.filePath("planning.csv"));QVERIFY(w.m_debugCsv.open(QIODevice::WriteOnly));
+    tt::DebugData d;d.hasMotionParameters=true;d.vmax=2;d.acc=3;d.dec=4;d.jerk=5;w.ingestDebug(d);d.hasMotionParameters=false;w.ingestDebug(d);d.axis=0;d.target=17;w.ingestDebug(d);w.m_debugCsv.close();
+    QFile f(w.m_debugCsv.fileName());QVERIFY(f.open(QIODevice::ReadOnly));const auto lines=f.readAll().trimmed().split('\n');QCOMPARE(lines.size(),3);
+    const auto current=lines[0].split(','),old=lines[1].split(',');QCOMPARE(current.size(),29);QCOMPARE(old.size(),29);QCOMPARE(current[28],QByteArray("2"));QCOMPARE(old[28],QByteArray("2"));
+    for(int n=0;n<4;++n){QCOMPARE(current[24+n],QByteArray::number(n+2,'f',9));QVERIFY(old[24+n].isEmpty());}f.close();
+    const auto ch0=lines[2].split(',');QCOMPARE(ch0.size(),29);QCOMPARE(ch0[28],QByteArray("0"));QCOMPARE(ch0[9],QByteArray("17.000000000"));
+}
+void GuiTests::axisInputsAndPidStaySeparate(){
+    MainWindow w;w.m_log->clear();w.m_pos->setValue(17);w.m_vel->setValue(-2);w.m_vmax->setValue(3);w.m_velAcc->setValue(4);
+    w.m_acc->setValue(5);w.m_dec->setValue(6);w.m_jerk->setValue(7);w.m_extensions->setChecked(true);
+    w.m_p->setValue(.003);w.m_i->setValue(.04);w.m_d->setValue(.1);w.m_pidLoop->setCurrentIndex(1);w.m_p->setValue(6);w.m_d->setValue(16);
+    w.m_axisTabs->setCurrentIndex(1);QCOMPARE(w.m_axis->currentIndex(),2);QCOMPARE(w.m_pos->value(),0.0);QCOMPARE(w.m_vel->value(),10.0);
+    QVERIFY(!w.m_extensions->isChecked());QCOMPARE(w.m_pidLoop->currentIndex(),0);QCOMPARE(w.m_p->value(),.001);
+    w.m_pos->setValue(123);w.m_vel->setValue(8);w.m_vmax->setValue(9);w.m_velAcc->setValue(11);w.m_acc->setValue(12);w.m_dec->setValue(13);w.m_jerk->setValue(14);
+    w.m_p->setValue(.008);w.m_i->setValue(.09);w.m_d->setValue(.2);w.m_pidLoop->setCurrentIndex(1);w.m_p->setValue(8);w.m_d->setValue(18);
+    w.m_axisTabs->setCurrentIndex(0);QCOMPARE(w.m_pos->value(),17.0);QCOMPARE(w.m_vel->value(),-2.0);QCOMPARE(w.m_vmax->value(),3.0);QCOMPARE(w.m_velAcc->value(),4.0);
+    QCOMPARE(w.m_acc->value(),5.0);QCOMPARE(w.m_dec->value(),6.0);QCOMPARE(w.m_jerk->value(),7.0);QVERIFY(w.m_extensions->isChecked());
+    QCOMPARE(w.m_pidLoop->currentIndex(),1);QCOMPARE(w.m_p->value(),6.0);QCOMPARE(w.m_d->value(),16.0);
+    w.m_pidLoop->setCurrentIndex(0);QCOMPARE(w.m_p->value(),.003);QCOMPARE(w.m_i->value(),.04);QCOMPARE(w.m_d->value(),.1);
+    w.m_axisTabs->setCurrentIndex(1);QCOMPARE(w.m_pos->value(),123.0);QCOMPARE(w.m_vel->value(),8.0);QCOMPARE(w.m_vmax->value(),9.0);QCOMPARE(w.m_velAcc->value(),11.0);
+    QCOMPARE(w.m_acc->value(),12.0);QCOMPARE(w.m_dec->value(),13.0);QCOMPARE(w.m_jerk->value(),14.0);QCOMPARE(w.m_p->value(),8.0);QCOMPARE(w.m_d->value(),18.0);
+    w.m_pidLoop->setCurrentIndex(0);QCOMPARE(w.m_p->value(),.008);QCOMPARE(w.m_i->value(),.09);QCOMPARE(w.m_d->value(),.2);
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+    w.m_profileBox->setCurrentIndex(1);QCOMPARE(w.m_axis->currentIndex(),2);QVERIFY(!w.m_axisTabs->isEnabled());
+    w.m_axis->setCurrentIndex(0);QCOMPARE(w.m_axis->currentIndex(),2);QCOMPARE(w.m_selectedAxis,2);
+    w.m_profileBox->setCurrentIndex(0);QCOMPARE(w.m_axis->currentIndex(),0);QCOMPARE(w.m_pos->value(),17.0);
+}
+void GuiTests::axisFeedbackAndDebugStaySeparate(){
+    MainWindow w;w.m_demo=true;tt::DebugData ch2;ch2.rawPosition[2]=16777216;ch2.target=183;ch2.referencePosition=180.002;
+    ch2.command=2;ch2.velocity[2]=1.5;ch2.referenceVelocity=1;ch2.output=.2;ch2.hasMotionParameters=true;ch2.vmax=22;
+    w.ingestDebug(ch2);QCOMPARE(w.m_axes[0].debugSamples.size(),0);QCOMPARE(w.m_planningValues[0]->text(),QStringLiteral("—"));QVERIFY(std::isnan(w.m_localTargets[0]));
+    tt::DebugData ch0=ch2;ch0.axis=0;ch0.rawPosition[0]=8388608;ch0.target=91;ch0.referencePosition=90.001;ch0.command=4;ch0.velocity[0]=3.5;ch0.referenceVelocity=3;ch0.output=.4;ch0.vmax=11;ch0.lastError=10;
+    w.ingestDebug(ch0);QCOMPARE(w.m_planningValues[0]->text(),QStringLiteral("11.000"));QVERIFY(w.m_debugLabel->text().contains(QStringLiteral("CH0输出接线未确认")));
+    QCOMPARE(w.m_axes[0].debugSamples.size(),1);QCOMPARE(w.m_axes[2].debugSamples.size(),1);QCOMPARE(w.m_localTargets[0],91.0);QCOMPARE(w.m_localTargets[2],183.0);
+    const auto a=w.m_axes[0].debugSamples.last(),b=w.m_axes[2].debugSamples.last();QCOMPARE(a.velocity[1],3.5);QCOMPARE(b.velocity[1],1.5);
+    QVERIFY(qAbs(a.error[0]-.001)<1e-8);QVERIFY(qAbs(b.error[0]-.002)<1e-8);QCOMPARE(a.error[1],1.0);QCOMPARE(b.error[1],3.0);
+    tt::Telemetry t;t.position={{90,0,180}};w.ingest(t);QCOMPARE(w.m_samples.last().error[0],1.0);QCOMPARE(w.m_samples.last().error[2],3.0);
+    QTest::qWait(550);w.ingestDebug(ch2);w.updateUi();QVERIFY(w.m_planningState->text().contains(QStringLiteral("超时")));
+    w.m_axis->setCurrentIndex(2);QCOMPARE(w.m_planningValues[0]->text(),QStringLiteral("22.000"));QVERIFY(!w.m_planningState->text().contains(QStringLiteral("超时")));
+    w.m_axis->setCurrentIndex(0);QCOMPARE(w.m_planningValues[0]->text(),QStringLiteral("11.000"));QVERIFY(w.m_planningState->text().contains(QStringLiteral("超时")));
+    ch0.axis=1;w.ingestDebug(ch0);QCOMPARE(w.m_axes[0].debugSamples.size(),1);QCOMPARE(w.m_axes[1].debugSamples.size(),0);
+}
+void GuiTests::axisCommandsAndFeedbackGatesStaySeparate(){
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();tt::Telemetry t;t.hasStatus=true;t.status[2]=0x20;w.ingest(t);
+    auto lastFrame=[&]{
+        const QRegularExpression tx(QStringLiteral("演示，仅预览TX \\[[^\\r\\n]*\\] ([0-9A-F]{2}(?: [0-9A-F]{2})*)$"));
+        const auto match=tx.match(w.m_log->toPlainText());
+        return match.hasMatch()?QByteArray::fromHex(match.captured(1).toLatin1()):QByteArray();
+    };
+    w.m_log->clear();w.sendNumber("PSEL",w.m_pos);QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(w.m_log->toPlainText().contains("CH0"));
+    w.m_axis->setCurrentIndex(2);w.m_log->clear();w.sendNumber("PSEL",w.m_pos);auto raw=lastFrame();QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(2)),quint8(0));QCOMPARE(quint8(raw.at(20)),quint8(0x61));
+    t.status[0]=0x20;w.ingest(t);w.m_axis->setCurrentIndex(0);w.m_log->clear();w.findChild<QPushButton *>("enableCommand")->click();
+    raw=lastFrame();QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(2)),quint8(0x64));QCOMPARE(quint8(raw.at(20)),quint8(0));
+    w.m_axis->setCurrentIndex(2);w.m_log->clear();w.sendNumber("VSEL",w.m_vel);QCOMPARE(lastFrame().size(),32);
+    w.m_axis->setCurrentIndex(0);w.m_log->clear();w.sendNumber("PSEL",w.m_pos);QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    w.ingest(t);w.m_log->clear();w.sendNumber("PSEL",w.m_pos);raw=lastFrame();QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(2)),quint8(0x61));QCOMPARE(quint8(raw.at(20)),quint8(0));
+    for(int axis:{0,2}){
+        w.m_axis->setCurrentIndex(axis);w.m_extensions->setChecked(true);w.m_log->clear();w.sendNumber("PACC",w.m_acc);raw=lastFrame();QCOMPARE(raw.size(),24);QCOMPARE(quint8(raw.at(6)),quint8(axis+1));
+        w.m_log->clear();w.findChild<QPushButton *>("sendPidCommand")->click();raw=lastFrame();QCOMPARE(raw.size(),24);QCOMPARE(quint8(raw.at(2)),quint8(0xd3));QCOMPARE(quint8(raw.at(6)),quint8(axis+1));
+        for(const auto &action:QList<QPair<const char *,quint8>>{{"disableCommand",0x65},{"stopCurrentAxisCommand",0x62}}){
+            w.m_log->clear();w.findChild<QPushButton *>(action.first)->click();raw=lastFrame();QCOMPARE(raw.size(),32);
+            QCOMPARE(quint8(raw.at(2+9*axis)),action.second);QCOMPARE(quint8(raw.at(2+9*(2-axis))),quint8(0));QCOMPARE(quint8(raw.at(11)),quint8(0));
+        }
+    }
+    w.m_log->clear();w.findChild<QPushButton *>("stopCommand")->click();raw=lastFrame();QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(2)),quint8(0x62));QCOMPARE(quint8(raw.at(20)),quint8(0x62));QCOMPARE(quint8(raw.at(11)),quint8(0));
+    w.m_axis->setCurrentIndex(1);QCOMPARE(w.m_axis->currentIndex(),2); // 禁用项也不能由程序切换至CH1。
+    w.m_rawOpcode[1]->setCurrentIndex(w.m_rawOpcode[1]->findData(0x64));w.m_log->clear();w.findChild<QPushButton *>("sendRawCommand")->click();
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("CH1仅测角")));
+    QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
+}
+void GuiTests::prioritySafetyKeepsOtherAxisWork(){
+    for(int axis:{0,2})for(quint8 opcode:{quint8(0x62),quint8(0x65)}){
+        MainWindow w;QString error;const int other=2-axis;
+        std::array<tt::AxisCommand,3> commands;commands[axis]={0x61,17,3};commands[other]={0x69,-2,4};
+        const auto mixed=tt::buildControl(commands,w.contract(),&error);
+        commands[axis]={};const auto otherControl=tt::buildControl(commands,w.contract(),&error);
+        commands={};commands[axis]={0x61,17,3};const auto ownControl=tt::buildControl(commands,w.contract(),&error);
+        const auto ownParameter=tt::buildMotionParameter(axis+1,2,5,&error),otherParameter=tt::buildMotionParameter(other+1,2,6,&error);
+        const auto ownFinePid=tt::buildFinePid(axis+1,false,.001,.02,0,&error),otherFinePid=tt::buildFinePid(other+1,false,.003,.04,0,&error);
+        const auto ownPid=tt::buildPid(axis+1,true,5,0,15,&error),otherPid=tt::buildPid(other+1,true,6,0,16,&error);
+        const auto global=tt::buildDebugSwitch(true,20);
+        for(const auto &frame:QList<QByteArray>{otherParameter,ownParameter,mixed,ownControl,otherControl,ownFinePid,otherFinePid,ownPid,otherPid,global})
+            QVERIFY(w.queueTx(frame,QStringLiteral("待发送工作"),false));
+        commands={};commands[axis].opcode=opcode;const auto urgent=tt::buildControl(commands,w.contract(),&error);
+        QVERIFY(w.queueTx(urgent,QStringLiteral("当前轴停车/开环"),true));
+        const QList<QByteArray> expected={urgent,otherParameter,otherControl,otherControl,otherFinePid,otherPid,global};
+        QCOMPARE(w.m_queue.size(),expected.size());for(int n=0;n<expected.size();++n)QCOMPARE(w.m_queue.at(n).bytes,expected[n]);
+        QCOMPARE(quint8(w.m_queue.at(2).bytes.at(31)),tt::sum(w.m_queue.at(2).bytes,0,31));
+        w.m_queue.clear();for(int n=0;n<32;++n)QVERIFY(w.queueTx(otherParameter,QStringLiteral("另一轴的满队列"),false));
+        QVERIFY(w.queueTx(urgent,QStringLiteral("满队列时仍优先停车/开环"),true));QCOMPARE(w.m_queue.size(),33);QCOMPARE(w.m_queue.head().bytes,urgent);
+        for(int n=1;n<w.m_queue.size();++n)QCOMPARE(w.m_queue.at(n).bytes,otherParameter);
+        QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));
+    }
+}
+void GuiTests::allAxisStopCancelsBothAxesWork(){
+    MainWindow w;QString error;std::array<tt::AxisCommand,3> commands;commands[0]={0x61,17,3};commands[2]={0x69,-2,4};
+    QVERIFY(w.queueTx(tt::buildControl(commands,w.contract(),&error),QStringLiteral("双轴控制"),false));
+    for(int axis:{0,2}){
+        QVERIFY(w.queueTx(tt::buildMotionParameter(axis+1,2,5,&error),QStringLiteral("规划参数"),false));
+        QVERIFY(w.queueTx(tt::buildFinePid(axis+1,false,.001,.02,0,&error),QStringLiteral("浮点PID"),false));
+        QVERIFY(w.queueTx(tt::buildPid(axis+1,true,5,0,15,&error),QStringLiteral("C6 PID"),false));
+    }
+    const auto global=tt::buildDebugSwitch(true,20);QVERIFY(w.queueTx(global,QStringLiteral("全局调试开关"),false));
+    w.m_pending={tt::buildMotionParameter(3,3,8,&error),QStringLiteral("尚未提交的CH2参数")};w.m_waiting=true;w.m_writeOffset=0;
+    commands={};commands[0].opcode=commands[2].opcode=0x62;const auto urgent=tt::buildControl(commands,w.contract(),&error);
+    QVERIFY(w.queueTx(urgent,QStringLiteral("全部停车"),true));QCOMPARE(w.m_queue.size(),2);QCOMPARE(w.m_queue.head().bytes,urgent);QCOMPARE(w.m_queue.at(1).bytes,global);
+    QVERIFY(!w.m_waiting);QVERIFY(w.m_pending.bytes.isEmpty());QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::prioritySafetyPreservesPendingFrameBoundaries(){
+    for(int offset:{0,7}){
+        MainWindow w;QString error;std::array<tt::AxisCommand,3> commands;commands[0]={0x61,17,3};commands[2]={0x69,-2,4};
+        const auto original=tt::buildControl(commands,w.contract(),&error);commands[0]={};const auto onlyCh2=tt::buildControl(commands,w.contract(),&error);
+        commands={};commands[0].opcode=0x62;const auto urgent=tt::buildControl(commands,w.contract(),&error);
+        const auto otherParameter=tt::buildMotionParameter(3,2,6,&error),ownParameter=tt::buildMotionParameter(1,2,5,&error);
+        QVERIFY(w.queueTx(otherParameter,QStringLiteral("CH2待发送参数"),false));QVERIFY(w.queueTx(ownParameter,QStringLiteral("CH0待取消参数"),false));
+        w.m_pending={original,QStringLiteral("原双轴帧")};w.m_waiting=true;w.m_writeOffset=offset;w.m_txTimer.start();
+        QVERIFY(w.queueTx(urgent,QStringLiteral("CH0停车"),true));QCOMPARE(w.m_queue.head().bytes,urgent);
+        if(offset==0){
+            QVERIFY(!w.m_waiting);QVERIFY(w.m_pending.bytes.isEmpty());QVERIFY(!w.m_txTimer.isActive());QCOMPARE(w.m_queue.size(),3);
+            QCOMPARE(w.m_queue.at(1).bytes,onlyCh2);QCOMPARE(w.m_queue.at(2).bytes,otherParameter);
+        }else{
+            QVERIFY(w.m_waiting);QVERIFY(w.m_priorityAfterPending);QCOMPARE(w.m_pending.bytes,original);QCOMPARE(w.m_writeOffset,qint64(offset));
+            QCOMPARE(w.m_queue.size(),2);QCOMPARE(w.m_queue.at(1).bytes,otherParameter);
+            QByteArray wire=original.left(offset);wire+=w.m_pending.bytes.mid(offset);w.m_writeOffset=original.size();w.finishSubmittedWrite();wire+=w.m_queue.head().bytes;
+            QCOMPARE(wire,original+urgent);QVERIFY(!w.m_waiting);QVERIFY(!w.m_priorityAfterPending);QCOMPARE(w.m_queue.at(1).bytes,otherParameter);
+        }
+        QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));
+    }
+    MainWindow w;QString error;const auto pending=tt::buildMotionParameter(3,2,6,&error);
+    w.m_pending={pending,QStringLiteral("尚未写入的CH2参数")};w.m_waiting=true;w.m_writeOffset=0;
+    std::array<tt::AxisCommand,3> commands;commands[0].opcode=0x62;const auto urgent=tt::buildControl(commands,w.contract(),&error);
+    QVERIFY(w.queueTx(urgent,QStringLiteral("CH0停车"),true));QCOMPARE(w.m_queue.size(),2);QCOMPARE(w.m_queue.head().bytes,urgent);QCOMPARE(w.m_queue.at(1).bytes,pending);
+    QVERIFY(!w.m_waiting);QVERIFY(w.m_pending.bytes.isEmpty());QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));
+}
+QTEST_MAIN(GuiTests)
+#include "gui_tests.moc"

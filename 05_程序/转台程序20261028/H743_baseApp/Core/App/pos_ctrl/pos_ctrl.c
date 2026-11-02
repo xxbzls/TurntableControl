@@ -1,0 +1,674 @@
+/*=============================================================================
+ * 位置运动规划+级联跟踪。规划及速度指令每1ms更新，随后下一拍速度PID
+ * 使用该指令；微步直写DAC保持原调用顺序及输出互斥。
+ * 目标/运动参数由主循环仅写对齐volatile float邮箱；规划状态仅ISR修改。
+ * 规划采用分段恒加速度、精确跨段积分，支持三角形/梯形及途中反向。
+ *=============================================================================*/
+#include "pos_ctrl.h"
+#include "../fpga_io/fpga_io.h"
+#include "../vel_ctrl/vel_ctrl.h"
+#include <math.h>
+#include <string.h>
+
+#define POS_PLAN_PHASES 5u
+#define POS_DT 0.001
+
+/* Mailboxes, planner, jerk limiter, microstep and statistics are per-axis. */
+typedef struct {
+    float kp, ki, kd;
+    volatile float target, vmax, acc, dec, jerk;
+    double ref_pos, ref_vel, goal;
+    double phase_acc[POS_PLAN_PHASES], phase_left[POS_PLAN_PHASES];
+    uint8_t phase_count, phase_idx;
+    float planned_target, planned_vmax, planned_acc, planned_dec;
+    double cmd_vel, cmd_acc;
+    float ref_pos_pub, ref_vel_pub;
+    uint8_t zone, push;
+    float dir, u, ang0;
+    uint16_t fine_t;
+    float out_v;
+    uint8_t active_prev;
+    uint16_t still_cnt;
+    uint8_t in_pos;
+    float hist[POS_CTRL_STAT_N];
+    uint16_t hist_idx;
+    uint32_t stops;
+} PosCtrl_State_t;
+
+#define POS_CTRL_STATE_INITIALIZER { \
+    .kp = POS_CTRL_DEF_KP, .ki = POS_CTRL_DEF_KI, .kd = POS_CTRL_DEF_KD, \
+    .vmax = POS_CTRL_DEF_VMAX, .acc = POS_CTRL_DEF_ACC, \
+    .dec = POS_CTRL_DEF_DEC, .jerk = POS_CTRL_DEF_JERK \
+}
+static PosCtrl_State_t s_axes[2] = {
+    POS_CTRL_STATE_INITIALIZER, POS_CTRL_STATE_INITIALIZER
+};
+
+static PosCtrl_State_t *pos_state(uint8_t axis)
+{
+    if (axis == 0u) return &s_axes[0];
+    if (axis == 2u) return &s_axes[1];
+    return 0;
+}
+
+static float wrap180(float e)
+{
+    while (e >= 180.0f) e -= 360.0f;
+    while (e < -180.0f) e += 360.0f;
+    return e;
+}
+
+static float wrap360(float a)
+{
+    while (a >= 360.0f) a -= 360.0f;
+    while (a < 0.0f) a += 360.0f;
+    return a;
+}
+
+static float enc_deg(const FPGA_IO_Enc_t *e)
+{
+    return (float)((double)e->position * 360.0 /
+                   (double)((uint64_t)1 << POS_CTRL_ENC_BITS));
+}
+
+static uint16_t pos_volt_to_code(float v)
+{
+    int c;
+    if (v > 5.0f)  v = 5.0f;
+    if (v < -5.0f) v = -5.0f;
+    c = (int)((v + 5.0f) * 6553.5f);
+    if (c < 0) c = 0;
+    if (c > 65535) c = 65535;
+    return (uint16_t)c;
+}
+
+/* 添加一个恒加速度段；最多为制动、加速、匀速、减速四段。 */
+static void pos_plan_add(PosCtrl_State_t *s, double acceleration, double seconds)
+{
+    if (seconds > 0.0 && s->phase_count < POS_PLAN_PHASES) {
+        s->phase_acc[s->phase_count] = acceleration;
+        s->phase_left[s->phase_count] = seconds;
+        s->phase_count++;
+    }
+}
+
+/* 从当前规划位置/速度重规划。当前速度朝反向或来不及刹停时，先按
+ * PDEC停下（允许必要的规划过冲），然后再到新目标；不瞬间反向。 */
+static void pos_plan_build(PosCtrl_State_t *s, float vmax, float acc, float dec)
+{
+    double x = s->ref_pos;
+    double v = s->ref_vel;
+    double distance = s->goal - x;
+    double direction = (distance >= 0.0) ? 1.0 : -1.0;
+    double speed = direction * v;
+    double peak, acc_distance, dec_distance;
+
+    s->phase_count = 0u;
+    s->phase_idx = 0u;
+    if (speed < 0.0 || speed * speed / (2.0 * dec) > fabs(distance)) {
+        double seconds = fabs(v) / dec;
+        pos_plan_add(s, (v > 0.0) ? -dec : dec, seconds);
+        x += 0.5 * v * seconds;
+        v = 0.0;
+    }
+    distance = s->goal - x;
+    direction = (distance >= 0.0) ? 1.0 : -1.0;
+    distance = fabs(distance);
+    speed = direction * v;
+
+    /* 在线降低最大速度：先按减速度降到新上限，不能直接裁掉当前速度。 */
+    if (speed > vmax) {
+        double seconds = (speed - vmax) / dec;
+        pos_plan_add(s, -direction * dec, seconds);
+        distance -= (speed * speed - (double)vmax * vmax) / (2.0 * dec);
+        speed = vmax;
+    }
+    if (distance < 0.0) distance = 0.0;  /* 浮点舍入保护 */
+    peak = sqrt((2.0 * acc * dec * distance + dec * speed * speed) /
+                ((double)acc + dec));
+    if (peak > vmax) peak = vmax;
+    if (peak < speed) peak = speed;
+    acc_distance = (peak * peak - speed * speed) / (2.0 * acc);
+    dec_distance = peak * peak / (2.0 * dec);
+    pos_plan_add(s, direction * acc, (peak - speed) / acc);
+    if (peak > 0.0 && distance > acc_distance + dec_distance) {
+        pos_plan_add(s, 0.0, (distance - acc_distance - dec_distance) / peak);
+    }
+    pos_plan_add(s, -direction * dec, peak / dec);
+    if (s->phase_count == 0u) {
+        s->ref_pos = s->goal;
+        s->ref_vel = 0.0;
+    }
+}
+
+/* 在1ms内可跨越段边界，位置和速度连续；终点仅消除积分舍入误差。 */
+static void pos_plan_step(PosCtrl_State_t *s)
+{
+    double dt = POS_DT;
+    while (dt > 0.0 && s->phase_idx < s->phase_count) {
+        double left = s->phase_left[s->phase_idx];
+        double t = (left < dt) ? left : dt;
+        double a = s->phase_acc[s->phase_idx];
+        s->ref_pos += s->ref_vel * t + 0.5 * a * t * t;
+        s->ref_vel += a * t;
+        dt -= t;
+        s->phase_left[s->phase_idx] -= t;
+        if (s->phase_left[s->phase_idx] <= 0.0) s->phase_idx++;
+    }
+    if (s->phase_idx >= s->phase_count) {
+        s->ref_pos = s->goal;
+        s->ref_vel = 0.0;
+    }
+    /* 同时平移目标，保留跨0/360度的既定方向和连续距离。 */
+    while (s->ref_pos >= 360.0) { s->ref_pos -= 360.0; s->goal -= 360.0; }
+    while (s->ref_pos < 0.0) { s->ref_pos += 360.0; s->goal += 360.0; }
+    s->ref_pos_pub = wrap360((float)s->ref_pos);
+    s->ref_vel_pub = (float)s->ref_vel;
+}
+
+/* 从本拍加速度开始，以最大jerk逐拍降到0时，消耗的速度差为
+ * dt * (a + max(a-Jdt,0) + ...)。反解此离散制动距离，提前收加速度，
+ * 固定请求可单调到达且最终加速度为0；不能在撞到请求后硬裁速度。
+ * double保留小于float ULP的1ms增量，避免低jerk/高速时状态停滞。 */
+static double pos_command_acc_bound(double distance, double jerk)
+{
+    double da = jerk * POS_DT;
+    double n;
+    if (distance <= 0.0) return 0.0;
+    n = floor(sqrt(0.25 + 2.0 * distance / (da * POS_DT)) - 0.5);
+    return distance / ((n + 1.0) * POS_DT) + 0.5 * n * da;
+}
+
+/* 反向先平滑停到0且收尽加速度，再向新方向加速。在线降低上限或
+ * 请求突变时，旧加速度必须按jerk收回，允许物理上必要的暂时超限；
+ * 固定上限的制动包络同时约束两侧，避免追踪请求变化造成额外超速。 */
+static double pos_command_step(PosCtrl_State_t *s, double requested, float vmax, float acc,
+                               float dec, float jerk)
+{
+    double delta, target_acc, limit, bound;
+    double da = (double)jerk * POS_DT;
+    double next;
+
+    if (s->cmd_vel * requested < 0.0 ||
+        (s->cmd_vel == 0.0 && s->cmd_acc != 0.0)) {
+        requested = 0.0;
+    }
+    delta = requested - s->cmd_vel;
+    /* 同向增速用PACC；减速及反向制动用PDEC。 */
+    limit = (s->cmd_vel * requested >= 0.0 &&
+             fabs(requested) > fabs(s->cmd_vel)) ? acc : dec;
+    target_acc = pos_command_acc_bound(fabs(delta), jerk);
+    if (target_acc > limit) target_acc = limit;
+    if (delta < 0.0) target_acc = -target_acc;
+
+    bound = pos_command_acc_bound((double)vmax - s->cmd_vel, jerk);
+    if (target_acc > bound) target_acc = bound;
+    bound = -pos_command_acc_bound((double)vmax + s->cmd_vel, jerk);
+    if (target_acc < bound) target_acc = bound;
+
+    if (target_acc > s->cmd_acc + da) target_acc = s->cmd_acc + da;
+    if (target_acc < s->cmd_acc - da) target_acc = s->cmd_acc - da;
+    next = s->cmd_vel + target_acc * POS_DT;
+    /* 仅清除积分舍入；加速度仍由本拍实际速度增量计算，不提前清零。 */
+    if (fabs(next - requested) < 1.0e-13 && fabs(target_acc) <= da &&
+        fabs((requested - s->cmd_vel) / POS_DT - s->cmd_acc) <= da * 1.000001) {
+        next = requested;
+        target_acc = (next - s->cmd_vel) / POS_DT;
+    }
+    s->cmd_acc = target_acc;
+    return next;
+}
+
+/* 终段状态复位（进入微步区时调用） */
+#if POS_CTRL_MICRO_ENABLE
+static void pos_fine_reset(PosCtrl_State_t *s)
+{
+    s->push = 0u;
+    s->fine_t = POS_CTRL_MICRO_REST_MS;
+    s->dir = 0.0f;
+    s->u = POS_CTRL_MICRO_U;
+    s->ang0 = 0.0f;
+}
+#endif
+
+void PosCtrl_InitAxis(uint8_t axis)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return;
+
+    s->target = 0.0f;
+    s->vmax = POS_CTRL_DEF_VMAX;
+    s->acc = POS_CTRL_DEF_ACC;
+    s->dec = POS_CTRL_DEF_DEC;
+    s->jerk = POS_CTRL_DEF_JERK;
+    s->ref_pos = s->ref_vel = s->goal = 0.0;
+    s->phase_count = s->phase_idx = 0u;
+    s->planned_target = 0.0f;
+    s->planned_vmax = s->vmax;
+    s->planned_acc = s->acc;
+    s->planned_dec = s->dec;
+    s->cmd_vel = s->cmd_acc = 0.0f;
+    s->ref_pos_pub = s->ref_vel_pub = 0.0f;
+    s->zone = 0u;                        /* 0=行程 */
+    s->push = 0u;
+    s->dir = 0.0f;
+    s->u = POS_CTRL_MICRO_U;
+    s->ang0 = 0.0f;
+    s->fine_t = 0u;
+    s->out_v = 0.0f;
+    s->active_prev = 0u;
+    s->kp = POS_CTRL_DEF_KP;
+    s->ki = POS_CTRL_DEF_KI;
+    s->kd = POS_CTRL_DEF_KD;
+    s->still_cnt = 0u;
+    s->in_pos = 0u;
+    s->hist_idx = 0u;
+    s->stops = 0u;
+    for (uint16_t i = 0u; i < POS_CTRL_STAT_N; ++i) {
+        s->hist[i] = 0.0f;
+    }
+}
+
+void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return;
+
+    const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
+    const float angle = enc_deg(e);
+    const float target = s->target; /* 同拍使用一致的邮箱快照 */
+    const float vmax = s->vmax;
+    const float acc = s->acc;
+    const float dec = s->dec;
+    const float jerk = s->jerk;
+    const float err = wrap180(target - angle);
+    const float aerr = (err >= 0.0f) ? err : -err;
+    VelCtrl_Status_t vc;
+    float avel;
+
+    VelCtrl_GetStatusAxis(axis, &vc);
+    avel = (vc.vel_dps >= 0.0f) ? vc.vel_dps : -vc.vel_dps;
+    /* 失活：清终段状态（DAC输出归vel_ctrl——其停机路径已归零） */
+    if (active == 0u) {
+        if (s->active_prev != 0u) {
+            FPGA_IO_DAC_WriteIsr(axis, pos_volt_to_code(0.0f));
+        }
+        s->active_prev = 0u;
+        s->ref_pos = s->goal = angle;
+        s->ref_vel = 0.0;
+        s->phase_count = s->phase_idx = 0u;
+        s->cmd_vel = 0.0f;
+        s->cmd_acc = 0.0f;
+        s->ref_pos_pub = angle;
+        s->ref_vel_pub = 0.0f;
+        s->zone = 0u;
+        s->push = 0u;
+        s->dir = 0.0f;
+        s->u = POS_CTRL_MICRO_U;
+        s->ang0 = 0.0f;
+        s->fine_t = 0u;
+        s->out_v = 0.0f;
+        s->still_cnt = 0u;
+        s->in_pos = 0u;
+        VelCtrl_SetOutputHoldAxis(axis, 0u);
+        return;
+    }
+    if (s->active_prev == 0u) {
+        s->ref_pos = angle;
+        s->ref_vel = vc.vel_dps;
+        s->cmd_vel = vc.target_ramp;
+        s->cmd_acc = 0.0f;
+        s->goal = s->ref_pos + wrap180(target - angle);
+        s->planned_target = target;
+        s->planned_vmax = vmax;
+        s->planned_acc = acc;
+        s->planned_dec = dec;
+        pos_plan_build(s, vmax, acc, dec);
+        s->zone = 0u;
+        VelCtrl_ResetIntegratorAxis(axis);
+    } else if (target != s->planned_target || vmax != s->planned_vmax ||
+               acc != s->planned_acc || dec != s->planned_dec) {
+        if (target != s->planned_target) {
+            /* 目标只在ISR改规划，保持规划位置/速度连续；单圈最短路径。 */
+            s->goal = s->ref_pos + wrap180(target - (float)s->ref_pos);
+            s->still_cnt = 0u;
+            s->in_pos = 0u;
+        }
+        s->planned_target = target;
+        s->planned_vmax = vmax;
+        s->planned_acc = acc;
+        s->planned_dec = dec;
+        pos_plan_build(s, vmax, acc, dec);
+        s->zone = 0u;
+        s->push = 0u;
+    }
+    s->active_prev = 1u;
+    pos_plan_step(s);
+
+    /* 区选择（位置滞回+速度门控）：未降到低速前保持级联速度环，
+     * 让速度环继续完成制动，避免微步直写阶段承接较大惯性。 */
+#if POS_CTRL_MICRO_ENABLE
+    if (s->zone == 0u && s->phase_idx >= s->phase_count &&
+        aerr <= POS_CTRL_MICRO_ENTER && avel <= POS_CTRL_MICRO_V_ENTER &&
+        s->cmd_vel == 0.0 && s->cmd_acc == 0.0) {
+        s->zone = 1u;
+        pos_fine_reset(s);
+    } else if (s->zone == 1u && aerr > POS_CTRL_MICRO_EXIT) {
+        s->zone = 0u;
+    }
+#else
+    /* 编译期禁止微步时，强制保持行程级联区，速度环始终负责DAC输出。 */
+    s->zone = 0u;
+#endif
+
+    if (s->zone == 0u) {
+        /* 行程段必须交还DAC给速度内环。此函数运行在VelCtrl_1msIsr之后，
+         * 状态对下一拍生效；若仍保持hold=1，速度环不会写DAC，位置无法动。 */
+        VelCtrl_SetOutputHoldAxis(axis, 0u);
+        /* 规划速度前馈+规划位置误差修正；D仅阻尼速度偏差。
+         * 若沿用-Kd×实际速度，会抵消正常规划匀速，无法按设定速度运行。 */
+        float track_err = wrap180(s->ref_pos_pub - angle);
+        float w = s->ref_vel_pub + s->kp * track_err -
+                  s->kd * (vc.vel_dps - s->ref_vel_pub);
+        if (w > vmax) w = vmax;
+        if (w < -vmax) w = -vmax;
+        /* 微步候选区先经相同jerk限制平滑收速，速度/加速度均归零后
+         * 才能在下一拍交给微步，禁止入口直接清掉尚在运动的指令。 */
+#if POS_CTRL_MICRO_ENABLE
+        if (s->phase_idx >= s->phase_count &&
+            aerr <= POS_CTRL_MICRO_ENTER && avel <= POS_CTRL_MICRO_V_ENTER) {
+            w = 0.0f;
+        }
+#endif
+        s->cmd_vel = pos_command_step(s, w, vmax, acc, dec, jerk);
+        VelCtrl_SetTargetFastAxis(axis, s->cmd_vel);
+        s->out_v = vc.out_v; /* 本拍速度环已按上一拍指令写DAC，发布真实内环输出 */
+    } else {
+        /* ---- 微步段：旁路内环，直接电压 ---- */
+        float v_out = 0.0f;
+
+        /* 微步直写对应轴DAC时屏蔽该轴内环，确保每轴DAC单一写者。 */
+        VelCtrl_SetOutputHoldAxis(axis, 1u);
+        s->cmd_vel = 0.0f;
+        s->cmd_acc = 0.0f;
+        VelCtrl_SetTargetFastAxis(axis, 0.0f);
+        if (aerr <= POS_CTRL_SETTLE_TOL) {
+            v_out = 0.0f;                   /* 带内：0V静摩擦锁定 */
+            s->push = 0u;
+            s->fine_t = POS_CTRL_MICRO_REST_MS;
+            if (s->u > POS_CTRL_MICRO_U) {
+                s->u = POS_CTRL_MICRO_U;
+            }
+        } else if (s->push == 0u) {
+            v_out = 0.0f;
+            s->fine_t++;
+            if (s->fine_t >= POS_CTRL_MICRO_REST_MS) {
+                s->push = 1u;
+                s->fine_t = 0u;
+                s->dir = (err >= 0.0f) ? 1.0f : -1.0f;
+                s->ang0 = angle;
+            }
+        } else {
+            /* 编码器角度按单圈回绕；用最短环绕差，避免跨0/360度时把
+             * 约360度的数值跳变误判成单步位移已达上限。 */
+            float disp = wrap180(angle - s->ang0);
+
+            v_out = s->dir * s->u;
+            s->fine_t++;
+            if (disp < 0.0f) disp = -disp;
+            if (disp >= POS_CTRL_MICRO_CAP) {
+                /* 已走满一步：本拍立即撤电压。原来本拍仍写s_u，会多推
+                 * 整整1ms（约再走1个CAP），使单步位移接近2×CAP并造成
+                 * 固定单向过冲，终段残差总停在死区边界上。 */
+                v_out = 0.0f;
+                if (s->u > POS_CTRL_MICRO_U) {   /* 走满一步：降压 */
+                    s->u -= POS_CTRL_MICRO_U_ESC;
+                }
+                s->push = 0u;
+                s->fine_t = 0u;
+            } else if (s->fine_t >= POS_CTRL_MICRO_TMAX_MS) {
+                s->u += POS_CTRL_MICRO_U_ESC;    /* 堵转：升压重试 */
+                if (s->u > POS_CTRL_MICRO_U_MAX) {
+                    s->u = POS_CTRL_MICRO_U_MAX;
+                }
+                s->push = 0u;
+                s->fine_t = 0u;
+            } else if (vc.vel_dps > POS_CTRL_MICRO_V_ABORT ||
+                       vc.vel_dps < -POS_CTRL_MICRO_V_ABORT) {
+                s->u = POS_CTRL_MICRO_U;         /* 失控保护：降压回基准 */
+                s->push = 0u;
+                s->fine_t = 0u;
+            }
+        }
+        s->out_v = v_out;
+        FPGA_IO_DAC_WriteIsr(axis, pos_volt_to_code(v_out));
+    }
+
+    /* 规划结束、最终位置误差及实际速度持续满足条件才判到位。
+     * 微步关闭时只置标志，不切断速度环，继续保持位置跟踪。 */
+    if (s->phase_idx >= s->phase_count && aerr <= POS_CTRL_SETTLE_TOL &&
+        avel <= POS_CTRL_MICRO_V_ENTER) {
+        if (s->still_cnt < POS_CTRL_SETTLE_MS) s->still_cnt++;
+    } else {
+        s->still_cnt = 0u;
+    }
+    if (s->in_pos == 0u && s->still_cnt >= POS_CTRL_SETTLE_MS) {
+        s->hist[s->hist_idx] = err;               /* 记录到位残差 */
+        s->hist_idx = (uint16_t)((s->hist_idx + 1u) % POS_CTRL_STAT_N);
+        if (s->stops != 0xFFFFFFFFu) s->stops++;
+    }
+    s->in_pos = (s->still_cnt >= POS_CTRL_SETTLE_MS) ? 1u : 0u;
+}
+
+void PosCtrl_SetTargetPosAxis(uint8_t axis, float deg)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return;
+
+    if (!isfinite(deg)) return;
+    if (deg > POS_CTRL_TARGET_LIMIT)  deg = POS_CTRL_TARGET_LIMIT;
+    if (deg < 0.0f)                   deg = 0.0f;
+    s->target = wrap360(deg);
+}
+
+int PosCtrl_SetPidPAxis(uint8_t axis, float kp, float ki, float kd)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return -1;
+
+    if (!isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
+        kp < 0.0f || ki < 0.0f || kd < 0.0f) {
+        return -1;
+    }
+    s->kp = kp;
+    s->ki = ki;                              /* 预留 */
+    s->kd = kd;                              /* 相对规划速度的阻尼 */
+    return 0;
+}
+
+int PosCtrl_SetVMaxAxis(uint8_t axis, float dps)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return -1;
+
+    if (!isfinite(dps) || dps < POS_CTRL_MOTION_MIN || dps > POS_CTRL_W_LIMIT)
+        return -1;
+    s->vmax = dps;
+    return 0;
+}
+
+int PosCtrl_SetAccAxis(uint8_t axis, float dps2)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return -1;
+
+    if (!isfinite(dps2) || dps2 < POS_CTRL_MOTION_MIN || dps2 > POS_CTRL_ACCEL_LIMIT)
+        return -1;
+    s->acc = dps2;
+    return 0;
+}
+
+int PosCtrl_SetDecAxis(uint8_t axis, float dps2)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return -1;
+
+    if (!isfinite(dps2) || dps2 < POS_CTRL_MOTION_MIN || dps2 > POS_CTRL_ACCEL_LIMIT)
+        return -1;
+    s->dec = dps2;
+    return 0;
+}
+
+int PosCtrl_SetJerkAxis(uint8_t axis, float dps3)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return -1;
+
+    if (!isfinite(dps3) || dps3 < POS_CTRL_MOTION_MIN || dps3 > POS_CTRL_JERK_LIMIT)
+        return -1;
+    s->jerk = dps3;
+    return 0;
+}
+
+void PosCtrl_GetStatusAxis(uint8_t axis, PosCtrl_Status_t *st)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (st == 0) return;
+    if (s == 0) {
+        memset(st, 0, sizeof(*st));
+        return;
+    }
+
+    const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);		
+    float angle = enc_deg(e);
+
+    st->active = s->active_prev;
+    st->zone = s->zone;
+    st->in_position = s->in_pos;
+    st->target = s->target;
+    st->err = wrap180(s->target - angle);
+    st->out_v = s->out_v;
+    st->vmax = s->vmax;
+    st->acc = s->acc;
+    st->dec = s->dec;
+    st->jerk = s->jerk;
+    st->ref_pos = s->ref_pos_pub;
+    st->ref_vel = s->ref_vel_pub;
+    st->profile_busy = (s->phase_idx < s->phase_count) ? 1u : 0u;
+}
+
+void PosCtrl_GetPosStatAxis(uint8_t axis, PosCtrl_PosStat_t *st)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (st == 0) return;
+    if (s == 0) {
+        memset(st, 0, sizeof(*st));
+        return;
+    }
+
+    uint16_t n, i;
+    float sum = 0.0f;
+
+    st->stops = s->stops;
+    n = (s->stops < POS_CTRL_STAT_N) ? (uint16_t)s->stops : (uint16_t)POS_CTRL_STAT_N;
+    st->count = n;
+    st->last = (n > 0u)
+             ? s->hist[(uint16_t)((s->hist_idx + POS_CTRL_STAT_N - 1u) % POS_CTRL_STAT_N)]
+             : 0.0f;
+    if (n == 0u) {
+        st->mean = 0.0f;
+        st->min = 0.0f;
+        st->max = 0.0f;
+        st->range = 0.0f;
+        st->sigma = 0.0f;
+        return;
+    }
+    st->min = s->hist[0];
+    st->max = s->hist[0];
+    for (i = 0u; i < n; ++i) {
+        sum += s->hist[i];
+        if (s->hist[i] < st->min) st->min = s->hist[i];
+        if (s->hist[i] > st->max) st->max = s->hist[i];
+    }
+    st->mean = sum / (float)n;
+    st->range = st->max - st->min;
+    {
+        float ss = 0.0f;
+        for (i = 0u; i < n; ++i) {
+            float d = s->hist[i] - st->mean;
+            ss += d * d;
+        }
+        st->sigma = sqrtf(ss / (float)n);
+    }
+}
+
+void PosCtrl_ResetPosStatAxis(uint8_t axis)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return;
+
+    uint16_t i;
+
+    for (i = 0u; i < POS_CTRL_STAT_N; ++i) {
+        s->hist[i] = 0.0f;
+    }
+    s->hist_idx = 0u;
+    s->stops = 0u;
+}
+
+/* Legacy entrypoints keep the original CH2 behavior. */
+void PosCtrl_Init(void)
+{
+    PosCtrl_InitAxis(2u);
+}
+
+void PosCtrl_1msIsr(uint8_t active)
+{
+    PosCtrl_1msIsrAxis(2u, active);
+}
+
+void PosCtrl_SetTargetPos(float deg)
+{
+    PosCtrl_SetTargetPosAxis(2u, deg);
+}
+
+int PosCtrl_SetPidP(float kp, float ki, float kd)
+{
+    return PosCtrl_SetPidPAxis(2u, kp, ki, kd);
+}
+
+int PosCtrl_SetVMax(float dps)
+{
+    return PosCtrl_SetVMaxAxis(2u, dps);
+}
+
+int PosCtrl_SetAcc(float dps2)
+{
+    return PosCtrl_SetAccAxis(2u, dps2);
+}
+
+int PosCtrl_SetDec(float dps2)
+{
+    return PosCtrl_SetDecAxis(2u, dps2);
+}
+
+int PosCtrl_SetJerk(float dps3)
+{
+    return PosCtrl_SetJerkAxis(2u, dps3);
+}
+
+void PosCtrl_GetStatus(PosCtrl_Status_t *st)
+{
+    PosCtrl_GetStatusAxis(2u, st);
+}
+
+void PosCtrl_GetPosStat(PosCtrl_PosStat_t *st)
+{
+    PosCtrl_GetPosStatAxis(2u, st);
+}
+
+void PosCtrl_ResetPosStat(void)
+{
+    PosCtrl_ResetPosStatAxis(2u);
+}
+

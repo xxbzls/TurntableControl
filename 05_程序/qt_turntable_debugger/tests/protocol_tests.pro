@@ -1,0 +1,9 @@
+QT += core testlib
+QT -= gui
+CONFIG += console testcase c++14
+TEMPLATE = app
+TARGET = protocol_tests
+SOURCES += protocol_tests.cpp ../src/protocol.cpp
+HEADERS += ../src/protocol.h
+INCLUDEPATH += ../src
+msvc: QMAKE_CXXFLAGS += /utf-8

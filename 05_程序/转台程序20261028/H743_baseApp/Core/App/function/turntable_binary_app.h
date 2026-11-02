@@ -1,0 +1,12 @@
+#ifndef TURNTABLE_BINARY_APP_H
+#define TURNTABLE_BINARY_APP_H
+#include <stdint.h>
+void Binary_Init(void);
+void Binary_Task(void);
+void Binary_BeforeControlAxes(void);
+void Binary_AfterControlAxes(void);
+uint8_t Binary_VelocityMode(uint8_t axis);
+/* 改造前CH2接口；供旧ASCII/离线回归兼容，不影响CH0独立状态。 */
+void Binary_BeforeControl(uint8_t *velocity_mode);
+void Binary_AfterControl(uint8_t velocity_mode);
+#endif

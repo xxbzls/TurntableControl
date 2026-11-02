@@ -1,0 +1,5 @@
+# Preserve the current engineering files exactly, including their line endings.
+* -text
+*.docx binary
+*.pdf binary
+*.png binary

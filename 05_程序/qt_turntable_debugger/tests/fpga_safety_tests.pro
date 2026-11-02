@@ -1,0 +1,10 @@
+QT += core testlib
+QT -= gui
+CONFIG += console testcase c++14
+TEMPLATE = app
+TARGET = fpga_safety_tests
+isEmpty(FIRMWARE): FIRMWARE = $$PWD/../../转台程序20261028/H743_baseApp/Core/App
+DEFINES += TT_FPGA_IO_HOST_TEST
+INCLUDEPATH += fpga_stubs $$FIRMWARE/fpga_io
+SOURCES += fpga_safety_tests.cpp $$FIRMWARE/fpga_io/fpga_io.c
+HEADERS += fpga_stubs/stm32h7xx.h $$FIRMWARE/fpga_io/fpga_io.h

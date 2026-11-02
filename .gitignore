@@ -1,0 +1,56 @@
+# Local build output and deployed applications
+**/build*/
+**/dist*/
+**/release/
+**/debug/
+**/MDK-ARM/H743_baseApp/
+*.o
+*.obj
+*.axf
+*.elf
+*.hex
+*.map
+*.lst
+*.crf
+*.d
+*.dep
+*.exe
+*.dll
+
+# Editor and machine-specific settings
+**/.zcode/
+**/.vs/
+**/.vscode/
+*.user
+*.uvguix.*
+JLinkLog.txt
+JLinkSettings.ini
+.DS_Store
+Thumbs.db
+
+# Captures, runtime logs, temporary files and local archives
+/99_归档/
+*.zip
+*.rar
+*.7z
+*.log
+*.rx.bin
+*.debug.csv
+motor_log_*.csv
+turntable_*.csv
+cap_test.csv
+**/__pycache__/
+*.pyc
+**/logs/
+~$*
+*.tmp
+*.bak
+**/validation/*
+!**/validation/RESULTS.txt
+
+# Credentials must remain local
+.env
+.env.*
+!.env.example
+*.pem
+*.key

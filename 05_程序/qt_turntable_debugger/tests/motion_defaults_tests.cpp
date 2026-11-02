@@ -1,0 +1,505 @@
+#include "protocol.h"
+#include <QtTest>
+#include <cstring>
+#include <cmath>
+#include <limits>
+#include <vector>
+#include <algorithm>
+extern "C" {
+#include "gpio.h"
+#include "fpga_io.h"
+#include "vel_ctrl.h"
+#include "pos_ctrl.h"
+#include "turntable_wire.h"
+#include "turntable_binary_app.h"
+#include "firmware_test_shim.h"
+}
+namespace {
+FPGA_IO_Enc_t encoder;
+FPGA_IO_Enc_t auxiliaryEncoders[2];
+QByteArray uartRx,uartTx;
+quint32 appTick;
+uint8_t velocityMode;
+GPIO_PinState enablePin=GPIO_PIN_RESET;
+GPIO_PinState enablePin0=GPIO_PIN_RESET;
+uint16_t dacCodes[3];
+unsigned dacWrites[3];
+bool invalidHardwareWrite;
+bool fpgaReady=true;
+FPGA_IO_Enc_t &axisEncoder(uint8_t axis){return axis==2?encoder:auxiliaryEncoders[axis];}
+void tick(){++encoder.sample_seq;VelCtrl_1msIsr();}
+void tickAxis(uint8_t axis){++axisEncoder(axis).sample_seq;VelCtrl_1msIsrAxis(axis);}
+void tickBoth(){++auxiliaryEncoders[0].sample_seq;++encoder.sample_seq;VelCtrl_1msIsrAxis(0);VelCtrl_1msIsrAxis(2);}
+VelCtrl_Status_t status(){VelCtrl_Status_t s={};VelCtrl_GetStatus(&s);return s;}
+PosCtrl_Status_t positionStatus(){PosCtrl_Status_t s={};PosCtrl_GetStatus(&s);return s;}
+VelCtrl_Status_t axisStatus(uint8_t axis){VelCtrl_Status_t s={};VelCtrl_GetStatusAxis(axis,&s);return s;}
+PosCtrl_Status_t axisPositionStatus(uint8_t axis){PosCtrl_Status_t s={};PosCtrl_GetStatusAxis(axis,&s);return s;}
+void setAxisAngle(uint8_t axis,double angle){angle=std::fmod(angle,360.);if(angle<0)angle+=360.;axisEncoder(axis).position=uint32_t(std::llround(angle*(double(POS_CTRL_ENC_MODULO)/360.)))&(POS_CTRL_ENC_MODULO-1u);}
+void setAngle(double angle){setAxisAngle(2,angle);}
+float positionTick(){tick();PosCtrl_1msIsr(1);return status().target_ramp;}
+double floatUlp(float value){
+    const float inf=std::numeric_limits<float>::infinity();
+    return std::max(std::abs(double(std::nextafter(value,inf))-value),
+                    std::abs(double(std::nextafter(value,-inf))-value));
+}
+// Matches Function_1msIsr: sample refresh, queued command, velocity ISR,
+// enabled position ISR, then feedback. In particular, enable stays pending
+// while the following command is considered by Binary_BeforeControl.
+void functionCycle(){
+    ++appTick;++encoder.sample_seq;for(auto &e:auxiliaryEncoders)++e.sample_seq;
+    Binary_BeforeControl(&velocityMode);
+    VelCtrl_1msIsr();
+    PosCtrl_1msIsr(velocityMode==0u&&status().enabled?1u:0u);
+    Binary_AfterControl(velocityMode);
+}
+void axesFunctionCycle(){
+    ++appTick;for(uint8_t axis=0;axis<3;++axis)++axisEncoder(axis).sample_seq;
+    Binary_BeforeControlAxes();VelCtrl_1msIsrAxis(0);VelCtrl_1msIsrAxis(2);
+    for(uint8_t axis:{uint8_t(0),uint8_t(2)})
+        PosCtrl_1msIsrAxis(axis,Binary_VelocityMode(axis)==0u&&axisStatus(axis).enabled?1u:0u);
+    Binary_AfterControlAxes();
+}
+QByteArray controlFrame(quint8 opcode,double p1=0,double p2=0){
+    tt::ControlContract contract;contract.length=32;contract.negative=tt::NegativeEncoding::TwosComplement;
+    std::array<tt::AxisCommand,3> axes;axes[2].opcode=opcode;axes[2].p1=p1;axes[2].p2=p2;
+    QString error;return tt::buildControl(axes,contract,&error);
+}
+void receiveControl(const QByteArray &bytes){uartRx+=bytes;Binary_Task();}
+QByteArray axesControlFrame(const std::array<tt::AxisCommand,3> &axes){
+    tt::ControlContract contract;contract.length=32;contract.negative=tt::NegativeEncoding::TwosComplement;
+    QString error;return tt::buildControl(axes,contract,&error);
+}
+int latestBinaryError(){
+    tt::Parser parser;int error=-1;
+    for(const auto &packet:parser.feed(uartTx))if(packet.kind==tt::Packet::Debug)error=packet.debug.lastError;
+    return error;
+}
+struct CommandTrace {
+    std::vector<float> v{0.f,0.f};
+    void append(float next){v.push_back(next);}
+    bool bounded(double acc,double dec,double jerk) const {
+        for(size_t i=2;i<v.size();++i){
+            const double dv=double(v[i])-v[i-1];
+            const double aLimit=(double(v[i-1])*dv>=0)?acc:dec;
+            const double quantA=floatUlp(v[i])+floatUlp(v[i-1]);
+            if(std::abs(dv)>aLimit*.001+quantA+1.e-10)return false;
+            const double second=dv-(double(v[i-1])-v[i-2]);
+            const double quantJ=.5*floatUlp(v[i])+floatUlp(v[i-1])+.5*floatUlp(v[i-2]);
+            if(std::abs(second)>jerk*.000001+quantJ+1.e-10)return false;
+        }
+        return true;
+    }
+};
+void startConstant(int direction,float vmax,float acc=10,float dec=10,float jerk=10){
+    PosCtrl_SetVMax(vmax);PosCtrl_SetAcc(acc);PosCtrl_SetDec(dec);PosCtrl_SetJerk(jerk);
+    PosCtrl_SetPidP(1.e9f,0,0);PosCtrl_SetTargetPos(direction>0?90.f:270.f);
+    VelCtrl_Enable(1);tick();tick();
+}
+void forceRequest(int direction){
+    // The real position P term saturates to the chosen sign. This changes only
+    // the sampled encoder, never the controller's private command state.
+    setAngle(positionStatus().ref_pos-direction*.25);
+}
+}
+extern "C" {
+uint8_t FPGA_IO_Ready(void){return fpgaReady?1:0;}
+void HAL_GPIO_WritePin(void *port,uint16_t pin,GPIO_PinState state){
+    if(port==F_INNER_ENABLE_OUT_GPIO_Port&&pin==F_INNER_ENABLE_OUT_Pin)enablePin0=state;
+    else if(port==F_OUTER_ENABLE_OUT_GPIO_Port&&pin==F_OUTER_ENABLE_OUT_Pin)enablePin=state;
+    else invalidHardwareWrite=true;
+}
+const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t channel){return channel==2u?&encoder:&auxiliaryEncoders[channel];}
+uint32_t FPGA_IO_ENC_Position(uint8_t channel){return FPGA_IO_ENC_Data(channel)->position;}
+uint16_t Uart_rxData_get(int,uint8_t *bytes,uint16_t size){
+    const auto n=qMin(int(size),uartRx.size());std::memcpy(bytes,uartRx.constData(),size_t(n));uartRx.remove(0,n);return uint16_t(n);
+}
+int Uart_tx_busy(int){return 0;}
+void Uart_send(int,uint8_t *bytes,uint16_t size){uartTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);}
+uint32_t App_Timer1_GetTick(void){return appTick;}
+int FPGA_IO_DAC_Set(uint8_t channel,uint16_t code){if(channel!=0&&channel!=2){invalidHardwareWrite=true;return -1;}dacCodes[channel]=code;++dacWrites[channel];return 0;}
+void FPGA_IO_DAC_WriteIsr(uint8_t channel,uint16_t code){if(channel!=0&&channel!=2){invalidHardwareWrite=true;return;}dacCodes[channel]=code;++dacWrites[channel];}
+}
+class MotionDefaultsTests:public QObject {
+    Q_OBJECT
+private slots:
+    void init(){
+        fpgaReady=true;std::memset(&encoder,0,sizeof(encoder));std::memset(auxiliaryEncoders,0,sizeof(auxiliaryEncoders));
+        encoder.online=1;encoder.status=11;for(auto &e:auxiliaryEncoders){e.online=1;e.status=11;}
+        uartRx.clear();uartTx.clear();appTick=0;velocityMode=1;
+        enablePin=enablePin0=GPIO_PIN_RESET;invalidHardwareWrite=false;
+        std::memset(dacCodes,0,sizeof(dacCodes));std::memset(dacWrites,0,sizeof(dacWrites));
+        VelCtrl_InitAxis(0);PosCtrl_InitAxis(0);VelCtrl_Init();PosCtrl_Init();Binary_Init();
+    }
+    void cleanup(){QVERIFY2(!invalidHardwareWrite,"Controller wrote an unexpected GPIO or DAC channel");}
+    void startupRemainsDisabled(){const auto s=status();QCOMPARE(s.enabled,uint8_t(0));QCOMPARE(s.target_set,0.f);QCOMPARE(s.target_ramp,0.f);QCOMPARE(enablePin,GPIO_PIN_RESET);}
+    void unavailableFpgaBlocksEnable(){
+        fpgaReady=false;
+        QCOMPARE(VelCtrl_Enable(1),-1);tick();tick();
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);
+        QCOMPARE(enablePin,GPIO_PIN_RESET);
+    }
+    void runtimeFpgaFailureStopsImmediately(){
+        VelCtrl_SetTarget(10);QCOMPARE(VelCtrl_Enable(1),0);tick();tick();
+        QCOMPARE(enablePin,GPIO_PIN_SET);QVERIFY(status().target_ramp>0.f);
+        fpgaReady=false;tick();
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);
+        QCOMPARE(status().out_v,0.f);QCOMPARE(enablePin,GPIO_PIN_RESET);
+    }
+    void disableStillStopsImmediately(){
+        startConstant(1,10);for(int i=0;i<500;++i)positionTick();
+        QVERIFY(status().target_ramp>.1f);
+        VelCtrl_Enable(0);PosCtrl_1msIsr(0);
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);
+        QCOMPARE(enablePin,GPIO_PIN_RESET);QCOMPARE(positionStatus().active,uint8_t(0));
+    }
+    void positionDefaultsAreTen(){PosCtrl_Status_t s={};PosCtrl_GetStatus(&s);QCOMPARE(s.vmax,10.f);QCOMPARE(s.acc,10.f);QCOMPARE(s.dec,10.f);QCOMPARE(s.jerk,10.f);QCOMPARE(s.active,uint8_t(0));}
+    void velocityAccelerationUsesSeconds(){
+        VelCtrl_SetTarget(10);VelCtrl_Enable(1);tick();tick();
+        QVERIFY(qAbs(status().target_ramp-.01f)<.000001f); // 10°/s² × 0.001s；不能误写成每ms加10。
+        for(int i=0;i<99;++i)tick();QVERIFY(qAbs(status().target_ramp-1.f)<.0001f);
+        for(int i=0;i<900;++i)tick();QVERIFY(qAbs(status().target_ramp-10.f)<.001f);
+        VelCtrl_SetTarget(0);for(int i=0;i<100;++i)tick();QVERIFY(qAbs(status().target_ramp-9.f)<.001f);QCOMPARE(status().enabled,uint8_t(1));
+    }
+    void constantCommand_data(){
+        QTest::addColumn<int>("direction");QTest::addColumn<float>("speed");
+        QTest::newRow("positive-one")<<1<<1.f;QTest::newRow("positive-ten")<<1<<10.f;
+        QTest::newRow("negative-one")<<-1<<1.f;QTest::newRow("negative-ten")<<-1<<10.f;
+    }
+    void constantCommand(){
+        QFETCH(int,direction);QFETCH(float,speed);startConstant(direction,speed);
+        CommandTrace trace;
+        for(int i=0;i<4000;++i){const float v=positionTick();trace.append(v);QVERIFY(direction*v>=-1.e-7f);QVERIFY(direction*v<=speed+1.e-6f);}
+        QVERIFY2(trace.bounded(10,10,10),"Actual C target_ramp violates acceleration or jerk");
+        for(size_t i=trace.v.size()-500;i<trace.v.size();++i)QVERIFY(std::abs(trace.v[i]-direction*speed)<1.e-6f);
+    }
+    void asymmetricAccelerationAndDeceleration_data(){
+        QTest::addColumn<int>("direction");
+        QTest::newRow("positive")<<1;QTest::newRow("negative")<<-1;
+    }
+    void asymmetricAccelerationAndDeceleration(){
+        QFETCH(int,direction);startConstant(direction,3,2,1,10);CommandTrace trace;
+        for(int i=0;i<2500;++i)trace.append(positionTick());
+        QVERIFY(std::abs(trace.v.back()-direction*3.f)<1.e-6f);
+        PosCtrl_SetVMax(1);
+        for(int i=0;i<3000;++i){trace.append(positionTick());QVERIFY(direction*trace.v.back()>=1.f-1.e-6f);}
+        QVERIFY2(trace.bounded(2,1,10),"PACC/PDEC must constrain actual command in their respective directions");
+        QVERIFY(std::abs(trace.v.back()-direction*1.f)<1.e-6f);
+    }
+    void reversalStopsBeforeChangingDirection_data(){
+        QTest::addColumn<int>("direction");
+        QTest::newRow("positive-to-negative")<<1;QTest::newRow("negative-to-positive")<<-1;
+    }
+    void reversalStopsBeforeChangingDirection(){
+        QFETCH(int,direction);startConstant(direction,1);CommandTrace trace;
+        for(int i=0;i<1000;++i)trace.append(positionTick());
+        bool sawZero=false,sawNegative=false;
+        for(int i=0;i<2000;++i){forceRequest(-direction);const float v=positionTick();trace.append(v);
+            if(v==0.f)sawZero=true;
+            if(direction*v<0.f){QVERIFY(sawZero);sawNegative=true;}QVERIFY(std::abs(v)<=1.f+1.e-6f);
+        }
+        QVERIFY(sawZero);QVERIFY(sawNegative);QVERIFY(trace.bounded(10,10,10));
+        QVERIFY(std::abs(trace.v.back()+direction*1.f)<1.e-6f);
+    }
+    void requestChangeWhileAccelerating(){
+        startConstant(1,10);CommandTrace trace;
+        for(int i=0;i<400;++i)trace.append(positionTick());
+        // A newly lowered limit can lie below the existing command. Recover
+        // continuously; once acceleration is unwound, speed must fall to 0.1.
+        PosCtrl_SetVMax(.1f);
+        for(int i=0;i<2500;++i){trace.append(positionTick());QVERIFY(std::isfinite(trace.v.back()));QVERIFY(trace.v.back()>=.1f-1.e-6f);}
+        QVERIFY(trace.bounded(10,10,10));
+        for(size_t i=trace.v.size()-500;i<trace.v.size();++i)QVERIFY(std::abs(trace.v[i]-.1f)<1.e-6f);
+    }
+    void lowJerkAccumulatesBelowFloatResolution(){
+        startConstant(1,1,10,10,.001f);CommandTrace trace;
+        for(int i=0;i<2000;++i)trace.append(positionTick());
+        // J*t^2/2 with semi-implicit 1 ms integration, still below any limit.
+        QVERIFY(std::abs(trace.v.back()-.002001f)<.000003f);QVERIFY(trace.bounded(10,10,.001));
+    }
+    void quantizedTargetConvergesWithoutChatter(){
+        const float nearOne=std::nextafter(1.f,2.f);startConstant(1,nearOne);
+        CommandTrace trace;for(int i=0;i<3000;++i)trace.append(positionTick());
+        QVERIFY(trace.bounded(10,10,10));
+        for(size_t i=trace.v.size()-500;i<trace.v.size();++i)QCOMPARE(trace.v[i],nearOne);
+    }
+    void subUlpVelocityStepsStillConverge(){
+        const float next=std::nextafter(1.f,2.f);startConstant(1,next,10,10,.001f);
+        VelCtrl_SetTargetFast(1.f);CommandTrace trace;trace.v={1.f,1.f};
+        for(int i=0;i<1000;++i)trace.append(positionTick());
+        QVERIFY(trace.bounded(10,10,.001));
+        for(size_t i=trace.v.size()-500;i<trace.v.size();++i)QCOMPARE(trace.v[i],next);
+    }
+    void idealVelocityPlantSettlesAndHandsOver_data(){
+        QTest::addColumn<float>("initial");QTest::addColumn<float>("target");
+        QTest::newRow("one-degree")<<0.f<<1.f;
+        QTest::newRow("thirty-degrees")<<0.f<<30.f;
+        QTest::newRow("ninety-degrees")<<0.f<<90.f;
+        QTest::newRow("negative-thirty")<<30.f<<0.f;
+        QTest::newRow("positive-wrap")<<359.f<<1.f;
+        QTest::newRow("negative-wrap")<<1.f<<359.f;
+    }
+    void idealVelocityPlantSettlesAndHandsOver(){
+        QFETCH(float,initial);QFETCH(float,target);setAngle(initial);
+        PosCtrl_SetTargetPos(target);VelCtrl_Enable(1);tick();tick();
+        double angle=initial;CommandTrace trace;bool handedOver=false;
+        const double initialError=std::abs(std::remainder(double(target)-initial,360.));
+        for(int i=0;i<30000;++i){
+            angle+=status().target_ramp*.001;setAngle(angle);
+            const float v=positionTick();trace.append(v);const auto p=positionStatus();
+            QVERIFY(std::abs(v)<=10.f+1.e-6f);QVERIFY(std::abs(p.err)<=initialError+5.f);
+            if(p.zone==1){handedOver=true;QCOMPARE(v,0.f);QCOMPARE(trace.v[trace.v.size()-2],0.f);QCOMPARE(trace.v[trace.v.size()-3],0.f);break;}
+        }
+        QVERIFY2(trace.bounded(10,10,10),"Travel and microstep handover must preserve command jerk");
+        QVERIFY2(handedOver,"Ideal command-following plant must converge into the microstep zone");
+        QVERIFY(std::abs(positionStatus().err)<=POS_CTRL_MICRO_ENTER);
+    }
+    void movingTargetReversalAndSpeedReductionConverge(){
+        PosCtrl_SetTargetPos(30);VelCtrl_Enable(1);tick();tick();
+        double angle=0.;CommandTrace trace;bool handedOver=false;
+        for(int i=0;i<40000;++i){
+            if(i==1000){PosCtrl_SetTargetPos(350);PosCtrl_SetVMax(2);}
+            angle+=status().target_ramp*.001;setAngle(angle);
+            const float v=positionTick();trace.append(v);const auto p=positionStatus();
+            QVERIFY(std::abs(v)<=10.f+1.e-6f);QVERIFY(std::abs(p.err)<35.f);
+            if(i>1000&&p.zone==1){handedOver=true;break;}
+        }
+        QVERIFY(trace.bounded(10,10,10));QVERIFY(handedOver);
+        QVERIFY(std::abs(positionStatus().err)<=POS_CTRL_MICRO_ENTER);
+    }
+    void binaryEnablePendingRejectsMotionWithoutReplay(){
+        receiveControl(controlFrame(0x62));functionCycle();
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);
+        receiveControl(controlFrame(0x64)+controlFrame(0x69,10,10));
+        functionCycle();QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(enablePin,GPIO_PIN_RESET);
+        functionCycle();QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(enablePin,GPIO_PIN_SET);
+        // The rate frame was consumed while enable was pending. It must stay
+        // rejected instead of being retained and replayed when enable finishes.
+        for(int i=0;i<60;++i){functionCycle();QCOMPARE(status().target_set,0.f);QCOMPARE(status().target_ramp,0.f);}
+        QCOMPARE(latestBinaryError(),4);
+        receiveControl(controlFrame(0x69,10,10));functionCycle();
+        QCOMPARE(velocityMode,uint8_t(1));QCOMPARE(status().target_set,10.f);
+        QVERIFY(status().target_ramp>0.f);QVERIFY(status().target_ramp<.011f);
+    }
+    void binaryStoppedPositionCanEnableThenSwitchToVelocity(){
+        velocityMode=0;setAngle(90);PosCtrl_SetTargetPos(180);
+        receiveControl(controlFrame(0x64));functionCycle();functionCycle();
+        QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(positionStatus().target,90.f);
+        receiveControl(controlFrame(0x61,90,10));functionCycle();
+        QCOMPARE(velocityMode,uint8_t(0));QCOMPARE(positionStatus().profile_busy,uint8_t(0));
+        receiveControl(controlFrame(0x62));functionCycle();
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(positionStatus().active,uint8_t(0));
+        receiveControl(controlFrame(0x64));functionCycle();
+        QCOMPARE(status().enabled,uint8_t(0));functionCycle();
+        QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(positionStatus().in_position,uint8_t(0));
+        QCOMPARE(positionStatus().err,0.f);QCOMPARE(status().target_ramp,0.f);
+        // No artificial 50 ms wait: aligned, stationary position mode is safe
+        // to leave immediately after the real two-cycle enable sequence.
+        receiveControl(controlFrame(0x69,2,10));functionCycle();
+        QCOMPARE(velocityMode,uint8_t(1));QCOMPARE(status().target_set,2.f);
+        QCOMPARE(positionStatus().active,uint8_t(0));
+        for(int i=0;i<60;++i)functionCycle();QCOMPARE(latestBinaryError(),0);
+    }
+    void binaryBusyPositionRejectsRateThenSettledPositionAllowsRate(){
+        receiveControl(controlFrame(0x64));functionCycle();functionCycle();
+        receiveControl(controlFrame(0x61,1,10));functionCycle();
+        QCOMPARE(velocityMode,uint8_t(0));QCOMPARE(positionStatus().profile_busy,uint8_t(1));
+        receiveControl(controlFrame(0x69,2,10));functionCycle();
+        QCOMPARE(velocityMode,uint8_t(0));QCOMPARE(positionStatus().target,1.f);
+        double angle=0.;
+        for(int i=0;i<60;++i){angle+=status().target_ramp*.001;setAngle(angle);functionCycle();}
+        QCOMPARE(latestBinaryError(),7);
+        bool terminal=false;
+        for(int i=0;i<30000;++i){
+            angle+=status().target_ramp*.001;setAngle(angle);functionCycle();
+            if(positionStatus().zone==1){terminal=true;break;}
+        }
+        QVERIFY(terminal);
+        // Complete the final encoder correction performed by the microstep
+        // actuator, then let the real measurement filter and settle timer run.
+        setAngle(1);for(int i=0;i<120;++i)functionCycle();
+        QCOMPARE(positionStatus().profile_busy,uint8_t(0));
+        QCOMPARE(positionStatus().in_position,uint8_t(1));QCOMPARE(status().target_ramp,0.f);
+        QVERIFY(std::abs(status().vel_dps)<.1f);
+        receiveControl(controlFrame(0x69,2,10));functionCycle();
+        QCOMPARE(velocityMode,uint8_t(1));QCOMPARE(status().target_set,2.f);
+        for(int i=0;i<60;++i)functionCycle();QCOMPARE(latestBinaryError(),0);
+    }
+    void binaryInitializationFailureNeverEnables(){
+        fpgaReady=false;Binary_Init();
+        receiveControl(controlFrame(0x64)+controlFrame(0x69,10,10));
+        for(int i=0;i<60;++i){functionCycle();QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);}
+        QCOMPARE(enablePin,GPIO_PIN_RESET);QCOMPARE(status().target_set,0.f);QCOMPARE(latestBinaryError(),8);
+        receiveControl(controlFrame(0x64));for(int i=0;i<60;++i)functionCycle();
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(enablePin,GPIO_PIN_RESET);
+        tt::Parser parser;bool faultReported=false;
+        for(const auto &packet:parser.feed(uartTx))if(packet.kind==tt::Packet::Feedback){
+            faultReported=true;QVERIFY(packet.telemetry.status[2]&0x80);QVERIFY(!(packet.telemetry.status[2]&0x20));
+        }
+        QVERIFY(faultReported);
+        receiveControl(controlFrame(0x62));functionCycle();
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);
+    }
+    void axesStartDisabledWithSeparateOutputs(){
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));QCOMPARE(status().enabled,uint8_t(0));
+        QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(enablePin,GPIO_PIN_RESET);
+        QCOMPARE(dacCodes[0],uint16_t(32767));QCOMPARE(dacCodes[2],uint16_t(32767));
+        QCOMPARE(dacWrites[0],1u);QCOMPARE(dacWrites[2],1u);QCOMPARE(dacWrites[1],0u);
+        QCOMPARE(axisPositionStatus(0).acc,10.f);QCOMPARE(positionStatus().acc,10.f);
+    }
+    void axesHaveIndependentTargetsPidAndEnable(){
+        QCOMPARE(VelCtrl_SetPidAxis(0,.25f,0,0),0);QCOMPARE(VelCtrl_SetPidAxis(2,.1f,0,0),0);
+        QCOMPARE(VelCtrl_SetAccelerationAxis(0,10),0);QCOMPARE(VelCtrl_SetAccelerationAxis(2,20),0);
+        QCOMPARE(VelCtrl_SetTargetAxis(0,4),0);QCOMPARE(VelCtrl_SetTargetAxis(2,-6),0);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);tickAxis(0);
+        QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(enablePin,GPIO_PIN_RESET);
+        tickAxis(0);QCOMPARE(enablePin0,GPIO_PIN_SET);QCOMPARE(enablePin,GPIO_PIN_RESET);
+        QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);QCOMPARE(dacWrites[2],1u);
+        QCOMPARE(VelCtrl_EnableAxis(2,1),0);tickAxis(2);tickAxis(2);
+        for(int i=0;i<100;++i)tickBoth();
+        const auto a=axisStatus(0),b=status();
+        QVERIFY(std::abs(a.target_ramp-1.01f)<.00001f);QVERIFY(std::abs(b.target_ramp+2.02f)<.00001f);
+        QVERIFY(std::abs(a.out_v-.25f*a.target_ramp)<.000001f);
+        QVERIFY(std::abs(b.out_v-.1f*b.target_ramp)<.000001f);
+        QVERIFY(dacCodes[0]>32767u);QVERIFY(dacCodes[2]<32767u);
+        const auto code2=dacCodes[2];const auto writes2=dacWrites[2];
+        QCOMPARE(VelCtrl_EnableAxis(0,0),0);tickAxis(0);
+        QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(dacCodes[0],uint16_t(32767));
+        QCOMPARE(enablePin,GPIO_PIN_SET);QCOMPARE(dacCodes[2],code2);QCOMPARE(dacWrites[2],writes2);
+        QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(status().target_set,-6.f);QCOMPARE(status().target_ramp,b.target_ramp);
+        tickBoth();QVERIFY(status().target_ramp<b.target_ramp);QCOMPARE(axisStatus(0).target_ramp,0.f);
+    }
+    void integratorsLimitsAndOutputHoldAreIndependent(){
+        QCOMPARE(VelCtrl_SetPidAxis(0,0,1,0),0);QCOMPARE(VelCtrl_SetPidAxis(2,0,2,0),0);
+        for(uint8_t axis:{uint8_t(0),uint8_t(2)}){
+            VelCtrl_SetAccelerationAxis(axis,100000);VelCtrl_SetTargetAxis(axis,1);QCOMPARE(VelCtrl_EnableAxis(axis,1),0);
+        }
+        tickBoth();tickBoth();for(int i=0;i<19;++i)tickBoth();
+        QVERIFY(std::abs(axisStatus(0).out_v-.020f)<.000001f);QVERIFY(std::abs(status().out_v-.040f)<.000001f);
+        // Change CH0 gains and clear only CH0's stored integral.
+        QCOMPARE(VelCtrl_SetPidAxis(0,0,3,0),0);VelCtrl_ResetIntegratorAxis(0);VelCtrl_SetILimitAxis(0,.004f);
+        tickAxis(0);QVERIFY(std::abs(axisStatus(0).out_v-.003f)<.000001f);
+        tickAxis(0);QVERIFY(std::abs(axisStatus(0).out_v-.004f)<.000001f);
+        QVERIFY(std::abs(status().out_v-.040f)<.000001f);tickAxis(2);QVERIFY(std::abs(status().out_v-.042f)<.000001f);
+        const auto writes0=dacWrites[0];VelCtrl_SetOutputHoldAxis(0,1);tickBoth();
+        QCOMPARE(axisStatus(0).out_v,0.f);QCOMPARE(axisStatus(0).target_ramp,0.f);QCOMPARE(dacWrites[0],writes0);
+        QVERIFY(std::abs(status().out_v-.044f)<.000001f);QVERIFY(dacCodes[2]>32767u);
+        VelCtrl_SetOutputHoldAxis(0,0);tickBoth();
+        QVERIFY(std::abs(axisStatus(0).out_v-.003f)<.000001f);QVERIFY(std::abs(status().out_v-.046f)<.000001f);
+    }
+    void axesMeasureTheirOwnEncoderAcrossWrap(){
+        const uint32_t mask=VEL_CTRL_ENC_MODULO-1u;
+        auxiliaryEncoders[0].position=mask-50u;encoder.position=20;tickBoth();
+        for(int i=0;i<40;++i){
+            auxiliaryEncoders[0].position=(auxiliaryEncoders[0].position+100u)&mask;
+            encoder.position=(encoder.position-25u)&mask;tickBoth();
+        }
+        const double scale=360000./VEL_CTRL_ENC_MODULO;
+        QVERIFY(std::abs(axisStatus(0).vel_dps-100*scale)<.00001);
+        QVERIFY(std::abs(status().vel_dps+25*scale)<.00001);
+        const float otherSpeed=status().vel_dps;
+        auxiliaryEncoders[0].position=(auxiliaryEncoders[0].position+200u)&mask;tickAxis(0);
+        QCOMPARE(status().vel_dps,otherSpeed);QVERIFY(axisStatus(0).vel_dps>100*scale);
+    }
+    void encoderFreezeStopsOnlyItsOwnAxis_data(){
+        QTest::addColumn<int>("frozen");QTest::newRow("CH0-frozen")<<0;QTest::newRow("CH2-frozen")<<2;
+    }
+    void encoderFreezeStopsOnlyItsOwnAxis(){
+        QFETCH(int,frozen);const uint8_t other=frozen==0?2u:0u;
+        for(uint8_t axis:{uint8_t(0),uint8_t(2)}){
+            VelCtrl_SetAccelerationAxis(axis,100000);VelCtrl_SetTargetAxis(axis,axis==0?3:-4);QCOMPARE(VelCtrl_EnableAxis(axis,1),0);
+        }
+        tickBoth();tickBoth();tickBoth();
+        for(unsigned i=1;i<=VEL_CTRL_WD_FREEZE_MS;++i){
+            ++axisEncoder(other).sample_seq;VelCtrl_1msIsrAxis(0);VelCtrl_1msIsrAxis(2);
+            if(i<VEL_CTRL_WD_FREEZE_MS)QCOMPARE(axisStatus(uint8_t(frozen)).enabled,uint8_t(1));
+            QCOMPARE(axisStatus(other).enabled,uint8_t(1));QCOMPARE(axisStatus(other).watchdog,uint8_t(0));
+        }
+        QCOMPARE(axisStatus(uint8_t(frozen)).enabled,uint8_t(0));QCOMPARE(axisStatus(uint8_t(frozen)).watchdog,uint8_t(1));
+        QCOMPARE(axisStatus(uint8_t(frozen)).target_ramp,0.f);QCOMPARE(dacCodes[frozen],uint16_t(32767));
+        QCOMPARE(frozen==0?enablePin0:enablePin,GPIO_PIN_RESET);
+        QCOMPARE(other==0?enablePin0:enablePin,GPIO_PIN_SET);
+        QCOMPARE(axisStatus(other).target_ramp,other==0?3.f:-4.f);QVERIFY(dacCodes[other]!=32767u);
+        for(int i=0;i<20;++i){++axisEncoder(other).sample_seq;VelCtrl_1msIsrAxis(0);VelCtrl_1msIsrAxis(2);}
+        QCOMPARE(axisStatus(other).enabled,uint8_t(1));QVERIFY(dacCodes[other]!=32767u);
+    }
+    void positionPlannersAndParametersAreIndependent(){
+        setAxisAngle(0,45);setAxisAngle(2,135);
+        PosCtrl_SetTargetPosAxis(0,75);PosCtrl_SetVMaxAxis(0,1);PosCtrl_SetAccAxis(0,2);PosCtrl_SetDecAxis(0,3);PosCtrl_SetJerkAxis(0,4);
+        PosCtrl_SetTargetPosAxis(2,105);PosCtrl_SetVMaxAxis(2,3);PosCtrl_SetAccAxis(2,5);PosCtrl_SetDecAxis(2,6);PosCtrl_SetJerkAxis(2,7);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);QCOMPARE(VelCtrl_EnableAxis(2,1),0);tickBoth();tickBoth();
+        for(int i=0;i<500;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);}
+        const auto a=axisPositionStatus(0),b=positionStatus();
+        QCOMPARE(a.target,75.f);QCOMPARE(b.target,105.f);QCOMPARE(a.active,uint8_t(1));QCOMPARE(b.active,uint8_t(1));
+        QVERIFY(a.ref_pos>45.f);QVERIFY(b.ref_pos<135.f);QVERIFY(a.ref_vel>0.f);QVERIFY(b.ref_vel<0.f);
+        QVERIFY(axisStatus(0).target_ramp>0.f);QVERIFY(status().target_ramp<0.f);
+        QCOMPARE(a.vmax,1.f);QCOMPARE(a.acc,2.f);QCOMPARE(a.dec,3.f);QCOMPARE(a.jerk,4.f);
+        QCOMPARE(b.vmax,3.f);QCOMPARE(b.acc,5.f);QCOMPARE(b.dec,6.f);QCOMPARE(b.jerk,7.f);
+        const auto velocity2=status();const auto writes2=dacWrites[2];
+        PosCtrl_SetPidPAxis(0,100,0,0);PosCtrl_SetTargetPosAxis(0,40);PosCtrl_SetVMaxAxis(0,2);PosCtrl_SetAccAxis(0,9);
+        for(int i=0;i<10;++i){tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
+        const auto unchanged=positionStatus();QCOMPARE(unchanged.target,b.target);QCOMPARE(unchanged.ref_pos,b.ref_pos);
+        QCOMPARE(unchanged.ref_vel,b.ref_vel);QCOMPARE(unchanged.acc,b.acc);QCOMPARE(unchanged.jerk,b.jerk);
+        QCOMPARE(status().target_ramp,velocity2.target_ramp);QCOMPARE(dacWrites[2],writes2);
+        tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);
+        QVERIFY(positionStatus().ref_pos<b.ref_pos);QCOMPARE(positionStatus().target,105.f);
+        QCOMPARE(VelCtrl_EnableAxis(0,0),0);PosCtrl_1msIsrAxis(0,0);
+        QCOMPARE(axisPositionStatus(0).active,uint8_t(0));QCOMPARE(positionStatus().active,uint8_t(1));QCOMPARE(status().enabled,uint8_t(1));
+    }
+    void microstepOutputAndPositionStatisticsAreIndependent(){
+        setAxisAngle(0,45);setAngle(135);PosCtrl_SetTargetPosAxis(0,45);PosCtrl_SetTargetPos(135);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);QCOMPARE(VelCtrl_Enable(1),0);tickBoth();tickBoth();
+        const auto writes2=dacWrites[2];PosCtrl_1msIsrAxis(0,1);
+        QCOMPARE(axisPositionStatus(0).zone,uint8_t(1));QCOMPARE(dacWrites[2],writes2);
+        QCOMPARE(positionStatus().active,uint8_t(0));
+        for(int i=0;i<80;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);}
+        PosCtrl_PosStat_t a={},b={};PosCtrl_GetPosStatAxis(0,&a);PosCtrl_GetPosStatAxis(2,&b);
+        QVERIFY(a.stops>0);QVERIFY(b.stops>0);QCOMPARE(axisPositionStatus(0).in_position,uint8_t(1));QCOMPARE(positionStatus().in_position,uint8_t(1));
+        PosCtrl_ResetPosStatAxis(0);PosCtrl_GetPosStatAxis(0,&a);PosCtrl_PosStat_t preserved={};PosCtrl_GetPosStatAxis(2,&preserved);
+        QCOMPARE(a.stops,quint32(0));QCOMPARE(preserved.stops,b.stops);QCOMPARE(preserved.count,b.count);
+        PosCtrl_1msIsrAxis(2,0);VelCtrl_SetTarget(-1);
+        for(int i=0;i<20;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);}
+        QCOMPARE(axisStatus(0).target_ramp,0.f);QVERIFY(status().target_ramp<0.f);
+        QVERIFY(dacCodes[2]<32767u);QCOMPARE(axisPositionStatus(0).zone,uint8_t(1));
+    }
+    void legacyInitializationAndSettersKeepCh0State(){
+        PosCtrl_SetTargetPosAxis(0,45);PosCtrl_SetVMaxAxis(0,2);PosCtrl_SetAccAxis(0,3);
+        VelCtrl_SetTargetAxis(0,7);VelCtrl_EnableAxis(0,1);tickAxis(0);tickAxis(0);
+        const auto a=axisStatus(0);const auto code0=dacCodes[0];const auto writes0=dacWrites[0];
+        VelCtrl_Init();PosCtrl_Init();VelCtrl_SetTarget(-5);VelCtrl_SetAcceleration(20);PosCtrl_SetTargetPos(135);tick();
+        QCOMPARE(axisStatus(0).enabled,a.enabled);QCOMPARE(axisStatus(0).target_set,7.f);QCOMPARE(axisStatus(0).target_ramp,a.target_ramp);
+        QCOMPARE(axisPositionStatus(0).target,45.f);QCOMPARE(axisPositionStatus(0).vmax,2.f);QCOMPARE(axisPositionStatus(0).acc,3.f);
+        QCOMPARE(dacCodes[0],code0);QCOMPARE(dacWrites[0],writes0);QCOMPARE(enablePin0,GPIO_PIN_SET);
+        QCOMPARE(status().target_set,-5.f);QCOMPARE(positionStatus().target,135.f);
+    }
+    void binaryAxesMoveAndStopIndependently(){
+        std::array<tt::AxisCommand,3>a;a[0].opcode=a[2].opcode=0x64;
+        receiveControl(axesControlFrame(a));axesFunctionCycle();
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));QCOMPARE(status().enabled,uint8_t(0));
+        axesFunctionCycle();QCOMPARE(axisStatus(0).enabled,uint8_t(1));QCOMPARE(status().enabled,uint8_t(1));
+        a[0].opcode=a[2].opcode=0x69;a[0].p1=10;a[0].p2=10;a[2].p1=-5;a[2].p2=20;
+        receiveControl(axesControlFrame(a));for(int i=0;i<30;++i)axesFunctionCycle();
+        QCOMPARE(axisStatus(0).target_set,10.f);QCOMPARE(status().target_set,-5.f);
+        QVERIFY(axisStatus(0).target_ramp>0);QVERIFY(status().target_ramp<0);QVERIFY(dacCodes[0]>32767u);QVERIFY(dacCodes[2]<32767u);
+        a={};a[0].opcode=0x62;const auto stop=axesControlFrame(a);
+        a={};a[2].opcode=0x69;a[2].p1=-7;a[2].p2=20;
+        receiveControl(stop+axesControlFrame(a));axesFunctionCycle();
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));QCOMPARE(axisStatus(0).target_set,0.f);QCOMPARE(dacCodes[0],uint16_t(32767));QCOMPARE(enablePin0,GPIO_PIN_RESET);
+        QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(status().target_set,-7.f);QCOMPARE(enablePin,GPIO_PIN_SET);
+        const auto before=status().target_ramp;for(int i=0;i<20;++i)axesFunctionCycle();
+        QVERIFY(status().target_ramp<before);QCOMPARE(axisStatus(0).target_ramp,0.f);
+    }
+    void unsupportedAxisCannotWriteEitherOutput(){
+        const auto writes0=dacWrites[0],writes2=dacWrites[2];
+        QCOMPARE(VelCtrl_EnableAxis(1,1),-1);QCOMPARE(VelCtrl_SetTargetAxis(1,100),-1);
+        QCOMPARE(VelCtrl_SetPidAxis(1,1,2,3),-1);QCOMPARE(PosCtrl_SetAccAxis(1,100),-1);
+        VelCtrl_InitAxis(1);VelCtrl_1msIsrAxis(1);PosCtrl_InitAxis(1);PosCtrl_SetTargetPosAxis(1,180);PosCtrl_1msIsrAxis(1,1);
+        QCOMPARE(axisStatus(1).enabled,uint8_t(0));QCOMPARE(axisStatus(1).target_set,0.f);QCOMPARE(axisPositionStatus(1).target,0.f);
+        QCOMPARE(dacWrites[0],writes0);QCOMPARE(dacWrites[2],writes2);QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(enablePin,GPIO_PIN_RESET);
+    }
+    void reinitializationRestoresTen(){
+        QCOMPARE(VelCtrl_SetAcceleration(20),0);VelCtrl_SetTarget(10);VelCtrl_Enable(1);tick();tick();QVERIFY(qAbs(status().target_ramp-.02f)<.000001f);
+        VelCtrl_Init();VelCtrl_SetTarget(10);VelCtrl_Enable(1);tick();tick();QVERIFY(qAbs(status().target_ramp-.01f)<.000001f);
+    }
+};
+QTEST_GUILESS_MAIN(MotionDefaultsTests)
+#include "motion_defaults_tests.moc"

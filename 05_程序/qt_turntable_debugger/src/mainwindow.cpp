@@ -1,0 +1,653 @@
+#include "mainwindow.h"
+#include <QApplication>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDir>
+#include <QDoubleSpinBox>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QFontMetrics>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QLabel>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSerialPortInfo>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStatusBar>
+#include <QTableWidget>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QSignalBlocker>
+#include <QStandardItemModel>
+#include <QTextStream>
+#include <QVBoxLayout>
+#include <cmath>
+#include <limits>
+
+namespace {
+const double NaN=std::numeric_limits<double>::quiet_NaN();
+QDoubleSpinBox *number(double low,double high,double value,int decimals=6) {
+    auto *s=new QDoubleSpinBox; s->setRange(low,high);s->setDecimals(decimals);s->setValue(value);
+    s->setSingleStep(.001);s->setKeyboardTracking(false);s->setMinimumWidth(105);return s;
+}
+QString display(double v,int decimals=6) {return std::isfinite(v)?QString::number(v,'f',decimals):QStringLiteral("—");}
+QPushButton *button(const QString &text,QLayout *layout=nullptr) {
+    auto *b=new QPushButton(text);b->setMinimumHeight(28);if(layout)layout->addWidget(b);return b;
+}
+const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中框 / CH1"),QStringLiteral("横滚 / CH2")};
+}
+MainWindow::MainWindow(QWidget *parent):QMainWindow(parent) {
+    setWindowTitle(QStringLiteral("转台调试台 · Qt C++"));resize(1400,930);
+    m_clock.start();m_localTargets.fill(NaN);m_samples.reserve(65000);buildUi();refreshPorts();changeProfile();
+    m_uiTimer.setInterval(33);connect(&m_uiTimer,&QTimer::timeout,this,&MainWindow::updateUi);m_uiTimer.start();
+    m_demoTimer.setInterval(10);connect(&m_demoTimer,&QTimer::timeout,this,&MainWindow::demoTick);
+    m_txTimer.setSingleShot(true);m_txTimer.setInterval(1200);
+    connect(&m_txTimer,&QTimer::timeout,this,[this]{
+        if(m_writeOffset<m_pending.bytes.size())log(QStringLiteral("写入超时，通信失败：%1；帧可能只提交了一部分，停车状态未确认，取消后续队列，不自动重发。").arg(m_pending.description));
+        else log(QStringLiteral("应答超时：%1；状态未确认，取消后续队列，不自动重发。").arg(m_pending.description));
+        m_queue.clear();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;
+    });
+    connect(&m_serial,&QSerialPort::readyRead,this,[this]{receive(m_serial.readAll());});
+    connect(&m_serial,&QSerialPort::bytesWritten,this,[this](qint64){pumpTx();});
+    connect(&m_serial,QOverload<QSerialPort::SerialPortError>::of(&QSerialPort::errorOccurred),this,[this](QSerialPort::SerialPortError error){
+        if(error==QSerialPort::NoError)return;
+        log(QStringLiteral("串口错误：%1").arg(m_serial.errorString()));
+        if(error==QSerialPort::ResourceError || error==QSerialPort::DeviceNotFoundError)disconnectSerial();
+    });
+}
+MainWindow::~MainWindow(){m_demoTimer.stop();m_serial.close();stopRecording();}
+tt::Profile MainWindow::profile()const{return m_sessionLocked?m_sessionProfile:(m_profileBox->currentIndex()==0?tt::Profile::Document:tt::Profile::H743);}
+void MainWindow::buildUi() {
+    auto *root=new QWidget;auto *outer=new QVBoxLayout(root);outer->setContentsMargins(12,10,12,10);setCentralWidget(root);
+    auto *top=new QHBoxLayout;outer->addLayout(top);
+    auto *title=new QLabel(QStringLiteral("转台调试台"));title->setStyleSheet("font-size:22px;font-weight:600;color:#173b61");top->addWidget(title);
+    top->addSpacing(15);m_profileBox=new QComboBox;m_profileBox->addItems({QStringLiteral("文档协议 · A5 A5 / 115200"),QStringLiteral("当前 H743 · ASCII + JustFloat / 921600")});
+    m_profileBox->setObjectName("protocolProfile");top->addWidget(m_profileBox);m_port=new QComboBox;m_port->setMinimumWidth(145);top->addWidget(m_port);
+    auto *refresh=button(QStringLiteral("刷新"),top);m_baud=new QComboBox;m_baud->addItems({"115200","230400","460800","921600","1000000"});top->addWidget(m_baud);
+    m_open=button(QStringLiteral("连接串口"),top);top->addStretch();
+    m_record=button(QStringLiteral("开始 CSV 记录"),top);
+    m_connection=new QLabel(QStringLiteral("串口未连接"));m_connection->setObjectName("connectionState");outer->addWidget(m_connection);
+    m_axisTabs=new QTabBar;m_axisTabs->setObjectName("axisSections");m_axisTabs->addTab(QStringLiteral("方位 CH0 · 独立控制与调试"));m_axisTabs->addTab(QStringLiteral("横滚 CH2 · 独立控制与调试"));m_axisTabs->setExpanding(true);outer->addWidget(m_axisTabs);
+    auto *split=new QSplitter(Qt::Horizontal);outer->addWidget(split,1);
+    auto *leftTabs=new QTabWidget;leftTabs->setMinimumWidth(365);leftTabs->setMaximumWidth(480);
+    auto addScroll=[&](QWidget *content,const QString &name){auto *s=new QScrollArea;s->setWidgetResizable(true);s->setWidget(content);leftTabs->addTab(s,name);};
+    addScroll(buildControlTab(),QStringLiteral("控制"));addScroll(buildExtensionTab(),QStringLiteral("扩展调试"));addScroll(buildContractTab(),QStringLiteral("协议核对"));addScroll(buildEncoderTab(),QStringLiteral("编码器"));split->addWidget(leftTabs);
+    auto *right=new QWidget;auto *rightLayout=new QVBoxLayout(right);rightLayout->setContentsMargins(4,0,0,0);split->addWidget(right);split->setStretchFactor(1,1);
+    m_feedback=new QTableWidget(3,6);m_feedback->setObjectName("feedbackTable");m_feedback->setHorizontalHeaderLabels({QStringLiteral("角度 °"),QStringLiteral("速度 °/s"),QStringLiteral("目标残差 °"),QStringLiteral("辅助输出"),QStringLiteral("状态字"),QStringLiteral("状态解释")});
+    m_feedback->setVerticalHeaderLabels(axisNames);m_feedback->setEditTriggers(QAbstractItemView::NoEditTriggers);m_feedback->setMinimumHeight(134);m_feedback->setMaximumHeight(154);
+    // Size numeric columns once; changing digits/signs must not resize the table.
+    auto *feedbackHeader=m_feedback->horizontalHeader();
+    feedbackHeader->setSectionResizeMode(QHeaderView::Fixed);
+    const QFontMetrics feedbackFont(m_feedback->font());
+    const QString columnSamples[]={"-360.000000","-2000.000000","-180.000000","-5.000000",QStringLiteral("无状态字")};
+    for(int column=0;column<5;++column){
+        const int valueWidth=feedbackFont.size(Qt::TextSingleLine,columnSamples[column]).width();
+        const int titleWidth=QFontMetrics(feedbackHeader->font()).size(Qt::TextSingleLine,m_feedback->horizontalHeaderItem(column)->text()).width();
+        feedbackHeader->resizeSection(column,qMax(valueWidth,titleWidth)+24);
+    }
+    feedbackHeader->setSectionResizeMode(5,QHeaderView::Stretch);
+    for(int r=0;r<3;++r)for(int c=0;c<6;++c)m_feedback->setItem(r,c,new QTableWidgetItem(QStringLiteral("—")));
+    rightLayout->addWidget(m_feedback);
+    auto *tools=new QHBoxLayout;rightLayout->addLayout(tools);
+    const QString colors[3]={"#0094bf","#ba7500","#21844d"};
+    for(int a=0;a<3;++a){auto *check=new QCheckBox(axisNames[a]);check->setChecked(true);check->setStyleSheet("color:"+colors[a]);tools->addWidget(check);
+        connect(check,&QCheckBox::toggled,this,[this,a](bool on){for(auto *plot:m_plots)plot->setAxisVisible(a,on);});}
+    tools->addStretch();tools->addWidget(new QLabel(QStringLiteral("时间窗 s")));auto *window=new QSpinBox;window->setRange(1,600);window->setValue(10);tools->addWidget(window);
+    m_pause=new QCheckBox(QStringLiteral("暂停绘图"));tools->addWidget(m_pause);auto *follow=button(QStringLiteral("跟随最新"),tools);auto *clear=button(QStringLiteral("清曲线"),tools);
+    auto *views=new QTabWidget;views->setObjectName("dataViews");rightLayout->addWidget(views,1);
+    auto *traces=new QWidget;auto *traceLayout=new QVBoxLayout(traces);traceLayout->setContentsMargins(0,0,0,0);traceLayout->setSpacing(3);
+    for(int i=0;i<4;++i){m_plots[i]=new PlotWidget(PlotWidget::Field(i));m_plots[i]->setSamples(&m_samples);if(i<3)traceLayout->addWidget(m_plots[i],1);}
+    views->addTab(traces,QStringLiteral("位置 · 速度 · 目标残差"));views->addTab(m_plots[3],QStringLiteral("辅助输出"));
+    auto *debugView=new QWidget;auto *debugLayout=new QVBoxLayout(debugView);
+    debugLayout->setSizeConstraint(QLayout::SetMinimumSize);
+    m_debugLegend=new QLabel;m_debugLegend->setWordWrap(true);debugLayout->addWidget(m_debugLegend);
+    m_planningGroup=new QGroupBox;m_planningGroup->setObjectName("planningReadback");auto *planningGrid=new QGridLayout(m_planningGroup);planningGrid->setContentsMargins(7,5,7,5);planningGrid->setVerticalSpacing(3);
+    const QStringList planningNames={QStringLiteral("速度上限 °/s"),QStringLiteral("位置加速度 °/s²"),QStringLiteral("位置减速度 °/s²"),QStringLiteral("加加速度 °/s³")};
+    for(int n=0;n<4;++n){auto *name=new QLabel(planningNames[n]);name->setAlignment(Qt::AlignCenter);planningGrid->addWidget(name,0,n);
+        m_planningValues[n]=new QLabel(QStringLiteral("—"));m_planningValues[n]->setObjectName(QStringLiteral("planningValue%1").arg(n));m_planningValues[n]->setAlignment(Qt::AlignCenter);m_planningValues[n]->setTextInteractionFlags(Qt::TextSelectableByMouse);m_planningValues[n]->setStyleSheet("font-size:16px;font-weight:600;color:#173b61");planningGrid->addWidget(m_planningValues[n],1,n);planningGrid->setColumnStretch(n,1);}
+    m_planningState=new QLabel(QStringLiteral("尚未收到主板规划参数"));m_planningState->setWordWrap(true);planningGrid->addWidget(m_planningState,2,0,1,4);debugLayout->addWidget(m_planningGroup);
+    const PlotWidget::Field debugFields[3]={PlotWidget::Velocity,PlotWidget::Error,PlotWidget::Auxiliary};
+    for(int n=0;n<3;++n){m_debugPlots[n]=new PlotWidget(debugFields[n]);m_debugPlots[n]->setSamples(&m_axes[m_selectedAxis].debugSamples);if(n<2)debugLayout->addWidget(m_debugPlots[n],1);}
+    m_debugPlots[1]->setAxisVisible(1,false);m_debugPlots[1]->setAxisVisible(2,false);
+    m_debugLabel=new QLabel(QStringLiteral("尚未启用D0实时调试扩展"));m_debugLabel->setWordWrap(true);debugLayout->addWidget(m_debugLabel);
+    auto *debugScroll=new QScrollArea;debugScroll->setWidgetResizable(true);debugScroll->setWidget(debugView);views->addTab(debugScroll,QStringLiteral("当前轴实时跟踪调试"));
+    views->addTab(m_debugPlots[2],QStringLiteral("实时DAC指令"));
+    m_log=new QPlainTextEdit;m_log->setReadOnly(true);m_log->setMaximumBlockCount(2000);views->addTab(m_log,QStringLiteral("通信日志"));
+    auto *issues=new QPlainTextEdit;issues->setReadOnly(true);
+    issues->setPlainText(QStringLiteral(
+        "协议问题与边界\n\n"
+        "1. 依据ThreeAxisTurntable确定32字节、前31字节和校验；文档35字节标题需修正。\n"
+        "2. 参考实现使用32位补码，文档负数反码例子需修正。\n"
+        "3. 参考实现：位置P1=角度/P2=速度；速率P1=速度/P2=加速度。\n"
+        "4. 未选中轴发0x00，不改变；CH0方位和CH2横滚独立控制，CH1仅测角。\n"
+        "5. 反馈字段‘DA/速率’的物理含义、单位和切换规则不清；仅显示原值/100000。\n"
+        "6. 文档速度为1秒平均角速度，不是1ms速度；10ms回传无设备时间戳和帧序号。\n"
+        "7. C2~C10仍有冲突。配套固件C6采用24字节、大端UINT32/100；C1运行期重配置不支持，C2~C5/C7~C10未实现。\n"
+        "8. 75字节参数回读的子标识到字段映射不完整，只校验并显示原始十六进制。\n"
+        "9. 本次已修改H743支持二进制，默认115200；旧ASCII选项用于改造前固件921600。\n"
+        "10. 文档无通用ACK、事务号、查询指令和心跳定义。写入串口不代表设备已执行。\n\n"
+        "数据说明\n"
+        "横轴和CSV接收时间均来自主机单调时钟，USB分包会影响时间间隔；不是设备采样时间。\n"
+        "目标残差=目标位置-实际位置的最短环绕差，不是规划轨迹跟踪误差。\n"
+        "旧H743目标来自ch8；二进制目标来自本机发送值，收到D0后使用设备回传目标。\n"
+        "配套H743的辅助CH0/CH2为各自DAC电压指令，CH1为0，不是实测电压。\n"
+        "D0实时调试、D1运动参数、D2调试开关、D3浮点PID均为本项目新增扩展，不在原文档中。\n"
+        "CSV记录原始接收反馈；暂停绘图不停止接收和记录。断开串口不能保证转台停车。\n"
+        "离线演示不会打开串口或控制硬件。停车按钮是通信指令，不等同硬件急停。\n"));
+    views->addTab(issues,QStringLiteral("问题清单"));
+    auto *notes=new QHBoxLayout;rightLayout->addLayout(notes);
+    m_hexLog=new QCheckBox(QStringLiteral("收包 HEX（最多20Hz日志）"));notes->addWidget(m_hexLog);auto *saveLog=button(QStringLiteral("导出日志"),notes);auto *clearLog=button(QStringLiteral("清日志"),notes);notes->addStretch();
+    m_details=new QLabel;m_details->setWordWrap(true);rightLayout->addWidget(m_details);
+    m_stats=new QLabel;m_stats->setTextInteractionFlags(Qt::TextSelectableByMouse);statusBar()->addPermanentWidget(m_stats,1);
+    connect(refresh,&QPushButton::clicked,this,&MainWindow::refreshPorts);connect(m_open,&QPushButton::clicked,this,&MainWindow::connectSerial);
+    connect(m_record,&QPushButton::clicked,this,&MainWindow::recordToggle);
+    connect(m_profileBox,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{changeProfile();});
+    connect(window,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int s){for(auto *p:m_plots)p->setWindow(s);for(auto *p:m_debugPlots)p->setWindow(s);});
+    connect(m_pause,&QCheckBox::toggled,this,[this](bool on){for(auto *p:m_plots)p->setPaused(on);for(auto *p:m_debugPlots)p->setPaused(on);});
+    connect(follow,&QPushButton::clicked,this,[this]{m_pause->setChecked(false);for(auto *p:m_plots)p->setFollow(true);for(auto *p:m_debugPlots)p->setFollow(true);});
+    connect(clear,&QPushButton::clicked,this,[this]{m_samples.clear();m_axes[m_selectedAxis].debugSamples.clear();m_dirty=true;});connect(clearLog,&QPushButton::clicked,m_log,&QPlainTextEdit::clear);
+    connect(m_axisTabs,&QTabBar::currentChanged,this,[this](int index){m_axis->setCurrentIndex(index==0?0:2);});
+    connect(m_axis,QOverload<int>::of(&QComboBox::currentIndexChanged),this,&MainWindow::switchAxis);
+    connect(saveLog,&QPushButton::clicked,this,[this]{const QString path=QFileDialog::getSaveFileName(this,QStringLiteral("导出通信日志"),"turntable_log.txt","Text (*.txt)");if(path.isEmpty())return;
+        QFile f(path);if(!f.open(QIODevice::WriteOnly|QIODevice::Truncate))log(f.errorString());else f.write(m_log->toPlainText().toUtf8());});
+}
+QWidget *MainWindow::buildControlTab() {
+    auto *w=new QWidget;auto *layout=new QVBoxLayout(w);
+    m_controlAxisLabel=new QLabel(QStringLiteral("当前控制轴：方位轴（CH0）"));
+    m_controlAxisLabel->setObjectName("currentControlAxis");
+    m_controlAxisLabel->setWordWrap(true);
+    layout->addWidget(m_controlAxisLabel);
+    w->setObjectName("standardControlPage");
+    m_axis=new QComboBox(w);m_axis->setObjectName("controlAxis");m_axis->addItems(axisNames);m_axis->setCurrentIndex(0);m_axis->hide();
+    if(auto *model=qobject_cast<QStandardItemModel *>(m_axis->model()))model->item(1)->setEnabled(false);
+    auto *positionGroup=new QGroupBox(QStringLiteral("位置指令 · 0x61"));auto *positionForm=new QFormLayout(positionGroup);layout->addWidget(positionGroup);
+    m_pos=number(0,360,0);m_pos->setObjectName("targetPosition");positionForm->addRow(QStringLiteral("参数1：目标角度 °"),m_pos);
+    m_vmax=number(.001,2000,10);positionForm->addRow(QStringLiteral("参数2：运行速度 °/s"),m_vmax);
+    auto *sendPosition=button(QStringLiteral("发送位置指令"));sendPosition->setObjectName("sendPositionCommand");positionForm->addRow(sendPosition);
+    connect(sendPosition,&QPushButton::clicked,this,[this]{sendNumber("PSEL",m_pos);});
+    auto *velocityGroup=new QGroupBox(QStringLiteral("速率指令 · 0x69"));auto *velocityForm=new QFormLayout(velocityGroup);layout->addWidget(velocityGroup);
+    m_vel=number(-2000,2000,10);velocityForm->addRow(QStringLiteral("参数1：目标速度 °/s"),m_vel);
+    m_velAcc=number(.001,21474.83647,10);velocityForm->addRow(QStringLiteral("参数2：加速度 °/s²"),m_velAcc);
+    auto *sendVelocity=button(QStringLiteral("发送速率指令"));sendVelocity->setObjectName("sendVelocityCommand");velocityForm->addRow(sendVelocity);
+    connect(sendVelocity,&QPushButton::clicked,this,[this]{sendNumber("VSEL",m_vel);});
+    m_legacyModePanel=new QWidget;m_legacyModePanel->setObjectName("legacyModeControls");layout->addWidget(m_legacyModePanel);
+    auto *modes=new QHBoxLayout(m_legacyModePanel);modes->setContentsMargins(0,0,0,0);
+    auto *posMode=button(QStringLiteral("位置模式"),modes);auto *velMode=button(QStringLiteral("速度模式"),modes);
+    posMode->setObjectName("legacyPositionMode");velMode->setObjectName("legacyVelocityMode");
+    m_legacyOnlyButtons<<posMode<<velMode;
+    connect(posMode,&QPushButton::clicked,this,[this]{sendSimple("$set,MODE,POS\n",QStringLiteral("位置模式"));});
+    connect(velMode,&QPushButton::clicked,this,[this]{sendSimple("$set,MODE,VEL\n",QStringLiteral("速度模式"));});
+    auto *enableRow=new QHBoxLayout;layout->addLayout(enableRow);
+    auto *enable=button(QStringLiteral("投入闭环 / 使能"),enableRow);auto *disable=button(QStringLiteral("退出闭环"),enableRow);
+    enable->setObjectName("enableCommand");disable->setObjectName("disableCommand");
+    connect(enable,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::H743)sendSimple("$set,ENABLE,1\n",QStringLiteral("使能"));else sendBinaryAction(0x64,0,0,QStringLiteral("投入闭环"));});
+    connect(disable,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::H743)sendSimple("$set,ENABLE,0\n",QStringLiteral("退出闭环"));else sendBinaryAction(0x65,0,0,QStringLiteral("退出闭环"));});
+    auto *stopCurrent=button(QStringLiteral("当前轴停车"),layout);stopCurrent->setObjectName("stopCurrentAxisCommand");
+    connect(stopCurrent,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::H743)send("$set,ESTOP\n",QStringLiteral("CH2停车"),true);else sendBinaryAction(0x62,0,0,QStringLiteral("当前轴停车"));});
+    auto *stop=button(QStringLiteral("全部停车（CH0 + CH2）"),layout);stop->setObjectName("stopCommand");stop->setStyleSheet("background:#b83838;color:white;font-weight:bold;padding:8px");
+    connect(stop,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::H743)send("$set,ESTOP\n",QStringLiteral("CH2停车"),true);else sendBinaryAction(0x62,0,0,QStringLiteral("全部停车（CH0 + CH2）"),true);});
+    m_legacyQueryPanel=new QWidget;m_legacyQueryPanel->setObjectName("legacyQueryControls");layout->addWidget(m_legacyQueryPanel);
+    auto *queries=new QHBoxLayout(m_legacyQueryPanel);queries->setContentsMargins(0,0,0,0);
+    const QList<QPair<QString,QByteArray>> commands={{QStringLiteral("流开"),"$set,STREAM,1\n"},{QStringLiteral("流关"),"$set,STREAM,0\n"},{QStringLiteral("状态"),"$get,STATUS\n"},{QStringLiteral("规划"),"$get,PMOTION\n"},{QStringLiteral("残差统计"),"$get,POSSTAT\n"}};
+    for(const auto &c:commands){auto *b=button(c.first,queries);m_legacyOnlyButtons<<b;connect(b,&QPushButton::clicked,this,[this,c]{sendSimple(c.second,c.first);});}
+    auto *pid=new QGroupBox(QStringLiteral("PID整定"));auto *pidForm=new QFormLayout(pid);layout->addWidget(pid);
+    m_pidLoop=new QComboBox;m_pidLoop->addItems({QStringLiteral("速度环"),QStringLiteral("位置环")});pidForm->addRow(QStringLiteral("控制环"),m_pidLoop);
+    m_p=number(0,10000,.001);m_i=number(0,10000,.02);m_d=number(0,10000,0);pidForm->addRow("P",m_p);pidForm->addRow("I",m_i);pidForm->addRow("D",m_d);
+    m_pidInfo=new QLabel(QStringLiteral("原协议C6的PID分辨率为0.01。配套D3浮点PID属于非原协议扩展，仅在“扩展调试”启用后使用。参数框不是设备回读；位置I仍预留。"));m_pidInfo->setWordWrap(true);pidForm->addRow(m_pidInfo);
+    auto *sendPid=button(QStringLiteral("发送 PID"));sendPid->setObjectName("sendPidCommand");pidForm->addRow(sendPid);
+    connect(sendPid,&QPushButton::clicked,this,[this]{QString error;QByteArray b;const bool pos=m_pidLoop->currentIndex()==1;
+        if(profile()==tt::Profile::H743)b=tt::legacyPid(pos,m_p->value(),m_i->value(),m_d->value(),&error);
+        else if(m_extensions->isChecked())b=tt::buildFinePid(m_axis->currentIndex()+1,pos,m_p->value(),m_i->value(),m_d->value(),&error);
+        else b=tt::buildPid(m_axis->currentIndex()+1,pos,m_p->value(),m_i->value(),m_d->value(),&error);
+        if(b.isEmpty())log(error);else send(b,axisNames[m_selectedAxis]+QStringLiteral(" PID参数"));});
+    connect(m_pidLoop,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){auto &state=m_axes[m_selectedAxis];state.pid[state.pidLoop]={m_p->value(),m_i->value(),m_d->value()};state.pidLoop=i;
+        const auto &pid=state.pid[i];m_p->setValue(pid.p);m_i->setValue(pid.i);m_d->setValue(pid.d);});
+    layout->addStretch();return w;
+}
+QWidget *MainWindow::buildExtensionTab() {
+    auto *w=new QWidget;w->setObjectName("extensionDebugPage");auto *layout=new QVBoxLayout(w);
+    m_extensionAxis=new QLabel;layout->addWidget(m_extensionAxis);
+    auto *intro=new QLabel(QStringLiteral("本页为非原协议的可选调试扩展，只用于配套修改后的H743。标准位置/速率控制不需要装订本页参数；未启用时使用主板现有规划参数。D3浮点PID也只有启用后才使用。"));intro->setWordWrap(true);layout->addWidget(intro);
+    m_extensions=new QCheckBox(QStringLiteral("允许发送扩展调试设置（默认关闭）"));m_extensions->setObjectName("enableProtocolExtensions");m_extensions->setChecked(false);layout->addWidget(m_extensions);
+    auto *settings=new QWidget;auto *settingsLayout=new QVBoxLayout(settings);settingsLayout->setContentsMargins(0,0,0,0);layout->addWidget(settings);settings->setEnabled(false);
+    connect(m_extensions,&QCheckBox::toggled,settings,&QWidget::setEnabled);
+    auto *form=new QFormLayout;settingsLayout->addLayout(form);
+    auto add=[&](const QString &label,QDoubleSpinBox *value,const QString &name){auto *row=new QHBoxLayout;row->addWidget(value);auto *b=button(QStringLiteral("发送扩展参数"),row);form->addRow(label,row);
+        connect(b,&QPushButton::clicked,this,[this,name,value]{sendNumber(name,value);});};
+    m_acc=number(.001,100000,10);add(QStringLiteral("位置规划加速度 °/s²"),m_acc,"PACC");
+    m_dec=number(.001,100000,10);add(QStringLiteral("位置规划减速度 °/s²"),m_dec,"PDEC");
+    m_jerk=number(.001,10000000,10);add(QStringLiteral("位置规划加加速度 °/s³"),m_jerk,"PJERK");
+    auto *note=new QLabel(QStringLiteral("以上是主板算法内部参数的额外调试入口，不属于原协议的C1～C10装订项，也不会随标准运动指令自动发送。输入框不是设备参数回读值。"));note->setWordWrap(true);settingsLayout->addWidget(note);
+    auto *debugRow=new QHBoxLayout;settingsLayout->addLayout(debugRow);auto *debugOn=button(QStringLiteral("两轴调试开（各20Hz）"),debugRow);auto *debugOff=button(QStringLiteral("两轴调试关"),debugRow);
+    connect(debugOn,&QPushButton::clicked,this,[this]{if(profile()!=tt::Profile::Document||!m_extensions->isChecked()){log(QStringLiteral("实时调试扩展只用于配套修改后的二进制固件。"));return;}send(tt::buildDebugSwitch(true,20),QStringLiteral("D2开启两轴D0调试"));});
+    connect(debugOff,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::Document&&m_extensions->isChecked())send(tt::buildDebugSwitch(false,20),QStringLiteral("D2关闭两轴D0调试"));});
+    layout->addStretch();return w;
+}
+QWidget *MainWindow::buildContractTab() {
+    auto *w=new QWidget;auto *layout=new QVBoxLayout(w);auto *intro=new QLabel(QStringLiteral("配套H743仅允许32字节、补码、位置(角度/速度)、速率(速度/加速度)。其他候选仅供对比预览，不能连接发送。切换候选会清除核实标记；连接期间锁定已确认合同，停车和退出闭环沿用该合同。"));intro->setWordWrap(true);layout->addWidget(intro);
+    auto *form=new QFormLayout;layout->addLayout(form);
+    m_length=new QComboBox;m_length->addItems({QStringLiteral("帧长未确认"),QStringLiteral("32字节：2保留+末尾校验"),QStringLiteral("35字节候选：5保留+末尾校验")});form->addRow(QStringLiteral("控制帧布局"),m_length);
+    m_negative=new QComboBox;m_negative->addItems({QStringLiteral("负数编码未确认"),QStringLiteral("标准32位补码"),QStringLiteral("32位反码（文中示例）")});form->addRow(QStringLiteral("负数编码"),m_negative);
+    m_contractConfirmed=new QCheckBox(QStringLiteral("帧布局、负数及符号规则已由固件方确认"));layout->addWidget(m_contractConfirmed);
+    m_posMap=new QComboBox;m_posMap->addItems({QStringLiteral("位置参数语义未确认"),QStringLiteral("候选：P1=角度，P2=最大速度"),QStringLiteral("候选：P1=最大速度，P2=角度")});form->addRow(QStringLiteral("0x61位置"),m_posMap);
+    m_velMap=new QComboBox;m_velMap->addItems({QStringLiteral("速率/加速度语义未确认"),QStringLiteral("候选：P1=加速度，P2=速度"),QStringLiteral("候选：P1=速度，P2=加速度")});form->addRow(QStringLiteral("0x69速率"),m_velMap);
+    m_mappingConfirmed=new QCheckBox(QStringLiteral("上述参数含义及单位已由固件方确认"));layout->addWidget(m_mappingConfirmed);
+    auto *raw=new QGroupBox(QStringLiteral("三轴原始控制字段 · 参数均按×100000编码"));auto *grid=new QGridLayout(raw);layout->addWidget(raw);
+    const QStringList names={QStringLiteral("不改变 0x00"),QStringLiteral("停车 0x62"),QStringLiteral("绝对位置 0x61"),QStringLiteral("速率 0x69"),QStringLiteral("闭环 0x64"),QStringLiteral("开环 0x65"),QStringLiteral("相对位置 0x63"),QStringLiteral("摇摆 0x67"),QStringLiteral("相位 0x68"),QStringLiteral("惯组测角 0x70")};
+    const int codes[]={0x00,0x62,0x61,0x69,0x64,0x65,0x63,0x67,0x68,0x70};
+    grid->addWidget(new QLabel(QStringLiteral("轴 / 指令")),0,0);grid->addWidget(new QLabel("P1"),0,1);grid->addWidget(new QLabel("P2"),0,2);
+    for(int a=0;a<3;++a){m_rawOpcode[a]=new QComboBox;for(int i=0;i<names.size();++i)m_rawOpcode[a]->addItem(names[i],codes[i]);
+        m_rawP1[a]=number(-21474,21474,0);m_rawP2[a]=number(-21474,21474,0);
+        grid->addWidget(new QLabel(axisNames[a]),a*2+1,0);grid->addWidget(m_rawOpcode[a],a*2+2,0);grid->addWidget(m_rawP1[a],a*2+2,1);grid->addWidget(m_rawP2[a],a*2+2,2);
+        connect(m_rawOpcode[a],QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{updatePreview();});
+        for(auto *v:{m_rawP1[a],m_rawP2[a]})connect(v,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this]{updatePreview();});
+    }
+    m_preview=new QPlainTextEdit;m_preview->setReadOnly(true);m_preview->setMaximumHeight(130);layout->addWidget(m_preview);
+    m_rawOpcode[1]->setEnabled(false);m_rawP1[1]->setEnabled(false);m_rawP2[1]->setEnabled(false);
+    auto *sendRaw=button(QStringLiteral("发送 CH0 / CH2 原始控制帧"),layout);
+    sendRaw->setObjectName("sendRawCommand");
+    connect(sendRaw,&QPushButton::clicked,this,[this]{QString error;if(!binaryReady(false,&error)){log(error);return;}const auto cmds=rawCommands();
+        const auto b=tt::buildControl(cmds,activeContract(),&error);if(b.isEmpty()){log(error);return;}
+        if(send(b,QStringLiteral("CH0 / CH2 原始控制帧")))for(int axis:{0,2})if(cmds[axis].opcode!=0)m_localTargets[axis]=NaN; // 仅清除本次操作轴的未知目标。
+        });
+    for(auto *combo:{m_length,m_negative,m_posMap,m_velMap})connect(combo,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{m_contractConfirmed->setChecked(false);m_mappingConfirmed->setChecked(false);updatePreview();});
+    m_length->setCurrentIndex(1);m_negative->setCurrentIndex(1);m_posMap->setCurrentIndex(1);m_velMap->setCurrentIndex(2);m_contractConfirmed->setChecked(true);m_mappingConfirmed->setChecked(true);
+    layout->addStretch();return w;
+}
+QWidget *MainWindow::buildEncoderTab() {
+    auto *w=new QWidget;auto *layout=new QVBoxLayout(w);auto *info=new QLabel(QStringLiteral("C1编码器配置是文档中定义完整的20字节帧。当前H743 ASCII固件没有该命令。它会改变测量链路，应核对实际通道和编码器后操作。"));info->setWordWrap(true);layout->addWidget(info);
+    auto *form=new QFormLayout;layout->addLayout(form);m_encChannel=new QSpinBox;m_encChannel->setRange(0,2);m_encChannel->setValue(2);form->addRow(QStringLiteral("通道 0~2"),m_encChannel);
+    m_encProtocol=new QComboBox;m_encProtocol->addItem("BiSS-C",1);m_encProtocol->addItem("EnDat 2.2",3);m_encProtocol->setCurrentIndex(1);form->addRow(QStringLiteral("协议"),m_encProtocol);
+    m_encBits=new QSpinBox;m_encBits->setRange(1,32);m_encBits->setValue(25);form->addRow(QStringLiteral("位置位数"),m_encBits);
+    m_encDivider=new QSpinBox;m_encDivider->setRange(0,65535);m_encDivider->setValue(24);form->addRow(QStringLiteral("时钟分频"),m_encDivider);
+    m_encPeriod=new QSpinBox;m_encPeriod->setRange(1,2147483647);m_encPeriod->setValue(50000);form->addRow(QStringLiteral("周期 / 20ns"),m_encPeriod);
+    m_encAuto=new QCheckBox(QStringLiteral("自动采集"));m_encAuto->setChecked(true);layout->addWidget(m_encAuto);
+    m_encConfirm=new QCheckBox(QStringLiteral("已确认设备支持C1及实际硬件参数"));layout->addWidget(m_encConfirm);
+    auto *preview=button(QStringLiteral("预览 C1"),layout);auto *sendConfig=button(QStringLiteral("发送 C1"),layout);auto *text=new QPlainTextEdit;text->setReadOnly(true);text->setMaximumHeight(130);layout->addWidget(text);
+    auto build=[this](QString *error){return tt::buildEncoderConfig(m_encChannel->value(),m_encProtocol->currentData().toInt(),m_encBits->value(),m_encDivider->value(),quint32(m_encPeriod->value()),m_encAuto->isChecked(),error);};
+    connect(preview,&QPushButton::clicked,this,[build,text]{QString error;const auto b=build(&error);text->setPlainText(b.isEmpty()?error:QString::fromLatin1(b.toHex(' ').toUpper()));});
+    connect(sendConfig,&QPushButton::clicked,this,[this,build,text]{QString error;const auto b=build(&error);text->setPlainText(b.isEmpty()?error:QString::fromLatin1(b.toHex(' ').toUpper()));
+        if(profile()!=tt::Profile::Document || !m_encConfirm->isChecked()){log(QStringLiteral("C1未发送：需选择文档协议并确认设备支持及参数。"));return;}
+        if(b.isEmpty())log(error);else send(b,QStringLiteral("C1编码器配置（无执行确认）"));});
+    layout->addStretch();return w;
+}
+void MainWindow::refreshPorts(){const QString selected=m_port->currentData().toString();m_port->clear();for(const auto &p:QSerialPortInfo::availablePorts())m_port->addItem(p.portName()+" · "+p.description(),p.portName());
+    const int i=m_port->findData(selected);if(i>=0)m_port->setCurrentIndex(i);}
+void MainWindow::changeProfile(){
+    if(m_serial.isOpen() || m_demo)return;
+    const bool legacy=profile()==tt::Profile::H743;m_baud->setCurrentText(legacy?"921600":"115200");m_axis->setCurrentIndex(legacy?2:0);m_axis->setEnabled(!legacy);m_axisTabs->setEnabled(!legacy);
+    auto *stop=findChild<QPushButton *>("stopCommand");stop->setText(legacy?QStringLiteral("停车（旧ASCII：CH2）"):QStringLiteral("全部停车（CH0 + CH2）"));
+    m_velAcc->setEnabled(!legacy);m_velAcc->setToolTip(legacy?QStringLiteral("旧ASCII固件VSEL不携带加速度，使用原固件固定斜坡。"):
+        QStringLiteral("原协议速率指令参数2，随目标速度一起发送，不是独立装订。"));
+    for(auto *b:m_legacyOnlyButtons){b->setEnabled(legacy);b->setToolTip(QStringLiteral("旧ASCII固件专用。二进制运动指令自行确定模式，反馈自动发送；实时调试用D2。"));}
+    m_legacyModePanel->setVisible(legacy);
+    m_legacyQueryPanel->setVisible(legacy);
+    resetSession();updatePreview();
+}
+void MainWindow::resetSession(){m_parser.reset(profile());m_samples.clear();m_haveFeedback=false;m_lastFeedback=-1;m_feedbackGeneration=0;m_localTargets.fill(NaN);m_clock.restart();m_lastFrameCount=0;m_lastRateTime=0;m_frameRate=0;m_txBytes=0;m_dirty=true;
+    m_details->clear();
+    for(auto &axis:m_axes){axis.debugSamples.clear();axis.lastDebug=-1;axis.debugLatest={};axis.requiredFeedbackGeneration=0;}
+    refreshDebugView();
+    for(int r=0;r<3;++r)for(int c=0;c<6;++c){m_feedback->item(r,c)->setText(QStringLiteral("—"));m_feedback->item(r,c)->setToolTip(QString());}}
+void MainWindow::saveAxisInputs(){
+    auto &s=m_axes[m_selectedAxis];s.position=m_pos->value();s.velocity=m_vel->value();s.vmax=m_vmax->value();s.velocityAcc=m_velAcc->value();
+    s.acc=m_acc->value();s.dec=m_dec->value();s.jerk=m_jerk->value();s.extensions=m_extensions->isChecked();
+    s.pidLoop=m_pidLoop->currentIndex();s.pid[s.pidLoop]={m_p->value(),m_i->value(),m_d->value()};
+}
+void MainWindow::switchAxis(int axis){
+    if((axis!=0&&axis!=2)||(profile()==tt::Profile::H743&&axis!=2)){
+        const QSignalBlocker block(m_axis),tabsBlock(m_axisTabs);m_axis->setCurrentIndex(m_selectedAxis);m_axisTabs->setCurrentIndex(m_selectedAxis==0?0:1);return;
+    }
+    saveAxisInputs();m_selectedAxis=axis;auto &s=m_axes[axis];
+    {const QSignalBlocker block(m_axisTabs);m_axisTabs->setCurrentIndex(axis==0?0:1);}
+    m_pos->setValue(s.position);m_vel->setValue(s.velocity);m_vmax->setValue(s.vmax);m_velAcc->setValue(s.velocityAcc);
+    m_acc->setValue(s.acc);m_dec->setValue(s.dec);m_jerk->setValue(s.jerk);m_extensions->setChecked(s.extensions);
+    {const QSignalBlocker block(m_pidLoop);m_pidLoop->setCurrentIndex(s.pidLoop);}
+    const auto &pid=s.pid[s.pidLoop];m_p->setValue(pid.p);m_i->setValue(pid.i);m_d->setValue(pid.d);
+    m_details->clear();refreshDebugView();m_dirty=true;updateUi();
+}
+void MainWindow::connectSerial(){
+    if(m_serial.isOpen() || m_demo){disconnectSerial();return;}
+    QString error;if(profile()==tt::Profile::Document&&!binaryReady(true,&error)){log(error);return;}
+    if(m_port->currentData().toString().isEmpty()){log(QStringLiteral("没有可用串口，请接入串口适配器后刷新。"));return;}
+    m_serial.setPortName(m_port->currentData().toString());m_serial.setBaudRate(m_baud->currentText().toInt());m_serial.setDataBits(QSerialPort::Data8);
+    m_serial.setParity(QSerialPort::NoParity);m_serial.setStopBits(QSerialPort::OneStop);m_serial.setFlowControl(QSerialPort::NoFlowControl);
+    if(!m_serial.open(QIODevice::ReadWrite)){log(QStringLiteral("打开失败：%1").arg(m_serial.errorString()));return;}
+    if(!lockSession(&error)){m_serial.close();log(error);return;}
+    resetSession();m_baud->setEnabled(false);m_port->setEnabled(false);m_open->setText(QStringLiteral("断开连接"));
+    log(QStringLiteral("已连接 %1 @ %2，未自动发送任何控制指令。").arg(m_serial.portName()).arg(m_serial.baudRate()));
+}
+void MainWindow::disconnectSerial(){m_txTimer.stop();m_queue.clear();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;m_demoTimer.stop();m_demo=false;m_serial.close();stopRecording();
+    m_sessionLocked=false;setContractControlsEnabled(true);m_baud->setEnabled(true);m_port->setEnabled(true);m_open->setText(QStringLiteral("连接串口"));
+    m_haveFeedback=false;m_dirty=true;log(QStringLiteral("连接已关闭；未自动发送停车指令。设备是否停车需由实际反馈或硬件确认。"));}
+void MainWindow::startDemo(){
+    if(m_serial.isOpen())return;if(m_demo){disconnectSerial();return;}QString error;if(!lockSession(&error)){log(error);return;}resetSession();m_demo=true;m_demoCounter=0;
+    m_port->setEnabled(false);m_baud->setEnabled(false);m_open->setText(QStringLiteral("结束演示"));m_demoTimer.start();
+    log(QStringLiteral("离线演示开始：模拟帧经过真实解析器；不会打开串口，所有发送操作只记录预览。"));
+}
+void MainWindow::demoTick(){
+    const double t=m_clock.nsecsElapsed()/1e9;tt::Telemetry v;v.positionTarget=90;v.speedCommand=2*std::cos(t);
+    for(int a=0;a<3;++a){v.position[a]=90+a*15+2*std::sin(t*.7+a);v.velocity[a]=1.4*std::cos(t*.7+a);v.auxiliary[a]=.01*std::sin(t+a);v.status[a]=0x31;}
+    const int count=profile()==tt::Profile::H743?10:1;
+    for(int i=0;i<count;++i){v.counter=m_demoCounter++;const auto b=tt::demoFeedback(profile(),v);receive(b.left(13));receive(b.mid(13));}
+    if(profile()==tt::Profile::Document && m_demoCounter%5==0){
+        for(int axis:{0,2}){tt::DebugData d;d.axis=quint8(axis);d.tick=quint32(t*1000);d.sequence=m_demoCounter/5;d.target=v.positionTarget+axis*15;d.velocity=v.velocity;
+        d.hasMotionParameters=true;d.vmax=d.acc=d.dec=d.jerk=10;
+        for(int a=0;a<3;++a)d.rawPosition[a]=quint32(v.position[a]*(a==1?16777216.0:33554432.0)/360.0);
+        d.command=v.velocity[axis]+.01*std::sin(t*3);d.referencePosition=v.position[axis]+.0002*std::sin(t*4);d.referenceVelocity=v.velocity[axis];d.output=v.auxiliary[axis];d.enabled=1;d.busy=1;d.encoderStatus=11;d.sampleSequence=quint16(t*1000);
+        ingestDebug(d); // 离线模拟调试量；真实D0编解码另有跨端测试。
+        }
+    }
+}
+void MainWindow::receive(const QByteArray &bytes){
+    if(m_raw.isOpen() && m_raw.write(bytes)!=bytes.size()){log(QStringLiteral("原始接收记录写入失败，停止记录。"));stopRecording();}
+    const auto packets=m_parser.feed(bytes);
+    static qint64 lastHexMs=0;const qint64 now=m_clock.elapsed();
+    for(const auto &p:packets){
+        if(p.kind==tt::Packet::Feedback)ingest(p.telemetry);
+        else if(p.kind==tt::Packet::Debug)ingestDebug(p.debug);
+        else if(p.kind==tt::Packet::Parameters)log(QStringLiteral("RX 参数回读 0x%1（字段映射待确认） %2").arg(p.parameterId,2,16,QChar('0')).arg(QString::fromLatin1(p.raw.toHex(' '))));
+        else handleText(p.text);
+        if(m_hexLog->isChecked() && (now-lastHexMs>=50 || now<lastHexMs)){log("RX HEX "+QString::fromLatin1(p.raw.toHex(' ').toUpper()));lastHexMs=now;}
+    }
+}
+void MainWindow::ingest(const tt::Telemetry &t){
+    const double now=m_clock.nsecsElapsed()/1e9;m_latest=t;m_lastFeedback=now;m_haveFeedback=true;++m_feedbackGeneration;m_dirty=true;
+    if(t.legacy)m_localTargets[2]=t.positionTarget;
+    PlotSample p;p.time=now;p.position=t.position;p.velocity.fill(NaN);p.auxiliary.fill(NaN);p.error.fill(NaN);
+    for(int a=0;a<3;++a){if(t.hasVelocity[a])p.velocity[a]=t.velocity[a];if(!t.legacy || a==2)p.auxiliary[a]=t.auxiliary[a];
+        if(std::isfinite(m_localTargets[a]))p.error[a]=tt::wrap180(m_localTargets[a]-t.position[a]);}
+    m_samples.append(p);if(m_samples.size()>65000)m_samples.remove(0,5000);
+    if(m_csv.isOpen()){
+        QString line=QString::number(now,'f',9)+","+(t.legacy?"h743":"document")+","+QString::number(t.source)+","+(t.legacy?QString::number(t.counter):QString());
+        for(int a=0;a<3;++a)line+=","+display(t.position[a],9)+","+(t.hasVelocity[a]?display(t.velocity[a],9):QString())+","+
+            ((!t.legacy||a==2)?display(t.auxiliary[a],9):QString())+","+(t.hasStatus?QString::number(t.status[a]):QString())+","+
+            (std::isfinite(m_localTargets[a])?display(m_localTargets[a],9):QString())+","+(std::isfinite(p.error[a])?display(p.error[a],9):QString());
+        line+=","+(t.legacy?QString::number(t.din):QString())+","+(t.legacy?QString::number(t.encoderErrors):QString())+","+(t.legacy?display(t.speedCommand,9):QString())+"\n";
+        const QByteArray encoded=line.toUtf8();if(m_csv.write(encoded)!=encoded.size()){log(QStringLiteral("CSV写入失败，停止记录。"));stopRecording();}
+    }
+}
+void MainWindow::ingestDebug(const tt::DebugData &d){
+    if(d.axis!=0&&d.axis!=2)return;
+    auto &state=m_axes[d.axis];state.debugLatest=d;state.lastDebug=m_clock.nsecsElapsed()/1e9;m_localTargets[d.axis]=d.target;
+    PlotSample p;p.time=state.lastDebug;p.position.fill(NaN);p.velocity={{d.command,d.velocity[d.axis],d.referenceVelocity}};p.auxiliary={{d.output,NaN,NaN}};
+    const double angle=double(d.rawPosition[d.axis])*360.0/33554432.0;p.error={{tt::wrap180(d.referencePosition-angle),tt::wrap180(d.target-angle),NaN}};
+    state.debugSamples.append(p);if(state.debugSamples.size()>65000)state.debugSamples.remove(0,5000);m_dirty=true;
+    if(d.axis==m_selectedAxis)refreshDebugView();
+    if(m_debugCsv.isOpen()){
+        QString line=QString::number(state.lastDebug,'f',9)+","+QString::number(d.tick)+","+QString::number(d.sequence);
+        for(auto raw:d.rawPosition)line+=","+QString::number(raw);for(auto v:d.velocity)line+=","+display(v,9);
+        for(double v:{d.target,d.command,d.referencePosition,d.referenceVelocity,d.output})line+=","+display(v,9);
+        for(int v:{int(d.zone),int(d.busy),int(d.inPosition),int(d.watchdog),int(d.enabled),int(d.encoderStatus),int(d.encoderErrors),int(d.sampleSequence),int(d.lastError),int(d.rejectedLowByte)})line+=","+QString::number(v);
+        for(double v:{d.vmax,d.acc,d.dec,d.jerk})line+=","+(d.hasMotionParameters?display(v,9):QString());
+        const auto bytes=(line+","+QString::number(d.axis)+"\n").toUtf8();if(m_debugCsv.write(bytes)!=bytes.size()){log(QStringLiteral("调试CSV写入失败，停止记录。"));stopRecording();}
+    }
+}
+void MainWindow::refreshDebugView(){
+    const auto &s=m_axes[m_selectedAxis];const auto &d=s.debugLatest;const QString axis=axisNames[m_selectedAxis];
+    m_controlAxisLabel->setText(QStringLiteral("当前控制轴：%1轴（CH%2）")
+        .arg(m_selectedAxis==0?QStringLiteral("方位"):QStringLiteral("横滚")).arg(m_selectedAxis));
+    m_controlAxisLabel->setStyleSheet(m_selectedAxis==0?
+        "font-size:16px;font-weight:bold;color:#145a83;background:#e8f4fb;border:1px solid #72aaca;border-radius:4px;padding:9px;":
+        "font-size:16px;font-weight:bold;color:#1b6544;background:#eaf6ef;border:1px solid #73aa8b;border-radius:4px;padding:9px;");
+    m_extensionAxis->setText(QStringLiteral("当前分区：%1 · 参数单独保存与发送").arg(axis));
+    m_planningGroup->setTitle(axis+QStringLiteral("规划参数（主板回读）"));
+    m_debugLegend->setText(QStringLiteral("%1：蓝=速度指令 / 橙=本轴实时速度 / 绿=规划速度。下图为规划跟踪误差；最终位置残差见基本曲线页。").arg(axis));
+    const QStringList titles={QStringLiteral("实时速度 / °/s"),QStringLiteral("规划跟踪误差 / °"),QStringLiteral("DAC电压指令 / V")};
+    for(int n=0;n<3;++n){m_debugPlots[n]->setSamples(&s.debugSamples);m_debugPlots[n]->setTitle(axis+" "+titles[n]);}
+    if(s.lastDebug<0)m_debugLabel->setText(axis+QStringLiteral(" · 等待本轴D0调试反馈"));
+    else{
+        const QStringList errors={QStringLiteral("无"),QStringLiteral("轴未实现"),QStringLiteral("参数非法"),QStringLiteral("指令未实现"),QStringLiteral("未使能/编码器无有效反馈"),QStringLiteral("队列满"),QStringLiteral("运行期编码器配置不支持"),QStringLiteral("位置运动中拒绝换指令"),QStringLiteral("初始化未就绪"),QStringLiteral("切换模式前需停车"),QStringLiteral("CH0输出接线未确认")};
+        m_debugLabel->setText(QStringLiteral("%1 | 设备tick=%2ms | 调试序号=%3 | zone=%4（0串级/1微步）| busy=%5 | 到位=%6 | 使能=%7 | 看门狗=%8\n采样序号=%9 | 编码器状态=0x%10 | 错误帧=%11 | 最近拒绝原因=%12 | 拒绝计数低字节=%13")
+            .arg(axis).arg(d.tick).arg(d.sequence).arg(d.zone).arg(d.busy).arg(d.inPosition).arg(d.enabled).arg(d.watchdog).arg(d.sampleSequence)
+            .arg(d.encoderStatus,4,16,QChar('0')).arg(d.encoderErrors).arg(d.lastError<errors.size()?errors[d.lastError]:QString::number(d.lastError)).arg(d.rejectedLowByte));
+    }
+    refreshPlanningReadback();
+}
+void MainWindow::refreshPlanningReadback(){
+    const auto &state=m_axes[m_selectedAxis];const auto &d=state.debugLatest;
+    const bool available=state.lastDebug>=0&&d.hasMotionParameters;
+    const double values[4]={d.vmax,d.acc,d.dec,d.jerk};
+    for(int n=0;n<4;++n)m_planningValues[n]->setText(available?display(values[n],3):QStringLiteral("—"));
+    QString text;bool current=false;
+    if(state.lastDebug<0)text=QStringLiteral("尚未收到本轴主板规划参数");
+    else if(!available)text=QStringLiteral("旧版调试帧未包含规划参数，请更新主板固件");
+    else if(!m_demo&&!m_serial.isOpen())text=QStringLiteral("连接已断开 · 显示上次主板回读值");
+    else if(m_clock.nsecsElapsed()/1e9-state.lastDebug>.5)text=QStringLiteral("参数回读超时 · 显示上次回读值");
+    else{current=true;text=m_demo?QStringLiteral("离线演示 · 模拟回读值"):QStringLiteral("主板实际回读 · 设备时间 %1 ms").arg(d.tick);}
+    m_planningState->setText(text);m_planningState->setStyleSheet(current?"color:#1d7b56":"color:#b64629");
+}
+void MainWindow::updateUi(){
+    const double now=m_clock.nsecsElapsed()/1e9;const auto &s=m_parser.stats();
+    if(now-m_lastRateTime>=1){m_frameRate=(s.frames-m_lastFrameCount)/(now-m_lastRateTime);m_lastFrameCount=s.frames;m_lastRateTime=now;
+        if(m_csv.isOpen() && (!m_csv.flush() || !m_raw.flush() || !m_debugCsv.flush())){log(QStringLiteral("记录刷新失败，停止记录。"));stopRecording();}}
+    const bool stale=!m_haveFeedback || m_lastFeedback<0 || now-m_lastFeedback>.5;
+    const QString state=m_demo?QStringLiteral("离线演示 · 模拟数据"):(m_serial.isOpen()?QStringLiteral("串口已连接"):QStringLiteral("串口未连接"));
+    m_connection->setText(state+" | "+(stale?QStringLiteral("反馈超时/无有效反馈"):QStringLiteral("正在接收有效反馈"))+
+        (m_lastFeedback>=0?QStringLiteral(" | 距最后反馈 %1 ms").arg((now-m_lastFeedback)*1000,0,'f',0):QString()));
+    m_connection->setStyleSheet(stale?"color:#b64629;font-weight:600":"color:#1d7b56;font-weight:600");
+    m_stats->setText(QStringLiteral("RX %1 B | TX %2 B | 有效反馈 %3 | %4 Hz | 校验错 %5 | 丢弃 %6 B | 参数帧 %7 | 计数缺口 %8%9")
+        .arg(s.bytes).arg(m_txBytes).arg(s.frames).arg(m_frameRate,0,'f',1).arg(s.badChecksums).arg(s.discarded).arg(s.parameterFrames)
+        .arg(s.counterGaps).arg(profile()==tt::Profile::H743?QStringLiteral("（含固件应答占用时隙）"):QStringLiteral("（文档协议无序号，不统计丢帧）")));
+    if(m_haveFeedback && !m_samples.isEmpty()){
+        const auto &p=m_samples.last();
+        for(int a=0;a<3;++a){m_feedback->item(a,0)->setText(display(m_latest.position[a]));m_feedback->item(a,1)->setText(m_latest.hasVelocity[a]?display(m_latest.velocity[a]):QStringLiteral("无反馈"));
+            m_feedback->item(a,2)->setText(display(p.error[a]));m_feedback->item(a,3)->setText(display(p.auxiliary[a]));
+            m_feedback->item(a,4)->setText(m_latest.hasStatus?QStringLiteral("0x%1").arg(m_latest.status[a],2,16,QChar('0')):QStringLiteral("无状态字"));
+            const QString explanation=m_latest.hasStatus?tt::statusText(m_latest.status[a]):QStringLiteral("当前固件通过文本查询状态");
+            m_feedback->item(a,5)->setText(explanation);m_feedback->item(a,5)->setToolTip(explanation);}
+        const int a=m_axis->currentIndex();double total=0,total2=0,minimum=1e100,maximum=-1e100;int n=0;
+        for(int i=m_samples.size()-1;i>=0 && p.time-m_samples[i].time<=10;--i){const double v=m_samples[i].error[a];if(std::isfinite(v)){total+=v;total2+=v*v;minimum=qMin(minimum,v);maximum=qMax(maximum,v);++n;}}
+        m_details->setText(QStringLiteral("%1 | %2 | 最近10s目标残差：n=%3，均值=%4°，RMS=%5°，峰峰值=%6°\n时间轴：主机接收时间(s)，USB批量到达会影响时间间隔。缓存上限65000帧；CSV持续记录全部接收反馈。")
+            .arg(axisNames[a]+" | "+(m_latest.legacy?QStringLiteral("速度：CH2位置差分滤波值；辅助输出：DAC电压指令"):
+                QStringLiteral("速度：1秒平均值；辅助输出：本轴DAC电压指令(V)")))
+            .arg(m_latest.source==1?QStringLiteral("测角源：惯组（协议标记）"):QStringLiteral("测角源：编码器"))
+            .arg(n).arg(n?display(total/n):QStringLiteral("—")).arg(n?display(std::sqrt(total2/n)):QStringLiteral("—")).arg(n?display(maximum-minimum):QStringLiteral("—")));
+    }
+    const auto &axisState=m_axes[m_selectedAxis];
+    if(axisState.lastDebug>=0 && now-axisState.lastDebug>.5)m_debugLabel->setText(axisNames[m_selectedAxis]+QStringLiteral(" · D0调试反馈已超时，最后数据仅供历史查看。"));
+    refreshPlanningReadback();
+    if(m_dirty && !m_pause->isChecked()){for(auto *p:m_plots)p->update();for(auto *p:m_debugPlots)p->update();m_dirty=false;}
+}
+void MainWindow::log(const QString &s){m_log->appendPlainText(QDateTime::currentDateTime().toString("HH:mm:ss.zzz")+"  "+s);}
+bool MainWindow::send(const QByteArray &b,const QString &description,bool priority){
+    if(b.isEmpty())return false;
+    std::array<bool,3> needsFeedback{{false,false,false}};
+    if(profile()==tt::Profile::Document){
+        QString error;if(!binaryReady(false,&error)){log(error);return false;}
+        if(b.startsWith(QByteArray::fromHex("a5a5"))&&(b.size()==32||b.size()==35)){
+            if(b.size()!=32){log(QStringLiteral("未发送：配套H743仅支持32字节控制帧，其他候选仅供预览。"));return false;}
+            bool motion=false,safety=false,enable=false;
+            for(int axis=0;axis<3;++axis){const quint8 op=quint8(b.at(2+9*axis));
+                if(axis==1&&op!=0){log(QStringLiteral("未发送：CH1仅测角，不支持控制。"));return false;}
+                motion=motion||op==0x61||op==0x63||op==0x67||op==0x68||op==0x69||op==0x70;
+                safety=safety||op==0x62||op==0x65;enable=enable||op==0x64;
+                needsFeedback[axis]=op==0x62||op==0x64||op==0x65;}
+            if(motion&&(safety||enable)){log(QStringLiteral("未发送：运动不能与停车、开环或使能混在同一帧中。"));return false;}
+            for(int axis:{0,2}){const quint8 op=quint8(b.at(2+9*axis));
+                if((op==0x61||op==0x63||op==0x67||op==0x68||op==0x69||op==0x70)&&!motionReady(axis,&error)){log(error);return false;}}
+            if(motion&&(m_waiting||!m_queue.isEmpty()||m_serial.bytesToWrite()>0)){
+                log(QStringLiteral("未发送：发送尚未完成；运动指令不排队，请确认反馈后重新操作。"));return false;}
+            if(safety)priority=true;
+        }else if(b.size()==24&&b.startsWith(QByteArray::fromHex("a5a5"))){
+            const quint8 type=quint8(b.at(2)),axis=quint8(b.at(6));
+            if((type==0xc6||type==0xd1||type==0xd3)&&axis!=1&&axis!=3){log(QStringLiteral("未发送：参数轴仅支持方位CH0或横滚CH2。"));return false;}
+        }
+    }
+    auto requireNewFeedback=[&]{for(int axis:{0,2})if(needsFeedback[axis])m_axes[axis].requiredFeedbackGeneration=m_feedbackGeneration+1;};
+    if(m_demo){requireNewFeedback();
+        log(QStringLiteral("演示，仅预览TX [%1] %2").arg(description,QString::fromLatin1(b.toHex(' ').toUpper())));return false;}
+    if(!m_serial.isOpen()){log(QStringLiteral("未发送：串口未连接。"));return false;}
+    if(!queueTx(b,description,priority))return false;
+    requireNewFeedback();
+    pumpTx();return true;
+}
+bool MainWindow::queueTx(const QByteArray &b,const QString &description,bool priority){
+    if(priority){
+        std::array<bool,3> cancelAxis{{false,false,false}};
+        if(profile()==tt::Profile::Document&&b.size()==32&&b.startsWith(QByteArray::fromHex("a5a5"))){
+            for(int axis:{0,2}){const quint8 op=quint8(b.at(2+9*axis));cancelAxis[axis]=op==0x62||op==0x65;}
+        }
+        const bool scoped=cancelAxis[0]||cancelAxis[2];
+        auto remaining=[&](const Pending &pending){
+            Pending kept=pending;
+            if(!scoped)return Pending{}; // 旧ASCII的停车/开环只控制CH2，沿用原先的整队取消。
+            if(kept.bytes.startsWith(QByteArray::fromHex("a5a5"))){
+                if(kept.bytes.size()==32){
+                    bool changed=false,hasCommand=false;
+                    for(int axis=0;axis<3;++axis){const int offset=2+9*axis;
+                        if(cancelAxis[axis]&&quint8(kept.bytes.at(offset))!=0){kept.bytes.replace(offset,9,QByteArray(9,0));changed=true;}
+                        hasCommand=hasCommand||quint8(kept.bytes.at(offset))!=0;
+                    }
+                    if(changed&&!hasCommand)return Pending{};
+                    if(changed)kept.bytes[31]=char(tt::sum(kept.bytes,0,31));
+                }else if(kept.bytes.size()==24){
+                    const quint8 type=quint8(kept.bytes.at(2)),wireAxis=quint8(kept.bytes.at(6));
+                    if((type==0xc6||type==0xd1||type==0xd3)&&wireAxis>=1&&wireAxis<=3&&cancelAxis[wireAxis-1])return Pending{};
+                }
+            }
+            return kept; // D2等全局设置保留，单轴安全动作不取消另一轴的工作。
+        };
+        QQueue<Pending> retained;
+        for(const auto &pending:m_queue){const auto kept=remaining(pending);if(!kept.bytes.isEmpty())retained.enqueue(kept);}
+        m_queue=retained;
+        if(m_waiting&&m_writeOffset>0&&m_writeOffset<m_pending.bytes.size()){
+            m_priorityAfterPending=true; // 先补齐已提交前缀的帧，再发送优先指令。
+        }else{
+            if(m_waiting&&m_writeOffset==0){const auto kept=remaining(m_pending);if(!kept.bytes.isEmpty())m_queue.prepend(kept);}
+            m_txTimer.stop();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;
+        }
+    }
+    if(!priority&&m_queue.size()>=32){log(QStringLiteral("未发送：指令队列已满。"));return false;}
+    // 安全指令优先于保留下来的其它轴工作，且不能被另一轴的满队列阻塞。
+    if(priority)m_queue.prepend({b,description});else m_queue.enqueue({b,description});return true;
+}
+void MainWindow::finishSubmittedWrite(){
+    if(!m_waiting||m_writeOffset<m_pending.bytes.size())return;
+    if(profile()==tt::Profile::Document&&m_pending.bytes.size()==32&&m_pending.bytes.startsWith(QByteArray::fromHex("a5a5"))){
+        // 排队期间收到的旧闭环状态不能满足该动作之后的反馈要求。
+        for(int axis:{0,2}){const quint8 op=quint8(m_pending.bytes.at(2+9*axis));
+            if(op==0x62||op==0x64||op==0x65)m_axes[axis].requiredFeedbackGeneration=m_feedbackGeneration+1;}
+    }
+    if(profile()==tt::Profile::Document||m_priorityAfterPending){
+        m_txTimer.stop();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;
+        QTimer::singleShot(0,this,[this]{pumpTx();});
+    }
+}
+void MainWindow::pumpTx(){
+    if(!m_serial.isOpen())return;
+    if(!m_waiting){if(m_queue.isEmpty())return;m_pending=m_queue.dequeue();m_waiting=true;m_writeOffset=0;}
+    if(m_writeOffset<m_pending.bytes.size()){
+        const qint64 n=m_serial.write(m_pending.bytes.constData()+m_writeOffset,m_pending.bytes.size()-m_writeOffset);
+        if(n<0){log(QStringLiteral("写串口失败：%1；通信失败，停车状态未确认，取消后续队列，不自动重发。").arg(m_serial.errorString()));
+            m_queue.clear();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;m_txTimer.stop();return;}
+        m_writeOffset+=n;m_txBytes+=quint64(n);
+        if(m_writeOffset<m_pending.bytes.size()){m_txTimer.start();return;}
+        log(QStringLiteral("TX已提交 [%1] %2%3").arg(m_pending.description,QString::fromLatin1(m_pending.bytes.toHex(' ').toUpper()),
+            profile()==tt::Profile::Document?QStringLiteral("；协议无通用ACK，执行未确认"):
+                (m_priorityAfterPending?QStringLiteral("；优先指令待发，跳过本帧ACK等待"):QStringLiteral("；等待固件应答"))));
+        m_txTimer.start();
+    }
+    finishSubmittedWrite();
+}
+void MainWindow::completeReply(bool ok){if(!m_waiting||m_writeOffset<m_pending.bytes.size())return;m_txTimer.stop();log((ok?QStringLiteral("收到固件应答："):QStringLiteral("固件拒绝："))+m_pending.description);
+    m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;if(!ok)m_queue.clear();QTimer::singleShot(0,this,[this]{pumpTx();});}
+void MainWindow::handleText(const QString &line){
+    if(!line.startsWith("[ENC]"))log("RX "+line);
+    if(line=="OK")completeReply(true);else if(line.startsWith("ERR,"))completeReply(false);
+    else if(line.startsWith("STA,") || line.startsWith("PMOT,") || line.startsWith("POSN,")){
+        const QByteArray expected=line.startsWith("STA,")?"$get,STATUS\n":(line.startsWith("PMOT,")?"$get,PMOTION\n":"$get,POSSTAT\n");
+        if(m_waiting && m_pending.bytes==expected)completeReply(true);
+    }
+}
+tt::ControlContract MainWindow::contract()const{tt::ControlContract c;c.length=m_length->currentIndex()==1?32:(m_length->currentIndex()==2?35:0);
+    c.negative=m_negative->currentIndex()==1?tt::NegativeEncoding::TwosComplement:(m_negative->currentIndex()==2?tt::NegativeEncoding::OnesComplement:tt::NegativeEncoding::Unknown);return c;}
+tt::ControlContract MainWindow::activeContract()const{return m_sessionLocked?m_sessionContract:contract();}
+void MainWindow::setContractControlsEnabled(bool enabled){
+    for(auto *combo:{m_profileBox,m_length,m_negative,m_posMap,m_velMap})combo->setEnabled(enabled);
+    m_contractConfirmed->setEnabled(enabled);m_mappingConfirmed->setEnabled(enabled);
+}
+bool MainWindow::lockSession(QString *why){
+    if(profile()==tt::Profile::Document&&!binaryReady(true,why))return false;
+    m_sessionProfile=profile();m_sessionContract=contract();m_sessionPosMap=m_posMap->currentIndex();m_sessionVelMap=m_velMap->currentIndex();
+    m_sessionLocked=true;setContractControlsEnabled(false);return true;
+}
+std::array<tt::AxisCommand,3> MainWindow::rawCommands()const{std::array<tt::AxisCommand,3> a;for(int i=0;i<3;++i){a[i].opcode=quint8(m_rawOpcode[i]->currentData().toInt());a[i].p1=m_rawP1[i]->value();a[i].p2=m_rawP2[i]->value();}return a;}
+void MainWindow::updatePreview(){QString error;const auto b=tt::buildControl(rawCommands(),contract(),&error);m_preview->setPlainText(b.isEmpty()?error:QStringLiteral("候选预览（不代表协议已确认） %1字节\n%2").arg(b.size()).arg(QString::fromLatin1(b.toHex(' ').toUpper())));}
+bool MainWindow::binaryReady(bool mapping,QString *why)const{
+    if(profile()!=tt::Profile::Document){*why=QStringLiteral("未发送：当前不是文档协议模式。");return false;}
+    Q_UNUSED(mapping);
+    if(!m_sessionLocked&&(!m_contractConfirmed->isChecked()||!m_mappingConfirmed->isChecked())){
+        *why=QStringLiteral("未发送：控制帧布局、负数或参数映射尚未确认。请在协议核对页处理。");return false;}
+    const auto c=activeContract();const int pos=m_sessionLocked?m_sessionPosMap:m_posMap->currentIndex();const int vel=m_sessionLocked?m_sessionVelMap:m_velMap->currentIndex();
+    if(c.length!=32||c.negative!=tt::NegativeEncoding::TwosComplement||pos!=1||vel!=2){
+        *why=QStringLiteral("未发送：配套H743仅支持32字节补码、位置P1=角度/P2=速度、速率P1=速度/P2=加速度；其他候选仅供预览，不能连接发送。");return false;}
+    return true;
+}
+bool MainWindow::motionReady(int axis,QString *why)const{
+    const double age=m_clock.nsecsElapsed()/1e9-m_lastFeedback;
+    if(!m_haveFeedback||!m_latest.hasStatus||m_lastFeedback<0||age>.5){
+        *why=QStringLiteral("未发送运动：CH%1闭环反馈缺失或已超时，请等待新鲜状态反馈后重新操作；指令未缓存。").arg(axis);return false;}
+    if(m_feedbackGeneration<m_axes[axis].requiredFeedbackGeneration||!(m_latest.status[axis]&0x20)){
+        *why=QStringLiteral("未发送运动：尚未收到CH%1已闭环的新反馈；使能提交不代表已执行，请确认反馈后重新操作，指令未缓存。").arg(axis);return false;}
+    return true;
+}
+void MainWindow::sendBinaryAction(quint8 opcode,double p1,double p2,const QString &description,bool allAxes){
+    QString error;if(!binaryReady(opcode==0x61 || opcode==0x69,&error)){log(error);return;}
+    std::array<tt::AxisCommand,3> a;const int axis=m_axis->currentIndex();a[axis].opcode=opcode;a[axis].p1=p1;a[axis].p2=p2;
+    if(opcode==0x62&&allAxes){a[0].opcode=0x62;a[2].opcode=0x62;}
+    const auto b=tt::buildControl(a,activeContract(),&error);if(b.isEmpty()){log(error);return;}
+    if(send(b,(allAxes?QString():axisNames[axis]+" · ")+description+QStringLiteral("；未选中轴0x00不改变"),opcode==0x62||opcode==0x65)){
+        if(opcode==0x61)m_localTargets[axis]=m_pos->value();else if(opcode==0x62){m_localTargets[axis]=NaN;if(allAxes){m_localTargets[0]=NaN;m_localTargets[2]=NaN;}}}
+}
+void MainWindow::sendNumber(const QString &name,QDoubleSpinBox *v){
+    QString error;
+    const bool standard=name=="PSEL"||name=="VSEL";
+    if(!standard&&!m_extensions->isChecked()){log(QStringLiteral("未发送：该参数不是原协议独立装订项；可选调试入口在“扩展调试”页，默认关闭。"));return;}
+    if(profile()==tt::Profile::H743){const auto b=tt::legacyNumberCommand(name,v->value(),&error);if(b.isEmpty()){log(error);return;}
+        if(name=="PSEL"){const auto speed=tt::legacyNumberCommand("PVMAX",m_vmax->value(),&error);if(speed.isEmpty()){log(error);return;}send(speed,"PVMAX");}send(b,name);return;}
+    if(!standard){
+        const int parameter=name=="PVMAX"?1:(name=="PACC"?2:(name=="PDEC"?3:(name=="PJERK"?4:(name=="VACC"?5:0))));
+        const auto b=tt::buildMotionParameter(m_axis->currentIndex()+1,parameter,v->value(),&error);if(b.isEmpty())log(error);else send(b,axisNames[m_selectedAxis]+" D1 "+name);return;
+    }
+    if(name=="PSEL"){
+        const int map=m_sessionLocked?m_sessionPosMap:m_posMap->currentIndex();
+        if(map==0){log(QStringLiteral("位置参数映射未确认，未发送。"));return;}
+        const bool angleFirst=map==1;sendBinaryAction(0x61,angleFirst?m_pos->value():m_vmax->value(),angleFirst?m_vmax->value():m_pos->value(),QStringLiteral("绝对位置"));
+    }else if(name=="VSEL"){
+        const int map=m_sessionLocked?m_sessionVelMap:m_velMap->currentIndex();
+        if(map==0){log(QStringLiteral("速度/加速度参数映射未确认，未发送。"));return;}
+        const bool accFirst=map==1;sendBinaryAction(0x69,accFirst?m_velAcc->value():m_vel->value(),accFirst?m_vel->value():m_velAcc->value(),QStringLiteral("速率及加速度（已确认映射）"));
+    }else log(QStringLiteral("文档没有独立%1命令定义，未发送。PVMAX待随位置命令，PDEC/PJERK需扩展协议。").arg(name));
+}
+void MainWindow::sendSimple(const QByteArray &b,const QString &description){if(profile()!=tt::Profile::H743){log(QStringLiteral("文档协议未定义独立查询/流开关/模式指令，未发送ASCII。位置或速率需用相应运动命令。"));return;}send(b,description);}
+void MainWindow::recordToggle(){
+    if(m_csv.isOpen()){stopRecording();return;}
+    if(!m_serial.isOpen() && !m_demo){log(QStringLiteral("先连接串口或开启离线演示。"));return;}
+    const QString path=QFileDialog::getSaveFileName(this,QStringLiteral("保存全部反馈；同时生成同名.rx.bin原始接收文件"),"turntable_"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")+".csv","CSV (*.csv)");
+    if(path.isEmpty())return;
+    m_csv.setFileName(path);m_raw.setFileName(path+".rx.bin");m_debugCsv.setFileName(path+".debug.csv");
+    if(QFile::exists(m_raw.fileName())||QFile::exists(m_debugCsv.fileName())){log(QStringLiteral("已有同名配套记录文件，未覆盖；请选择新文件名。"));return;}
+    if(!m_csv.open(QIODevice::WriteOnly|QIODevice::Truncate)){log(m_csv.errorString());return;}
+    if(!m_raw.open(QIODevice::WriteOnly)){log(QStringLiteral("无法创建原始接收文件：%1").arg(m_raw.errorString()));m_csv.close();return;}
+    if(!m_debugCsv.open(QIODevice::WriteOnly)){log(m_debugCsv.errorString());stopRecording();return;}
+    const QByteArray debugHeader="host_rx_seconds,device_tick_ms,debug_sequence,raw_ch0,raw_ch1,raw_ch2,vel_ch0,vel_ch1,vel_ch2,target_deg,command_dps,reference_deg,reference_dps,output_v,zone,busy,in_position,watchdog,enabled,encoder_status,encoder_errors,sample_sequence,last_error,rejected_low_byte,position_vmax_dps,position_acc_dps2,position_dec_dps2,position_jerk_dps3,axis\n";
+    if(m_debugCsv.write(debugHeader)!=debugHeader.size()){log(QStringLiteral("调试CSV表头写入失败"));stopRecording();return;}
+    QByteArray header="host_rx_seconds,profile,source,frame_counter";
+    for(int a=0;a<3;++a){const QByteArray prefix=",ch"+QByteArray::number(a);header+=prefix+"_position_deg"+prefix+"_velocity_dps"+prefix+"_aux"+prefix+"_status"+prefix+"_target_deg"+prefix+"_target_residual_deg";}
+    header+=",din,ch2_encoder_error_count,speed_command_dps\n";
+    if(m_csv.write(header)!=header.size()){log(QStringLiteral("CSV表头写入失败。"));stopRecording();return;}
+    m_record->setText(QStringLiteral("停止 CSV 记录"));log(QStringLiteral("记录开始：%1；%2数据，时间为主机接收时间。").arg(path,m_demo?QStringLiteral("离线模拟"):QStringLiteral("串口实收")));
+}
+void MainWindow::stopRecording(){if(m_csv.isOpen()){m_csv.flush();m_csv.close();}if(m_raw.isOpen()){m_raw.flush();m_raw.close();}if(m_debugCsv.isOpen()){m_debugCsv.flush();m_debugCsv.close();}if(m_record)m_record->setText(QStringLiteral("开始 CSV 记录"));}
+void MainWindow::closeEvent(QCloseEvent *event){stopRecording();m_txTimer.stop();m_demoTimer.stop();m_serial.close();event->accept();}
+void MainWindow::saveSmokeScreenshot(const QString &path){
+    startDemo();QTimer::singleShot(1200,this,[this,path]{updateUi();bool ok=grab().save(path);
+        if(profile()==tt::Profile::Document){auto *tabs=findChild<QTabWidget *>("dataViews");tabs->setCurrentIndex(2);QApplication::processEvents();ok=grab().save(path+".debug.png")&&ok;}
+        QApplication::exit(ok?0:2);});
+}

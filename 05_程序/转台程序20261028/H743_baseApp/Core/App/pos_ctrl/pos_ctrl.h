@@ -1,0 +1,116 @@
+#ifndef __POS_CTRL_H__
+#define __POS_CTRL_H__
+
+#include <stdint.h>
+
+/*=============================================================================
+ * 位置闭环：梯形/三角形运动规划 -> 位置跟踪修正 -> 速度PID -> 对应轴DAC。
+ * 对象：CH0方位轴/CH2横滚轴，各自独立规划、jerk、微步和到位统计。
+ * 两轴均为25位编码器，单圈[0,360)最短路径；1ms更新规划位置/规划速度。
+ * 无Axis后缀接口固定操作CH2。
+ * 速度指令 = 规划速度 + Kp×规划位置误差 - Kd×(实际速度-规划速度)。
+ * Ki预留；Kd只阻尼相对规划速度的偏差，不再抵消正常匀速运动。
+ * 输出速度指令另有PVMAX制动包络及PACC/PDEC变化率限制；速度指令变化率再由
+ * PJERK限制，形成S曲线，避免加速度在段切换时突变。在线降限或请求突变
+ * 时允许旧加速度按jerk收回所需的短暂超限，不硬裁速度；撤使能立即停机。
+ * PSEL更新目标；PVMAX/PACC/PDEC只更新运动参数，不改变闭环模式。
+ * 运动中更改目标/参数会从当前规划位置、速度重新规划，不突然反转。
+ * 微步由POS_CTRL_MICRO_ENABLE控制；只有规划完成、位置/实际速度/指令
+ * 速度均满足门限，且指令速度及加速度平滑归零后才进入。关闭微步时，全程级联速度环并保持位置闭环。
+ *=============================================================================*/
+
+/* ---- 可配置常量 ---- */
+#define POS_CTRL_ENC_BITS          25u        /* CH0/CH2 EnDat 25位 */
+#define POS_CTRL_ENC_MODULO        (1u << POS_CTRL_ENC_BITS)
+#define POS_CTRL_W_LIMIT           2000.0f    /* PVMAX参数的硬上限（°/s） */
+#define POS_CTRL_DEF_VMAX          10.0f      /* 默认位置运行速度上限（°/s） */
+#define POS_CTRL_DEF_ACC           10.0f      /* 默认位置加速度（°/s²） */
+#define POS_CTRL_DEF_DEC           10.0f      /* 默认位置减速度（°/s²） */
+#define POS_CTRL_DEF_JERK          10.0f      /* 默认加加速度（°/s³） */
+#define POS_CTRL_MOTION_MIN        0.001f     /* 三个运动参数均须>=此值 */
+#define POS_CTRL_ACCEL_LIMIT       100000.0f  /* PACC/PDEC参数硬上限（°/s²） */
+#define POS_CTRL_JERK_LIMIT        10000000.0f /* PJERK参数硬上限（°/s³） */
+#define POS_CTRL_DEF_KP            5.0f       /* 规划位置跟踪修正（(°/s)/°） */
+#define POS_CTRL_DEF_KI            0.0f       /* 预留（行程P环无需I） */
+#define POS_CTRL_DEF_KD            15.0f      /* 相对规划速度的阻尼，PIDP在线设置 */
+#ifndef POS_CTRL_MICRO_ENABLE
+#define POS_CTRL_MICRO_ENABLE      1u         /* 微步总开关：1=使能，0=禁止 */
+#endif
+#define POS_CTRL_MICRO_ENTER       0.005f       /* 微步候选位置门限（°） */
+#define POS_CTRL_MICRO_V_ENTER     0.10f      /* 微步进入速度门限（°/s）：低速后切换 */
+#define POS_CTRL_MICRO_EXIT        0.10f      /* 微步区位置退出门限（°，滞回防抖） */
+#define POS_CTRL_MICRO_U           0.005f     /* 微步基准电压（V）：新驱动器摩擦
+                                              * (~0.003V)下≈2.4°/s滑速，实机可调 */
+#define POS_CTRL_MICRO_U_MAX       0.020f     /* 微步电压上限（V，堵转自升压封顶） */
+#define POS_CTRL_MICRO_U_ESC       0.0005f    /* 堵转升压/成功降压步进（V） */
+#define POS_CTRL_MICRO_CAP         0.0002f    /* 单步位移上限（°）＝落点分辨率。
+                                              * 必须与死区同量级，否则一个脉冲
+                                              * 就跨过死区形成更大极限环 */
+#define POS_CTRL_MICRO_TMAX_MS     60u        /* 单脉冲超时（ms）＝堵转判定 */
+#define POS_CTRL_MICRO_REST_MS     20u        /* 脉冲间歇（ms）：刹车+再粘滞 */
+#define POS_CTRL_MICRO_V_ABORT     5.0f       /* 微步失控保护阈值（°/s） */
+#define POS_CTRL_SETTLE_TOL        0.0001f    /* 到位判据（°）＝输出死区宽度。
+                                              * 受DAC量化(1LSB≈153uV)与1ms脉冲
+                                              * 节拍限制，实际落点≈0.0002° */
+#define POS_CTRL_SETTLE_MS         50u        /* 到位需持续（ms） */
+#define POS_CTRL_TARGET_LIMIT      360.0f     /* 目标限幅（°） */
+#define POS_CTRL_STAT_N            16u        /* POSSTAT残差环形深度 */
+
+typedef struct {
+    uint8_t active;                 /* 位置模式且使能 */
+    uint8_t zone;                   /* 0=行程(级联) 1=微步(直写DAC) */
+    uint8_t in_position;            /* 到位标志（|e|≤0.0001°持续50ms） */
+    float   target;                 /* 位置目标（°，=用户PSEL设定，恒定） */
+    float   err;                    /* 当前误差（°，最短路径） */
+    float   out_v;                  /* 当前输出电压（V） */
+    float   vmax;                   /* 配置速度上限（°/s） */
+    float   acc;                    /* 配置加速度（°/s²） */
+    float   dec;                    /* 配置减速度（°/s²） */
+    float   jerk;                   /* 配置jerk（°/s³） */
+    float   ref_pos;                /* 规划位置（°，[0,360)） */
+    float   ref_vel;                /* 规划速度（°/s，有符号） */
+    uint8_t profile_busy;           /* 1=规划运动未结束；0不等同于实际到位 */
+} PosCtrl_Status_t;
+
+typedef struct {
+    uint32_t stops;                 /* 累计到位次数 */
+    uint16_t count;                 /* 有效残差样本数 */
+    float   last;                   /* 最近一次到位残差（°） */
+    float   mean;                   /* 残差均值（系统性偏置） */
+    float   min;
+    float   max;
+    float   range;                  /* max-min（随机散布） */
+    float   sigma;                  /* 残差标准差 */
+} PosCtrl_PosStat_t;
+
+void PosCtrl_Init(void);
+void PosCtrl_1msIsr(uint8_t active);    /* 仅1ms中断；active=位置模式且已使能。
+                                         * 行程段经VelCtrl_SetTargetFast驱动内环；
+                                         * 微步段旁路内环直写DAC2（在其后调用） */
+void PosCtrl_SetTargetPos(float deg);   /* 设定位置目标（[0,360)最短路径） */
+int  PosCtrl_SetPidP(float kp, float ki, float kd);   /* 跟踪P/预留I/速度偏差阻尼D */
+int  PosCtrl_SetVMax(float dps);        /* [0.001,2000]，失败返回-1且保留原值 */
+int  PosCtrl_SetAcc(float dps2);        /* [0.001,100000]，失败返回-1 */
+int  PosCtrl_SetDec(float dps2);        /* [0.001,100000]，失败返回-1 */
+int  PosCtrl_SetJerk(float dps3);       /* [0.001,10000000]，失败返回-1 */
+void PosCtrl_GetStatus(PosCtrl_Status_t *st);
+void PosCtrl_GetPosStat(PosCtrl_PosStat_t *st);
+void PosCtrl_ResetPosStat(void);
+
+/* Axis APIs: axis=0 (azimuth) or 2 (roll); CH1 is unsupported.
+ * Invalid axes: setters return -1 / void setters do nothing;
+ * status/statistics getters return a zero snapshot.
+ * Existing APIs above remain fixed CH2 compatibility wrappers. */
+void PosCtrl_InitAxis(uint8_t axis);
+void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active);
+void PosCtrl_SetTargetPosAxis(uint8_t axis, float deg);
+int PosCtrl_SetPidPAxis(uint8_t axis, float kp, float ki, float kd);
+int PosCtrl_SetVMaxAxis(uint8_t axis, float dps);
+int PosCtrl_SetAccAxis(uint8_t axis, float dps2);
+int PosCtrl_SetDecAxis(uint8_t axis, float dps2);
+int PosCtrl_SetJerkAxis(uint8_t axis, float dps3);
+void PosCtrl_GetStatusAxis(uint8_t axis, PosCtrl_Status_t *st);
+void PosCtrl_GetPosStatAxis(uint8_t axis, PosCtrl_PosStat_t *st);
+void PosCtrl_ResetPosStatAxis(uint8_t axis);
+
+#endif /* __POS_CTRL_H__ */
