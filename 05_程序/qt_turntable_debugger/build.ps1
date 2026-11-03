@@ -4,7 +4,8 @@ param(
     [string]$PackageDir = 'dist-rate-diagnostics-20261102',
     [string]$PackageExeName = 'TurntableDebugger.exe',
     [switch]$RunTests,
-    [switch]$Package
+    [switch]$Package,
+    [switch]$SkipFirmware
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = $PSScriptRoot
@@ -48,18 +49,20 @@ if ($RunTests) {
 if ($Package) {
     $dist = Join-Path $projectRoot $PackageDir
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
+    if ($SkipFirmware -and (Test-Path -LiteralPath (Join-Path $dist 'firmware'))) { throw 'UI-only target already contains firmware; choose a new package directory.' }
     $exe = Join-Path $dist $PackageExeName
     Copy-Item -LiteralPath (Join-Path $projectRoot 'build-qmake/release/TurntableDebugger.exe') -Destination $exe
     # 使用qt.conf指定本地插件，不修改可能被旧窗口占用的Qt5Core.dll。
     & (Join-Path $QtBin 'windeployqt.exe') '--release' '--no-translations' '--compiler-runtime' '--no-patchqt' $exe
     if ($LASTEXITCODE -ne 0) { throw 'windeployqt failed' }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'qt.conf') -Destination (Join-Path $dist 'qt.conf')
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $dist '使用说明.md')
-    foreach ($guide in @('20261102_速率测试步骤.md','D4_D5_诊断扩展.md')) {
+    $taskGuide = if ($SkipFirmware) { '20261103_调试界面使用说明.md' } else { 'README.md' }
+    Copy-Item -LiteralPath (Join-Path $projectRoot $taskGuide) -Destination (Join-Path $dist '使用说明.md')
+    foreach ($guide in @('20261102_速率测试步骤.md','D4_D5_诊断扩展.md','20261103_调试界面使用说明.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $guide) -Destination (Join-Path $dist $guide)
     }
     $hex = Join-Path $projectRoot '../转台程序20261028/H743_baseApp/MDK-ARM/H743_baseApp/H743_baseApp.hex'
-    if (Test-Path -LiteralPath $hex) {
+    if (!$SkipFirmware -and (Test-Path -LiteralPath $hex)) {
         $fwDist = Join-Path $dist 'firmware'
         New-Item -ItemType Directory -Path $fwDist -Force | Out-Null
         Copy-Item -LiteralPath $hex -Destination (Join-Path $fwDist 'H743_baseApp.hex')

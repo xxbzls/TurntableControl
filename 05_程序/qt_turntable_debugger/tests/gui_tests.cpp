@@ -1,4 +1,6 @@
 #include "mainwindow.h"
+#include "debugdashboard.h"
+#include <QTabWidget>
 #include <QtTest>
 #include <QCheckBox>
 #include <QComboBox>
@@ -15,6 +17,13 @@
 class GuiTests:public QObject {
     Q_OBJECT
 private slots:
+    void dashboardSeparatesMotionAndTuning();
+    void dashboardReadbackIsActualAndStaleAware();
+    void dashboardVelocityStatisticsExcludeRamps();
+    void dashboardStatisticsResetOnChanges();
+    void dashboardPositionStatisticsRequireArrival();
+    void dashboardDeviceClockAndAxesAreIndependent();
+    void dashboardUnknownModeCannotPassStatistics();
     void actualPidReadbackAndAxisIsolation();
     void captureCsvAtomicExportAndSessionValidation();
     void captureArmOnlySendsDiagnosticRequest();
@@ -44,6 +53,77 @@ private slots:
     void allAxisStopCancelsBothAxesWork();
     void prioritySafetyPreservesPendingFrameBoundaries();
 };
+void GuiTests::dashboardSeparatesMotionAndTuning(){
+    MainWindow w;QVERIFY(w.m_dashboard);QCOMPARE(w.findChild<QTabWidget *>("dataViews")->currentIndex(),0);
+    auto *standard=w.findChild<QWidget *>("standardControlPage");auto *tuning=w.findChild<QWidget *>("tuningPage");
+    QVERIFY(!standard->isAncestorOf(w.m_p));QVERIFY(tuning->isAncestorOf(w.m_p));QVERIFY(standard->isAncestorOf(w.m_pos));
+    w.startDemo();w.m_demoTimer.stop();tt::ActualParameters actual;actual.axis=0;actual.value[0]=.4;actual.value[1]=.44;
+    w.ingestParameters(actual);QCOMPARE(w.m_p->value(),.001);w.m_log->clear();
+    w.findChild<QPushButton *>("copyActualPid")->click();QCOMPARE(w.m_p->value(),.4);QCOMPARE(w.m_i->value(),.44);
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));QCOMPARE(w.m_txBytes,quint64(0));
+    w.m_p->setValue(.2);w.m_axes[0].lastActual-=2.1;w.findChild<QPushButton *>("copyActualPid")->click();QCOMPARE(w.m_p->value(),.2);
+    w.m_pidLoop->setCurrentIndex(1);QVERIFY(!w.m_i->isEnabled());w.m_pidLoop->setCurrentIndex(0);QVERIFY(w.m_i->isEnabled());
+    w.findChild<QTabWidget *>("motionTaskTabs")->setCurrentIndex(1);w.m_axisTabs->setCurrentIndex(1);
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(!w.m_serial.isOpen());
+}
+void GuiTests::dashboardReadbackIsActualAndStaleAware(){
+    DebugDashboard dashboard;auto *table=dashboard.findChild<QTableWidget *>("dashboardActualParameters");
+    QCOMPARE(table->item(0,0)->text(),QStringLiteral("—"));
+    tt::ActualParameters actual;actual.axis=0;actual.value[0]=.4;actual.value[1]=.44;actual.value[4]=.4;actual.revision=7;
+    dashboard.ingestParameters(actual,1);dashboard.refresh(1,true);QCOMPARE(table->item(0,0)->text(),QString("0.400000"));QCOMPARE(table->item(1,1)->text(),QStringLiteral("预留"));
+    dashboard.setAxis(2);dashboard.refresh(1,true);QCOMPARE(table->item(0,0)->text(),QStringLiteral("—"));
+    dashboard.setAxis(0);dashboard.refresh(4,true);QCOMPARE(table->item(0,0)->text(),QString("0.400000"));
+    QVERIFY(dashboard.findChild<QLabel *>("dashboardParameterStatus")->text().contains(QStringLiteral("历史")));
+}
+void GuiTests::dashboardVelocityStatisticsExcludeRamps(){
+    DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=0x31;tt::DebugData d;d.axis=0;d.enabled=1;
+    for(int i=0;i<=100;++i){const double now=i*.05;dashboard.ingestTelemetry(t,now);d.tick=i*50;
+        d.command=i<20?i*.1:3;d.velocity[0]=i<60?2.:3.+(i%2?.005:-.005);dashboard.ingestDebug(d,now);}
+    dashboard.refresh(5,true);auto *stats=dashboard.findChild<QTableWidget *>("dashboardStatistics");
+    QVERIFY(std::abs(stats->item(0,3)->text().toDouble()-.005)<1.e-6);
+    QVERIFY(std::abs(stats->item(0,1)->text().toDouble()-.005)<1.e-5);
+    QVERIFY(dashboard.findChild<QLabel *>("dashboardStatisticsNote")->text().contains(QStringLiteral("抽样")));
+    dashboard.refresh(5.45,true);QCOMPARE(stats->item(0,3)->text(),QString("0.005000"));
+    // A fresh D0 must not keep statistics alive after basic state is stale.
+    for(int i=101;i<=109;++i){d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
+    dashboard.refresh(5.55,true);QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+    dashboard.refresh(6,true);QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+}
+void GuiTests::dashboardStatisticsResetOnChanges(){
+    DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=0x31;tt::DebugData d;d.axis=0;d.enabled=1;d.command=3;d.velocity[0]=3;
+    for(int i=0;i<=80;++i){dashboard.ingestTelemetry(t,i*.05);d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
+    dashboard.refresh(4,true);auto *stats=dashboard.findChild<QTableWidget *>("dashboardStatistics");QCOMPARE(stats->item(0,3)->text(),QString("0.000000"));
+    d.tick=4050;d.command=4;dashboard.ingestDebug(d,4.05);dashboard.refresh(4.05,true);QCOMPARE(stats->item(0,3)->text(),QStringLiteral("—"));
+    for(int i=82;i<=150;++i){dashboard.ingestTelemetry(t,i*.05);d.tick=i*50;d.velocity[0]=4;dashboard.ingestDebug(d,i*.05);}
+    dashboard.refresh(7.5,true);QCOMPARE(stats->item(0,3)->text(),QString("0.000000"));
+    tt::ActualParameters actual;actual.axis=0;actual.revision=1;dashboard.ingestParameters(actual,7.5);actual.revision=2;dashboard.ingestParameters(actual,7.5);
+    d.tick=7550;dashboard.ingestDebug(d,7.55);dashboard.refresh(7.55,true);QCOMPARE(stats->item(0,3)->text(),QStringLiteral("—"));
+    d.tick=5;dashboard.ingestDebug(d,7.6);dashboard.refresh(7.6,true);QCOMPARE(stats->item(0,3)->text(),QStringLiteral("—"));
+}
+void GuiTests::dashboardPositionStatisticsRequireArrival(){
+    DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=0x20;tt::DebugData d;d.axis=0;d.enabled=1;d.target=10;d.referencePosition=10;
+    d.rawPosition[0]=quint32(std::llround((10.-.0002)*33554432./360.));
+    for(int i=0;i<5;++i){dashboard.ingestTelemetry(t,i*.05);d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
+    dashboard.refresh(.2,true);auto *stats=dashboard.findChild<QTableWidget *>("dashboardStatistics");QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+    d.inPosition=1;for(int i=5;i<9;++i){dashboard.ingestTelemetry(t,i*.05);d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
+    dashboard.refresh(.4,true);QVERIFY(std::abs(stats->item(0,0)->text().toDouble()-.0002)<.000012);
+    d.inPosition=0;d.tick=450;dashboard.ingestDebug(d,.45);dashboard.refresh(.45,true);QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+}
+void GuiTests::dashboardDeviceClockAndAxesAreIndependent(){
+    DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=0x31;dashboard.ingestTelemetry(t,0);
+    tt::DebugData d;d.axis=0;d.enabled=1;d.command=3;d.velocity[0]=3;d.tick=0xffffffceu;
+    dashboard.ingestDebug(d,0);d.tick=0;dashboard.ingestDebug(d,.05);dashboard.refresh(.05,true);
+    tt::ActualParameters actual;actual.axis=0;actual.revision=1;dashboard.ingestParameters(actual,.05);actual.revision=2;dashboard.ingestParameters(actual,.05);
+    d.tick=50;dashboard.ingestDebug(d,.1);QCOMPARE(dashboard.m_axes[0].plots.last().time,.1);d.axis=2;d.rawPosition[2]=8388608;d.tick=100;dashboard.ingestDebug(d,.1);
+    dashboard.setAxis(2);dashboard.refresh(.1,true);QCOMPARE(dashboard.findChild<QLabel *>("dashboardValue0")->text(),QString("90.000000"));
+    dashboard.setAxis(0);dashboard.refresh(.1,true);QCOMPARE(dashboard.findChild<QLabel *>("dashboardValue0")->text(),QString("0.000000"));
+    dashboard.clearSelected();dashboard.refresh(.1,true);QCOMPARE(dashboard.findChild<QLabel *>("dashboardValue0")->text(),QStringLiteral("—"));
+}
+void GuiTests::dashboardUnknownModeCannotPassStatistics(){
+    DebugDashboard dashboard;dashboard.setTask(1);tt::DebugData d;d.axis=0;d.enabled=1;d.command=3;d.velocity[0]=3;
+    for(int i=0;i<=60;++i){d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
+    dashboard.refresh(3,true);QCOMPARE(dashboard.findChild<QTableWidget *>("dashboardStatistics")->item(0,3)->text(),QStringLiteral("—"));
+}
 void GuiTests::actualPidReadbackAndAxisIsolation(){
     MainWindow w;w.startDemo();w.m_demoTimer.stop();const double pending=w.m_p->value();
     tt::ActualParameters d;d.axis=0;d.value[0]=.125;d.value[1]=.02;d.shape=1;d.revision=37;w.ingestParameters(d);

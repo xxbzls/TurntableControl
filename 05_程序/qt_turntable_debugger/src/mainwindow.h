@@ -11,7 +11,7 @@
 
 class QComboBox; class QDoubleSpinBox; class QCheckBox; class QLabel;
 class QPlainTextEdit; class QPushButton; class QTableWidget; class QSpinBox;
-class QTabBar; class QGroupBox;
+class QTabBar; class QGroupBox; class DebugDashboard;
 class MainWindow : public QMainWindow {
     Q_OBJECT
     friend class GuiTests;
@@ -26,6 +26,7 @@ private:
     tt::Profile profile() const;
     void buildUi();
     QWidget *buildControlTab();
+    QWidget *buildTuningTab();
     QWidget *buildExtensionTab();
     QWidget *buildRateTestTab();
     void refreshRateTest();
@@ -125,6 +126,8 @@ private:
     QGroupBox *m_planningGroup;
     QLabel *m_debugLegend,*m_extensionAxis,*m_controlAxisLabel;
     QLabel *m_actualValues,*m_captureStatus,*m_pidActual;
+    QLabel *m_pidPendingStatus;
+    DebugDashboard *m_dashboard=nullptr;
     QComboBox *m_rateShape,*m_captureMode;
     QDoubleSpinBox *m_rateJerk;
     QCheckBox *m_contractConfirmed,*m_mappingConfirmed,*m_pause,*m_hexLog;

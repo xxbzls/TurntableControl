@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "debugdashboard.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -42,7 +43,7 @@ QPushButton *button(const QString &text,QLayout *layout=nullptr) {
 const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中框 / CH1"),QStringLiteral("横滚 / CH2")};
 }
 MainWindow::MainWindow(QWidget *parent):QMainWindow(parent) {
-    setWindowTitle(QStringLiteral("转台调试台 · 20261102 速率诊断版"));resize(1400,930);
+    setWindowTitle(QStringLiteral("转台调试台 · 20261103 清晰调试版"));resize(1560,1080);
     m_axes[2].rateShape=0;m_clock.start();m_localTargets.fill(NaN);m_samples.reserve(65000);buildUi();refreshPorts();changeProfile();
     m_uiTimer.setInterval(33);connect(&m_uiTimer,&QTimer::timeout,this,&MainWindow::updateUi);m_uiTimer.start();
     m_demoTimer.setInterval(10);connect(&m_demoTimer,&QTimer::timeout,this,&MainWindow::demoTick);
@@ -70,6 +71,7 @@ MainWindow::~MainWindow(){m_demoTimer.stop();m_serial.close();stopRecording();}
 tt::Profile MainWindow::profile()const{return m_sessionLocked?m_sessionProfile:(m_profileBox->currentIndex()==0?tt::Profile::Document:tt::Profile::H743);}
 void MainWindow::buildUi() {
     auto *root=new QWidget;auto *outer=new QVBoxLayout(root);outer->setContentsMargins(12,10,12,10);setCentralWidget(root);
+    root->setStyleSheet("QGroupBox{border:1px solid #d5dfeb;border-radius:5px;margin-top:11px;padding-top:8px;} QGroupBox::title{subcontrol-origin:margin;left:8px;color:#244b6c;} QTabBar::tab{padding:7px 9px;} QDoubleSpinBox,QComboBox{min-height:24px;} QPushButton{padding:4px 7px;}");
     auto *top=new QHBoxLayout;outer->addLayout(top);
     auto *title=new QLabel(QStringLiteral("转台调试台"));title->setStyleSheet("font-size:22px;font-weight:600;color:#173b61");top->addWidget(title);
     top->addSpacing(15);m_profileBox=new QComboBox;m_profileBox->addItems({QStringLiteral("文档协议 · A5 A5 / 115200"),QStringLiteral("当前 H743 · ASCII + JustFloat / 921600")});
@@ -80,9 +82,12 @@ void MainWindow::buildUi() {
     m_connection=new QLabel(QStringLiteral("串口未连接"));m_connection->setObjectName("connectionState");outer->addWidget(m_connection);
     m_axisTabs=new QTabBar;m_axisTabs->setObjectName("axisSections");m_axisTabs->addTab(QStringLiteral("方位 CH0 · 独立控制与调试"));m_axisTabs->addTab(QStringLiteral("横滚 CH2 · 独立控制与调试"));m_axisTabs->setExpanding(true);outer->addWidget(m_axisTabs);
     auto *split=new QSplitter(Qt::Horizontal);outer->addWidget(split,1);
-    auto *leftTabs=new QTabWidget;leftTabs->setObjectName("controlTabs");leftTabs->setMinimumWidth(365);leftTabs->setMaximumWidth(480);
+    auto *leftTabs=new QTabWidget;leftTabs->setObjectName("controlTabs");leftTabs->setMinimumWidth(370);leftTabs->setMaximumWidth(440);
     auto addScroll=[&](QWidget *content,const QString &name){auto *s=new QScrollArea;s->setWidgetResizable(true);s->setWidget(content);leftTabs->addTab(s,name);};
-    addScroll(buildControlTab(),QStringLiteral("控制"));addScroll(buildExtensionTab(),QStringLiteral("扩展调试"));addScroll(buildRateTestTab(),QStringLiteral("速率试验"));addScroll(buildContractTab(),QStringLiteral("协议核对"));addScroll(buildEncoderTab(),QStringLiteral("编码器"));split->addWidget(leftTabs);
+    addScroll(buildControlTab(),QStringLiteral("运动控制"));addScroll(buildTuningTab(),QStringLiteral("参数整定"));addScroll(buildRateTestTab(),QStringLiteral("采样导出"));
+    auto *advanced=new QTabWidget;advanced->setObjectName("advancedControlTabs");
+    for(auto entry:{qMakePair(buildContractTab(),QStringLiteral("协议核对")),qMakePair(buildEncoderTab(),QStringLiteral("编码器"))}){auto *scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setWidget(entry.first);advanced->addTab(scroll,entry.second);}
+    leftTabs->addTab(advanced,QStringLiteral("高级工具"));split->addWidget(leftTabs);
     auto *right=new QWidget;auto *rightLayout=new QVBoxLayout(right);rightLayout->setContentsMargins(4,0,0,0);split->addWidget(right);split->setStretchFactor(1,1);
     m_feedback=new QTableWidget(3,6);m_feedback->setObjectName("feedbackTable");m_feedback->setHorizontalHeaderLabels({QStringLiteral("角度 °"),QStringLiteral("速度 °/s"),QStringLiteral("目标残差 °"),QStringLiteral("辅助输出"),QStringLiteral("状态字"),QStringLiteral("状态解释")});
     m_feedback->setVerticalHeaderLabels(axisNames);m_feedback->setEditTriggers(QAbstractItemView::NoEditTriggers);m_feedback->setMinimumHeight(134);m_feedback->setMaximumHeight(154);
@@ -98,17 +103,21 @@ void MainWindow::buildUi() {
     }
     feedbackHeader->setSectionResizeMode(5,QHeaderView::Stretch);
     for(int r=0;r<3;++r)for(int c=0;c<6;++c)m_feedback->setItem(r,c,new QTableWidgetItem(QStringLiteral("—")));
-    rightLayout->addWidget(m_feedback);
+    auto *allFeedback=new QWidget;auto *feedbackLayout=new QVBoxLayout(allFeedback);feedbackLayout->setContentsMargins(0,0,0,0);feedbackLayout->addWidget(m_feedback);
+    auto *axisTools=new QHBoxLayout;feedbackLayout->addLayout(axisTools);
     auto *tools=new QHBoxLayout;rightLayout->addLayout(tools);
     const QString colors[3]={"#0094bf","#ba7500","#21844d"};
-    for(int a=0;a<3;++a){auto *check=new QCheckBox(axisNames[a]);check->setChecked(true);check->setStyleSheet("color:"+colors[a]);tools->addWidget(check);
+    for(int a=0;a<3;++a){auto *check=new QCheckBox(axisNames[a]);check->setChecked(true);check->setStyleSheet("color:"+colors[a]);axisTools->addWidget(check);
         connect(check,&QCheckBox::toggled,this,[this,a](bool on){for(auto *plot:m_plots)plot->setAxisVisible(a,on);});}
     tools->addStretch();tools->addWidget(new QLabel(QStringLiteral("时间窗 s")));auto *window=new QSpinBox;window->setRange(1,600);window->setValue(10);tools->addWidget(window);
     m_pause=new QCheckBox(QStringLiteral("暂停绘图"));tools->addWidget(m_pause);auto *follow=button(QStringLiteral("跟随最新"),tools);auto *clear=button(QStringLiteral("清曲线"),tools);
     auto *views=new QTabWidget;views->setObjectName("dataViews");rightLayout->addWidget(views,1);
+    m_dashboard=new DebugDashboard;auto *dashboardScroll=new QScrollArea;dashboardScroll->setWidgetResizable(true);dashboardScroll->setWidget(m_dashboard);views->addTab(dashboardScroll,QStringLiteral("当前轴调试"));
+    connect(m_dashboard,&DebugDashboard::requestParameters,this,[this]{if(profile()==tt::Profile::Document)send(tt::buildParameterQuery(m_selectedAxis+1),axisNames[m_selectedAxis]+QStringLiteral(" 实际参数查询"));else log(QStringLiteral("当前参数回读需要配套二进制固件。"));});
+    connect(m_dashboard,&DebugDashboard::requestTuning,this,[leftTabs]{leftTabs->setCurrentIndex(1);});
     auto *traces=new QWidget;auto *traceLayout=new QVBoxLayout(traces);traceLayout->setContentsMargins(0,0,0,0);traceLayout->setSpacing(3);
     for(int i=0;i<4;++i){m_plots[i]=new PlotWidget(PlotWidget::Field(i));m_plots[i]->setSamples(&m_samples);if(i<3)traceLayout->addWidget(m_plots[i],1);}
-    views->addTab(traces,QStringLiteral("位置 · 速度 · 目标残差"));views->addTab(m_plots[3],QStringLiteral("辅助输出"));
+    auto *feedbackTraces=new QTabWidget;feedbackTraces->addTab(traces,QStringLiteral("位置 · 速度 · 目标残差"));feedbackTraces->addTab(m_plots[3],QStringLiteral("辅助输出"));feedbackLayout->addWidget(feedbackTraces,1);views->addTab(allFeedback,QStringLiteral("三轴反馈（1秒均速）"));
     auto *debugView=new QWidget;auto *debugLayout=new QVBoxLayout(debugView);
     debugLayout->setSizeConstraint(QLayout::SetMinimumSize);
     m_debugLegend=new QLabel;m_debugLegend->setWordWrap(true);debugLayout->addWidget(m_debugLegend);
@@ -121,9 +130,10 @@ void MainWindow::buildUi() {
     for(int n=0;n<3;++n){m_debugPlots[n]=new PlotWidget(debugFields[n]);m_debugPlots[n]->setSamples(&m_axes[m_selectedAxis].debugSamples);if(n<2)debugLayout->addWidget(m_debugPlots[n],1);}
     m_debugPlots[1]->setAxisVisible(1,false);m_debugPlots[1]->setAxisVisible(2,false);
     m_debugLabel=new QLabel(QStringLiteral("尚未启用D0实时调试扩展"));m_debugLabel->setWordWrap(true);debugLayout->addWidget(m_debugLabel);
-    auto *debugScroll=new QScrollArea;debugScroll->setWidgetResizable(true);debugScroll->setWidget(debugView);views->addTab(debugScroll,QStringLiteral("当前轴实时跟踪调试"));
-    views->addTab(m_debugPlots[2],QStringLiteral("实时DAC指令"));
-    m_log=new QPlainTextEdit;m_log->setReadOnly(true);m_log->setMaximumBlockCount(2000);views->addTab(m_log,QStringLiteral("通信日志"));
+    debugLayout->addWidget(m_debugPlots[2],1);
+    auto *debugScroll=new QScrollArea;debugScroll->setWidgetResizable(true);debugScroll->setWidget(debugView);views->addTab(debugScroll,QStringLiteral("详细跟踪状态"));
+    auto *support=new QTabWidget;views->addTab(support,QStringLiteral("日志与说明"));auto *logPage=new QWidget;auto *logLayout=new QVBoxLayout(logPage);
+    m_log=new QPlainTextEdit;m_log->setReadOnly(true);m_log->setMaximumBlockCount(2000);logLayout->addWidget(m_log,1);support->addTab(logPage,QStringLiteral("通信日志"));
     auto *issues=new QPlainTextEdit;issues->setReadOnly(true);
     issues->setPlainText(QStringLiteral(
         "协议问题与边界\n\n"
@@ -138,25 +148,25 @@ void MainWindow::buildUi() {
         "9. 本次已修改H743支持二进制，默认115200；旧ASCII选项用于改造前固件921600。\n"
         "10. 文档无通用ACK、事务号、查询指令和心跳定义。写入串口不代表设备已执行。\n\n"
         "数据说明\n"
-        "横轴和CSV接收时间均来自主机单调时钟，USB分包会影响时间间隔；不是设备采样时间。\n"
+        "首页横轴使用D0设备相对时间；普通三轴曲线和CSV接收时间来自主机单调时钟，USB分包会影响主机时间间隔。\n"
         "目标残差=目标位置-实际位置的最短环绕差，不是规划轨迹跟踪误差。\n"
         "旧H743目标来自ch8；二进制目标来自本机发送值，收到D0后使用设备回传目标。\n"
         "配套H743的辅助CH0/CH2为各自DAC电压指令，CH1为0，不是实测电压。\n"
         "D0实时调试、D1运动参数、D2调试开关、D3浮点PID均为本项目新增扩展，不在原文档中。\n"
         "CSV记录原始接收反馈；暂停绘图不停止接收和记录。断开串口不能保证转台停车。\n"
         "离线演示不会打开串口或控制硬件。停车按钮是通信指令，不等同硬件急停。\n"));
-    views->addTab(issues,QStringLiteral("问题清单"));
-    auto *notes=new QHBoxLayout;rightLayout->addLayout(notes);
+    support->addTab(issues,QStringLiteral("协议边界"));
+    auto *notes=new QHBoxLayout;logLayout->addLayout(notes);
     m_hexLog=new QCheckBox(QStringLiteral("收包 HEX（最多20Hz日志）"));notes->addWidget(m_hexLog);auto *saveLog=button(QStringLiteral("导出日志"),notes);auto *clearLog=button(QStringLiteral("清日志"),notes);notes->addStretch();
-    m_details=new QLabel;m_details->setWordWrap(true);rightLayout->addWidget(m_details);
+    m_details=new QLabel;m_details->setWordWrap(true);feedbackLayout->addWidget(m_details);
     m_stats=new QLabel;m_stats->setTextInteractionFlags(Qt::TextSelectableByMouse);statusBar()->addPermanentWidget(m_stats,1);
     connect(refresh,&QPushButton::clicked,this,&MainWindow::refreshPorts);connect(m_open,&QPushButton::clicked,this,&MainWindow::connectSerial);
     connect(m_record,&QPushButton::clicked,this,&MainWindow::recordToggle);
     connect(m_profileBox,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{changeProfile();});
-    connect(window,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int s){for(auto *p:m_plots)p->setWindow(s);for(auto *p:m_debugPlots)p->setWindow(s);});
-    connect(m_pause,&QCheckBox::toggled,this,[this](bool on){for(auto *p:m_plots)p->setPaused(on);for(auto *p:m_debugPlots)p->setPaused(on);});
-    connect(follow,&QPushButton::clicked,this,[this]{m_pause->setChecked(false);for(auto *p:m_plots)p->setFollow(true);for(auto *p:m_debugPlots)p->setFollow(true);});
-    connect(clear,&QPushButton::clicked,this,[this]{m_samples.clear();m_axes[m_selectedAxis].debugSamples.clear();m_dirty=true;});connect(clearLog,&QPushButton::clicked,m_log,&QPlainTextEdit::clear);
+    connect(window,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int s){for(auto *p:m_plots)p->setWindow(s);for(auto *p:m_debugPlots)p->setWindow(s);m_dashboard->setWindow(s);});
+    connect(m_pause,&QCheckBox::toggled,this,[this](bool on){for(auto *p:m_plots)p->setPaused(on);for(auto *p:m_debugPlots)p->setPaused(on);m_dashboard->setPaused(on);});
+    connect(follow,&QPushButton::clicked,this,[this]{m_pause->setChecked(false);for(auto *p:m_plots)p->setFollow(true);for(auto *p:m_debugPlots)p->setFollow(true);m_dashboard->follow();});
+    connect(clear,&QPushButton::clicked,this,[this]{m_samples.clear();m_axes[m_selectedAxis].debugSamples.clear();m_dashboard->clearSelected();m_dirty=true;});connect(clearLog,&QPushButton::clicked,m_log,&QPlainTextEdit::clear);
     connect(m_axisTabs,&QTabBar::currentChanged,this,[this](int index){m_axis->setCurrentIndex(index==0?0:2);});
     connect(m_axis,QOverload<int>::of(&QComboBox::currentIndexChanged),this,&MainWindow::switchAxis);
     connect(saveLog,&QPushButton::clicked,this,[this]{const QString path=QFileDialog::getSaveFileName(this,QStringLiteral("导出通信日志"),"turntable_log.txt","Text (*.txt)");if(path.isEmpty())return;
@@ -171,16 +181,18 @@ QWidget *MainWindow::buildControlTab() {
     w->setObjectName("standardControlPage");
     m_axis=new QComboBox(w);m_axis->setObjectName("controlAxis");m_axis->addItems(axisNames);m_axis->setCurrentIndex(0);m_axis->hide();
     if(auto *model=qobject_cast<QStandardItemModel *>(m_axis->model()))model->item(1)->setEnabled(false);
-    auto *positionGroup=new QGroupBox(QStringLiteral("位置指令 · 0x61"));auto *positionForm=new QFormLayout(positionGroup);layout->addWidget(positionGroup);
-    m_pos=number(0,360,0);m_pos->setObjectName("targetPosition");positionForm->addRow(QStringLiteral("参数1：目标角度 °"),m_pos);
-    m_vmax=number(.001,2000,10);positionForm->addRow(QStringLiteral("参数2：运行速度 °/s"),m_vmax);
+    auto *motionTabs=new QTabWidget;motionTabs->setObjectName("motionTaskTabs");motionTabs->setFixedHeight(205);layout->addWidget(motionTabs);
+    auto *positionGroup=new QGroupBox(QStringLiteral("位置运动"));auto *positionForm=new QFormLayout(positionGroup);motionTabs->addTab(positionGroup,QStringLiteral("位置控制"));
+    m_pos=number(0,360,0);m_pos->setObjectName("targetPosition");positionForm->addRow(QStringLiteral("目标角度 °"),m_pos);
+    m_vmax=number(.001,2000,10);positionForm->addRow(QStringLiteral("最大运行速度 °/s"),m_vmax);
     auto *sendPosition=button(QStringLiteral("发送位置指令"));sendPosition->setObjectName("sendPositionCommand");positionForm->addRow(sendPosition);
-    connect(sendPosition,&QPushButton::clicked,this,[this]{sendNumber("PSEL",m_pos);});
-    auto *velocityGroup=new QGroupBox(QStringLiteral("速率指令 · 0x69"));auto *velocityForm=new QFormLayout(velocityGroup);layout->addWidget(velocityGroup);
-    m_vel=number(-2000,2000,10);velocityForm->addRow(QStringLiteral("参数1：目标速度 °/s"),m_vel);
-    m_velAcc=number(.001,21474.83647,10);velocityForm->addRow(QStringLiteral("参数2：加速度 °/s²"),m_velAcc);
+    connect(sendPosition,&QPushButton::clicked,this,[this]{m_dashboard->setTask(0);sendNumber("PSEL",m_pos);});
+    auto *velocityGroup=new QGroupBox(QStringLiteral("速度运动"));auto *velocityForm=new QFormLayout(velocityGroup);motionTabs->addTab(velocityGroup,QStringLiteral("速度控制"));
+    connect(motionTabs,&QTabWidget::currentChanged,this,[this](int task){if(m_dashboard)m_dashboard->setTask(task);});
+    m_vel=number(-2000,2000,10);velocityForm->addRow(QStringLiteral("目标速度 °/s"),m_vel);
+    m_velAcc=number(.001,21474.83647,10);velocityForm->addRow(QStringLiteral("加速度 °/s²"),m_velAcc);
     auto *sendVelocity=button(QStringLiteral("发送速率指令"));sendVelocity->setObjectName("sendVelocityCommand");velocityForm->addRow(sendVelocity);
-    connect(sendVelocity,&QPushButton::clicked,this,[this]{sendNumber("VSEL",m_vel);});
+    connect(sendVelocity,&QPushButton::clicked,this,[this]{m_dashboard->setTask(1);sendNumber("VSEL",m_vel);});
     m_legacyModePanel=new QWidget;m_legacyModePanel->setObjectName("legacyModeControls");layout->addWidget(m_legacyModePanel);
     auto *modes=new QHBoxLayout(m_legacyModePanel);modes->setContentsMargins(0,0,0,0);
     auto *posMode=button(QStringLiteral("位置模式"),modes);auto *velMode=button(QStringLiteral("速度模式"),modes);
@@ -201,10 +213,16 @@ QWidget *MainWindow::buildControlTab() {
     auto *queries=new QHBoxLayout(m_legacyQueryPanel);queries->setContentsMargins(0,0,0,0);
     const QList<QPair<QString,QByteArray>> commands={{QStringLiteral("流开"),"$set,STREAM,1\n"},{QStringLiteral("流关"),"$set,STREAM,0\n"},{QStringLiteral("状态"),"$get,STATUS\n"},{QStringLiteral("规划"),"$get,PMOTION\n"},{QStringLiteral("残差统计"),"$get,POSSTAT\n"}};
     for(const auto &c:commands){auto *b=button(c.first,queries);m_legacyOnlyButtons<<b;connect(b,&QPushButton::clicked,this,[this,c]{sendSimple(c.second,c.first);});}
-    auto *pid=new QGroupBox(QStringLiteral("PID整定"));auto *pidForm=new QFormLayout(pid);layout->addWidget(pid);
+    layout->removeWidget(motionTabs);layout->addWidget(motionTabs);
+    layout->addStretch();return w;
+}
+QWidget *MainWindow::buildTuningTab(){
+    auto *w=new QWidget;w->setObjectName("tuningPage");auto *layout=new QVBoxLayout(w);
+    auto *help=new QLabel(QStringLiteral("先读取实际参数 → 复制到输入框 → 每次小步修改一个参数 → 发送 → 核对回读与曲线。参数只在RAM中生效。"));help->setWordWrap(true);layout->addWidget(help);
+    auto *pid=new QGroupBox(QStringLiteral("PID待发送值"));auto *pidForm=new QFormLayout(pid);layout->addWidget(pid);
     m_pidLoop=new QComboBox;m_pidLoop->addItems({QStringLiteral("速度环"),QStringLiteral("位置环")});pidForm->addRow(QStringLiteral("控制环"),m_pidLoop);
     m_p=number(0,10000,.001);m_i=number(0,10000,.02);m_d=number(0,10000,0);pidForm->addRow("P",m_p);pidForm->addRow("I",m_i);pidForm->addRow("D",m_d);
-    m_pidInfo=new QLabel(QStringLiteral("原协议C6的PID分辨率为0.01。配套D3浮点PID属于非原协议扩展，仅在“扩展调试”启用后使用。参数框不是设备回读；位置I仍预留。"));m_pidInfo->setWordWrap(true);pidForm->addRow(m_pidInfo);m_pidActual=new QLabel;m_pidActual->setWordWrap(true);m_pidActual->setObjectName("actualPidReadback");pidForm->addRow(m_pidActual);
+    m_pidInfo=new QLabel(QStringLiteral("输入框是待发送值。发送后请核对实际回读；小数精细PID需勾选精细参数调整。位置I当前不参与计算。"));m_pidInfo->setWordWrap(true);pidForm->addRow(m_pidInfo);m_pidActual=new QLabel;m_pidActual->setWordWrap(true);m_pidActual->setObjectName("actualPidReadback");pidForm->addRow(m_pidActual);
     auto *sendPid=button(QStringLiteral("发送 PID"));sendPid->setObjectName("sendPidCommand");pidForm->addRow(sendPid);
     connect(sendPid,&QPushButton::clicked,this,[this]{QString error;QByteArray b;const bool pos=m_pidLoop->currentIndex()==1;
         if(profile()==tt::Profile::H743)b=tt::legacyPid(pos,m_p->value(),m_i->value(),m_d->value(),&error);
@@ -212,24 +230,33 @@ QWidget *MainWindow::buildControlTab() {
         else b=tt::buildPid(m_axis->currentIndex()+1,pos,m_p->value(),m_i->value(),m_d->value(),&error);
         if(b.isEmpty())log(error);else send(b,axisNames[m_selectedAxis]+QStringLiteral(" PID参数"));});
     connect(m_pidLoop,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){auto &state=m_axes[m_selectedAxis];state.pid[state.pidLoop]={m_p->value(),m_i->value(),m_d->value()};state.pidLoop=i;
-        const auto &pid=state.pid[i];m_p->setValue(pid.p);m_i->setValue(pid.i);m_d->setValue(pid.d);});
-    layout->addStretch();return w;
+        const auto &pid=state.pid[i];m_p->setValue(pid.p);m_i->setValue(pid.i);m_d->setValue(pid.d);m_i->setEnabled(i==0);refreshRateTest();});
+    auto *read=button(QStringLiteral("读取当前轴实际参数"),layout);read->setObjectName("queryTuningParameters");
+    connect(read,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::Document)send(tt::buildParameterQuery(m_selectedAxis+1),axisNames[m_selectedAxis]+QStringLiteral(" 实际参数查询"));});
+    auto *copy=button(QStringLiteral("将实际PID复制到输入框（不发送）"),layout);copy->setObjectName("copyActualPid");
+    connect(copy,&QPushButton::clicked,this,[this]{const auto &a=m_axes[m_selectedAxis];
+        if(!(m_demo||m_serial.isOpen())||a.lastActual<0||m_clock.nsecsElapsed()/1e9-a.lastActual>2){log(QStringLiteral("请先获取当前轴新鲜实际参数，再复制PID。"));return;}
+        const int base=m_pidLoop->currentIndex()==0?0:3;m_p->setValue(a.actual.value[base]);m_i->setValue(a.actual.value[base+1]);m_d->setValue(a.actual.value[base+2]);refreshRateTest();});
+    m_pidPendingStatus=new QLabel;m_pidPendingStatus->setObjectName("pendingPidStatus");m_pidPendingStatus->setWordWrap(true);layout->addWidget(m_pidPendingStatus);
+    for(auto *value:{m_p,m_i,m_d})connect(value,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this]{if(m_dashboard)refreshRateTest();});
+    layout->addWidget(buildExtensionTab());layout->insertWidget(1,m_extensions);layout->addStretch();return w;
 }
 QWidget *MainWindow::buildExtensionTab() {
     auto *w=new QWidget;w->setObjectName("extensionDebugPage");auto *layout=new QVBoxLayout(w);
     m_extensionAxis=new QLabel;layout->addWidget(m_extensionAxis);
-    auto *intro=new QLabel(QStringLiteral("本页为非原协议的可选调试扩展，只用于配套修改后的H743。标准位置/速率控制不需要装订本页参数；未启用时使用主板现有规划参数。D3浮点PID也只有启用后才使用。"));intro->setWordWrap(true);layout->addWidget(intro);
-    m_extensions=new QCheckBox(QStringLiteral("允许发送扩展调试设置（默认关闭）"));m_extensions->setObjectName("enableProtocolExtensions");m_extensions->setChecked(false);layout->addWidget(m_extensions);
+    auto *intro=new QLabel(QStringLiteral("以下是精细调试设置。勾选只允许手动发送，不会自动修改参数。位置规划参数与速度PID分别设置，发送后核对主板回读。"));intro->setWordWrap(true);layout->addWidget(intro);
+    m_extensions=new QCheckBox(QStringLiteral("允许精细参数调整（默认关闭）"));m_extensions->setObjectName("enableProtocolExtensions");m_extensions->setChecked(false);layout->addWidget(m_extensions);
     auto *settings=new QWidget;auto *settingsLayout=new QVBoxLayout(settings);settingsLayout->setContentsMargins(0,0,0,0);layout->addWidget(settings);settings->setEnabled(false);
     connect(m_extensions,&QCheckBox::toggled,settings,&QWidget::setEnabled);
-    auto *form=new QFormLayout;settingsLayout->addLayout(form);
+    auto *planningToggle=button(QStringLiteral("位置轨迹参数（按需展开）"),settingsLayout);planningToggle->setCheckable(true);
+    auto *planningFields=new QWidget;auto *form=new QFormLayout(planningFields);form->setContentsMargins(0,0,0,0);settingsLayout->addWidget(planningFields);planningFields->hide();connect(planningToggle,&QPushButton::toggled,planningFields,&QWidget::setVisible);
     auto add=[&](const QString &label,QDoubleSpinBox *value,const QString &name){auto *row=new QHBoxLayout;row->addWidget(value);auto *b=button(QStringLiteral("发送扩展参数"),row);form->addRow(label,row);
         connect(b,&QPushButton::clicked,this,[this,name,value]{sendNumber(name,value);});};
     m_acc=number(.001,100000,10);add(QStringLiteral("位置规划加速度 °/s²"),m_acc,"PACC");
     m_dec=number(.001,100000,10);add(QStringLiteral("位置规划减速度 °/s²"),m_dec,"PDEC");
     m_jerk=number(.001,10000000,10);add(QStringLiteral("位置规划加加速度 °/s³"),m_jerk,"PJERK");
-    auto *note=new QLabel(QStringLiteral("以上是主板算法内部参数的额外调试入口，不属于原协议的C1～C10装订项，也不会随标准运动指令自动发送。输入框不是设备参数回读值。"));note->setWordWrap(true);settingsLayout->addWidget(note);
-    auto *debugRow=new QHBoxLayout;settingsLayout->addLayout(debugRow);auto *debugOn=button(QStringLiteral("两轴调试开（各20Hz）"),debugRow);auto *debugOff=button(QStringLiteral("两轴调试关"),debugRow);
+    auto *note=new QLabel(QStringLiteral("按需修改后手动发送，并核对首页实际回读；这些值不会随运动指令自动发送。"));note->setWordWrap(true);settingsLayout->addWidget(note);
+    auto *debugRow=new QHBoxLayout;settingsLayout->addLayout(debugRow);auto *debugOn=button(QStringLiteral("开启实时反馈（两轴）"),debugRow);auto *debugOff=button(QStringLiteral("关闭实时反馈（两轴）"),debugRow);
     connect(debugOn,&QPushButton::clicked,this,[this]{if(profile()!=tt::Profile::Document||!m_extensions->isChecked()){log(QStringLiteral("实时调试扩展只用于配套修改后的二进制固件。"));return;}send(tt::buildDebugSwitch(true,20),QStringLiteral("D2开启两轴D0调试"));});
     connect(debugOff,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::Document&&m_extensions->isChecked())send(tt::buildDebugSwitch(false,20),QStringLiteral("D2关闭两轴D0调试"));});
     layout->addStretch();return w;
@@ -298,7 +325,7 @@ void MainWindow::changeProfile(){
 void MainWindow::resetSession(){finishCaptureExport(QStringLiteral("会话重置，取消采样导出。"));m_parser.reset(profile());m_samples.clear();m_haveFeedback=false;m_lastFeedback=-1;m_feedbackGeneration=0;m_localTargets.fill(NaN);m_clock.restart();m_lastFrameCount=0;m_lastRateTime=0;m_frameRate=0;m_txBytes=0;m_dirty=true;
     m_details->clear();
     for(auto &axis:m_axes){axis.debugSamples.clear();axis.lastDebug=-1;axis.debugLatest={};axis.requiredFeedbackGeneration=0;axis.lastActual=-1;axis.actual={};}
-    refreshDebugView();
+    m_dashboard->reset();refreshDebugView();
     for(int r=0;r<3;++r)for(int c=0;c<6;++c){m_feedback->item(r,c)->setText(QStringLiteral("—"));m_feedback->item(r,c)->setToolTip(QString());}}
 void MainWindow::saveAxisInputs(){
     auto &s=m_axes[m_selectedAxis];s.position=m_pos->value();s.velocity=m_vel->value();s.vmax=m_vmax->value();s.velocityAcc=m_velAcc->value();
@@ -309,7 +336,7 @@ void MainWindow::switchAxis(int axis){
     if((axis!=0&&axis!=2)||(profile()==tt::Profile::H743&&axis!=2)){
         const QSignalBlocker block(m_axis),tabsBlock(m_axisTabs);m_axis->setCurrentIndex(m_selectedAxis);m_axisTabs->setCurrentIndex(m_selectedAxis==0?0:1);return;
     }
-    saveAxisInputs();m_selectedAxis=axis;auto &s=m_axes[axis];
+    saveAxisInputs();m_selectedAxis=axis;m_dashboard->setAxis(axis);auto &s=m_axes[axis];
     {const QSignalBlocker block(m_axisTabs);m_axisTabs->setCurrentIndex(axis==0?0:1);}
     m_pos->setValue(s.position);m_vel->setValue(s.velocity);m_vmax->setValue(s.vmax);m_velAcc->setValue(s.velocityAcc);
     m_acc->setValue(s.acc);m_dec->setValue(s.dec);m_jerk->setValue(s.jerk);m_extensions->setChecked(s.extensions);
@@ -338,14 +365,15 @@ void MainWindow::startDemo(){
 }
 void MainWindow::demoTick(){
     const double t=m_clock.nsecsElapsed()/1e9;tt::Telemetry v;v.positionTarget=90;v.speedCommand=2*std::cos(t);
-    for(int a=0;a<3;++a){v.position[a]=90+a*15+2*std::sin(t*.7+a);v.velocity[a]=1.4*std::cos(t*.7+a);v.auxiliary[a]=.01*std::sin(t+a);v.status[a]=0x31;}
+    for(int a=0;a<3;++a){v.position[a]=std::fmod(90+a*15+3*t+.03/1.7*std::sin(t*1.7+a),360.);v.velocity[a]=3+.03/1.7*(std::sin(t*1.7+a)-std::sin((t-1)*1.7+a));v.auxiliary[a]=.3+.02*std::sin(t*1.7+a);v.status[a]=0x71;}
     const int count=profile()==tt::Profile::H743?10:1;
     for(int i=0;i<count;++i){v.counter=m_demoCounter++;const auto b=tt::demoFeedback(profile(),v);receive(b.left(13));receive(b.mid(13));}
     if(profile()==tt::Profile::Document && m_demoCounter%5==0){
         for(int axis:{0,2}){tt::DebugData d;d.axis=quint8(axis);d.tick=quint32(t*1000);d.sequence=m_demoCounter/5;d.target=v.positionTarget+axis*15;d.velocity=v.velocity;
         d.hasMotionParameters=true;d.vmax=d.acc=d.dec=d.jerk=10;
         for(int a=0;a<3;++a)d.rawPosition[a]=quint32(v.position[a]*(a==1?16777216.0:33554432.0)/360.0);
-        d.command=v.velocity[axis]+.01*std::sin(t*3);d.referencePosition=v.position[axis]+.0002*std::sin(t*4);d.referenceVelocity=v.velocity[axis];d.output=v.auxiliary[axis];d.enabled=1;d.busy=1;d.encoderStatus=11;d.sampleSequence=quint16(t*1000);
+        d.command=3;for(int a=0;a<3;++a)d.velocity[a]=3+.03*std::cos(t*1.7+a);d.referencePosition=v.position[axis]+.0002*std::sin(t*4);d.referenceVelocity=3;d.output=v.auxiliary[axis];d.enabled=1;d.busy=0;d.encoderStatus=11;d.sampleSequence=quint16(t*1000);
+        tt::ActualParameters actual;actual.axis=quint8(axis);actual.tick=d.tick;actual.revision=1;actual.enabled=1;actual.shape=axis==0?1:0;actual.value={{.4,.44,0,5,0,15,10,10,.5,10,10,10,10,5}};ingestParameters(actual);
         ingestDebug(d); // 离线模拟调试量；真实D0编解码另有跨端测试。
         }
     }
@@ -365,7 +393,7 @@ void MainWindow::receive(const QByteArray &bytes){
     }
 }
 void MainWindow::ingest(const tt::Telemetry &t){
-    const double now=m_clock.nsecsElapsed()/1e9;m_latest=t;m_lastFeedback=now;m_haveFeedback=true;++m_feedbackGeneration;m_dirty=true;
+    const double now=m_clock.nsecsElapsed()/1e9;m_dashboard->ingestTelemetry(t,now);m_latest=t;m_lastFeedback=now;m_haveFeedback=true;++m_feedbackGeneration;m_dirty=true;
     if(t.legacy)m_localTargets[2]=t.positionTarget;
     PlotSample p;p.time=now;p.position=t.position;p.velocity.fill(NaN);p.auxiliary.fill(NaN);p.error.fill(NaN);
     for(int a=0;a<3;++a){if(t.hasVelocity[a])p.velocity[a]=t.velocity[a];if(!t.legacy || a==2)p.auxiliary[a]=t.auxiliary[a];
@@ -382,7 +410,7 @@ void MainWindow::ingest(const tt::Telemetry &t){
 }
 void MainWindow::ingestDebug(const tt::DebugData &d){
     if(d.axis!=0&&d.axis!=2)return;
-    auto &state=m_axes[d.axis];state.debugLatest=d;state.lastDebug=m_clock.nsecsElapsed()/1e9;m_localTargets[d.axis]=d.target;
+    auto &state=m_axes[d.axis];state.debugLatest=d;state.lastDebug=m_clock.nsecsElapsed()/1e9;m_dashboard->ingestDebug(d,state.lastDebug);m_localTargets[d.axis]=d.target;
     PlotSample p;p.time=state.lastDebug;p.position.fill(NaN);p.velocity={{d.command,d.velocity[d.axis],d.referenceVelocity}};p.auxiliary={{d.output,NaN,NaN}};
     const double angle=double(d.rawPosition[d.axis])*360.0/33554432.0;p.error={{tt::wrap180(d.referencePosition-angle),tt::wrap180(d.target-angle),NaN}};
     state.debugSamples.append(p);if(state.debugSamples.size()>65000)state.debugSamples.remove(0,5000);m_dirty=true;
@@ -459,7 +487,7 @@ void MainWindow::updateUi(){
     }
     const auto &axisState=m_axes[m_selectedAxis];
     if(axisState.lastDebug>=0 && now-axisState.lastDebug>.5)m_debugLabel->setText(axisNames[m_selectedAxis]+QStringLiteral(" · D0调试反馈已超时，最后数据仅供历史查看。"));
-    refreshPlanningReadback();refreshRateTest();
+    refreshPlanningReadback();refreshRateTest();m_dashboard->refresh(now,m_demo||m_serial.isOpen(),m_demo);
     if(m_dirty && !m_pause->isChecked()){for(auto *p:m_plots)p->update();for(auto *p:m_debugPlots)p->update();m_dirty=false;}
 }
 void MainWindow::log(const QString &s){m_log->appendPlainText(QDateTime::currentDateTime().toString("HH:mm:ss.zzz")+"  "+s);}
@@ -656,22 +684,36 @@ void MainWindow::recordToggle(){
 void MainWindow::stopRecording(){if(m_csv.isOpen()){m_csv.flush();m_csv.close();}if(m_raw.isOpen()){m_raw.flush();m_raw.close();}if(m_debugCsv.isOpen()){m_debugCsv.flush();m_debugCsv.close();}if(m_record)m_record->setText(QStringLiteral("开始 CSV 记录"));}
 void MainWindow::closeEvent(QCloseEvent *event){finishCaptureExport(QStringLiteral("窗口关闭，取消采样导出。"));stopRecording();m_txTimer.stop();m_demoTimer.stop();m_serial.close();event->accept();}
 void MainWindow::saveSmokeScreenshot(const QString &path){
-    startDemo();QTimer::singleShot(1200,this,[this,path]{updateUi();bool ok=grab().save(path);
-        if(profile()==tt::Profile::Document){auto *tabs=findChild<QTabWidget *>("dataViews");tabs->setCurrentIndex(2);QApplication::processEvents();ok=grab().save(path+".debug.png")&&ok;}
-        auto *controlTabs=findChild<QTabWidget *>("controlTabs");controlTabs->setCurrentIndex(2);QApplication::processEvents();ok=grab().save(path+".rate.png")&&ok;
-        QApplication::exit(ok?0:2);});
+    startDemo();QTimer::singleShot(5000,this,[this,path]{
+        auto *views=findChild<QTabWidget *>("dataViews");auto *controls=findChild<QTabWidget *>("controlTabs");
+        auto *motion=findChild<QTabWidget *>("motionTaskTabs");motion->setCurrentIndex(1);views->setCurrentIndex(0);controls->setCurrentIndex(0);
+        updateUi();QApplication::processEvents();bool ok=grab().save(path);
+        controls->setCurrentIndex(1);QApplication::processEvents();ok=grab().save(path+".tuning.png")&&ok;
+        controls->setCurrentIndex(2);QApplication::processEvents();ok=grab().save(path+".rate.png")&&ok;
+        views->setCurrentIndex(2);QApplication::processEvents();ok=grab().save(path+".debug.png")&&ok;
+        if(profile()==tt::Profile::Document){
+            m_demoTimer.stop();views->setCurrentIndex(0);controls->setCurrentIndex(0);motion->setCurrentIndex(0);
+            tt::Telemetry t;t.hasStatus=true;t.status[0]=0x60;t.status[2]=0x29;
+            for(int i=0;i<50;++i){tt::DebugData d;d.axis=0;d.tick=20000+i*50;d.target=104;d.referencePosition=104;d.enabled=1;d.inPosition=1;d.zone=1;d.encoderStatus=11;
+                d.rawPosition[0]=quint32((104+.00003*std::sin(i*.3))*33554432./360.);d.output=.005;d.hasMotionParameters=true;d.vmax=d.acc=d.dec=d.jerk=10;
+                t.position[0]=d.rawPosition[0]*360./33554432.;t.position[2]=50;t.hasVelocity.fill(true);ingest(t);ingestDebug(d);}
+            m_dashboard->setTask(0);updateUi();QApplication::processEvents();ok=grab().save(path+".position.png")&&ok;
+        }
+        QApplication::exit(ok?0:2);
+    });
 }
 
 QWidget *MainWindow::buildRateTestTab(){
     auto *w=new QWidget;w->setObjectName("rateTestPage");auto *l=new QVBoxLayout(w);
-    auto *intro=new QLabel(QStringLiteral("D4/D5配套扩展 · 速度环仍为1kHz。主板RAM保留最近2048点（2.048s），冻结后导出；采样不会使能或启动转台。每次仅采一个轴。"));intro->setWordWrap(true);l->addWidget(intro);
-    m_actualValues=new QLabel;m_actualValues->setObjectName("actualControlParameters");m_actualValues->setWordWrap(true);m_actualValues->setTextInteractionFlags(Qt::TextSelectableByMouse);l->addWidget(m_actualValues);
-    auto *query=button(QStringLiteral("读取当前轴实际参数（D4）"),l);
+    auto *intro=new QLabel(QStringLiteral("主板1kHz高速采样保存最近2.048秒。先准备采样，出现问题时冻结，再导出；准备采样不会启动运动。每次采一个轴。"));intro->setWordWrap(true);l->addWidget(intro);
+    m_actualValues=new QLabel;m_actualValues->setObjectName("actualControlParameters");m_actualValues->setWordWrap(true);m_actualValues->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *details=new QGroupBox(QStringLiteral("完整参数明细（勾选展开）"));details->setCheckable(true);details->setChecked(false);auto *detailsLayout=new QVBoxLayout(details);detailsLayout->addWidget(m_actualValues);m_actualValues->hide();connect(details,&QGroupBox::toggled,m_actualValues,&QWidget::setVisible);l->addWidget(details);
+    auto *query=button(QStringLiteral("读取当前轴实际参数"),l);
     connect(query,&QPushButton::clicked,this,[this]{if(profile()==tt::Profile::Document)send(tt::buildParameterQuery(m_selectedAxis+1),axisNames[m_selectedAxis]+QStringLiteral(" 实际参数查询"));});
     auto *group=new QGroupBox(QStringLiteral("速度指令斜坡（退出闭环后设置）"));auto *f=new QFormLayout(group);l->addWidget(group);
     m_rateShape=new QComboBox;m_rateShape->addItems({QStringLiteral("直线斜坡（原方式）"),QStringLiteral("S曲线（限制加加速度）")});m_rateShape->setCurrentIndex(1);
     m_rateJerk=number(.001,10000000,10);f->addRow(QStringLiteral("速度斜坡"),m_rateShape);f->addRow(QStringLiteral("速度加加速度 °/s³"),m_rateJerk);
-    auto *apply=button(QStringLiteral("发送速度斜坡设置（D1：6、7）"));f->addRow(apply);
+    auto *apply=button(QStringLiteral("应用速度斜坡设置"));f->addRow(apply);
     connect(apply,&QPushButton::clicked,this,[this]{
         const auto &a=m_axes[m_selectedAxis];QString error;
         if(profile()!=tt::Profile::Document||a.lastActual<0||m_clock.nsecsElapsed()/1e9-a.lastActual>2||a.actual.enabled||a.actual.captureState==1||a.actual.captureState==2||m_exporting){log(QStringLiteral("未发送：请先获取新鲜D4参数，并退出闭环、结束采样/导出。"));return;}
@@ -689,7 +731,7 @@ QWidget *MainWindow::buildRateTestTab(){
     l->addStretch();return w;
 }
 void MainWindow::ingestParameters(const tt::ActualParameters &d){
-    if(d.axis!=0&&d.axis!=2)return;m_axes[d.axis].actual=d;m_axes[d.axis].lastActual=m_clock.nsecsElapsed()/1e9;refreshRateTest();
+    if(d.axis!=0&&d.axis!=2)return;m_axes[d.axis].actual=d;m_axes[d.axis].lastActual=m_clock.nsecsElapsed()/1e9;m_dashboard->ingestParameters(d,m_axes[d.axis].lastActual);refreshRateTest();
 }
 void MainWindow::refreshRateTest(){
     const auto &s=m_axes[m_selectedAxis];const auto &d=s.actual;
@@ -703,6 +745,10 @@ void MainWindow::refreshRateTest(){
     if(s.lastActual<0)m_pidActual->setText(QStringLiteral("实际PID：等待D4回读（输入框为待发送值）"));
     else {int base=m_pidLoop->currentIndex()==0?0:3;m_pidActual->setText(QStringLiteral("%1 实际PID%2：P=%3，I=%4，D=%5").arg(axisNames[m_selectedAxis],fresh?QString():QStringLiteral("（历史）")).arg(display(d.value[base])).arg(display(d.value[base+1])).arg(display(d.value[base+2])));}
     m_actualValues->setStyleSheet(fresh?"color:#176b50":"color:#a54d28");
+    m_i->setEnabled(m_pidLoop->currentIndex()==0);
+    if(!fresh)m_pidPendingStatus->setText(QStringLiteral("等待当前轴新鲜回读；输入框仅为待发送值。"));
+    else{const int base=m_pidLoop->currentIndex()==0?0:3;const bool same=std::abs(m_p->value()-d.value[base])<1.e-6&&std::abs(m_i->value()-d.value[base+1])<1.e-6&&std::abs(m_d->value()-d.value[base+2])<1.e-6;
+        m_pidPendingStatus->setText(same?QStringLiteral("输入值与当前主板回读一致（RAM参数）。"):QStringLiteral("输入值与主板回读不同；请发送后再核对，不能据输入框判断生效。"));m_pidPendingStatus->setStyleSheet(same?"color:#176b50":"color:#a45b1b");}
     if(m_exporting)m_captureStatus->setText(QStringLiteral("正在导出 CH%1 · 采样ID %2 · %3/%4 点").arg(m_exportAxis).arg(m_exportId).arg(m_exportNext).arg(m_exportTotal));
     else if(s.lastActual<0)m_captureStatus->setText(QStringLiteral("采样状态：等待D4回读"));
     else {const QStringList states={QStringLiteral("空闲"),QStringLiteral("环形采样/等待触发"),QStringLiteral("触发后采样"),QStringLiteral("已冻结")};
