@@ -561,9 +561,17 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         FPGA_IO_DAC_WriteIsr(axis, pos_volt_to_code(v_out));
     }
 
-    /* 规划结束、最终位置误差及实际速度持续满足条件才判到位。
-     * 微步关闭时只置标志，不切断速度环，继续保持位置跟踪。 */
-    if (s->phase_idx >= s->phase_count && aerr <= POS_CTRL_SETTLE_TOL &&
+    /* Arrival is a reporting window, not a CH0 output deadband. Use encoder
+     * count precision for CH0 so the flag agrees with the host's raw-angle error,
+     * including near 359deg where float angle subtraction loses several counts. */
+    double arrival_error = err;
+    const double arrival_window = axis == 0u ? POS_CTRL_CH0_SETTLE_TOL : POS_CTRL_SETTLE_TOL;
+    if (axis == 0u) {
+        arrival_error = (double)target - (double)e->position * 360.0 / (double)POS_CTRL_ENC_MODULO;
+        if (arrival_error >= 180.0) arrival_error -= 360.0;
+        else if (arrival_error < -180.0) arrival_error += 360.0;
+    }
+    if (s->phase_idx >= s->phase_count && fabs(arrival_error) <= arrival_window &&
         avel <= POS_CTRL_MICRO_V_ENTER) {
         if (s->still_cnt < POS_CTRL_SETTLE_MS) s->still_cnt++;
     } else {

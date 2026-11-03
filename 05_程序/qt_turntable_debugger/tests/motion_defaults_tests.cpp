@@ -150,6 +150,33 @@ private slots:
         QVERIFY(rejected);appTick+=2;Binary_PersistenceTask();QCOMPARE(pid_mock_erases,0u);
     }
 
+
+    void ch0OneArcsecondArrival_data(){
+        QTest::addColumn<float>("target");QTest::addColumn<double>("offset");
+        for(float target:{0.f,200.f,359.f})for(double offset:{-.00029,-.00027,.00027,.00029})
+            QTest::newRow(qPrintable(QString("target%1-offset%2").arg(target).arg(offset,0,'f',5)))<<target<<offset;
+    }
+    void ch0OneArcsecondArrival(){
+        QFETCH(float,target);QFETCH(double,offset);setAxisAngle(0,target);PosCtrl_SetTargetPosAxis(0,target);VelCtrl_EnableAxis(0,1);tickAxis(0);tickAxis(0);
+        for(int i=0;i<100;++i){tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
+        setAxisAngle(0,double(target)-offset);
+        for(int i=0;i<200;++i){tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
+        const double measured=axisEncoder(0).position*360./33554432.;const double error=std::remainder(double(target)-measured,360.);
+        QCOMPARE(axisPositionStatus(0).in_position,uint8_t(std::abs(error)<=1./3600.));
+        QCOMPARE(axisPositionStatus(0).profile_busy,uint8_t(0));QCOMPARE(axisPositionStatus(0).zone,uint8_t(0));
+    }
+    void arrivalTimerAndCh2WindowRemainUnchanged(){
+        setAxisAngle(0,200);setAngle(200);PosCtrl_SetTargetPosAxis(0,200);PosCtrl_SetTargetPos(200);
+        VelCtrl_EnableAxis(0,1);VelCtrl_Enable(1);tickBoth();tickBoth();
+        for(int i=0;i<49;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);}
+        QCOMPARE(axisPositionStatus(0).in_position,uint8_t(0));QCOMPARE(positionStatus().in_position,uint8_t(0));
+        tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);
+        QCOMPARE(axisPositionStatus(0).in_position,uint8_t(1));QCOMPARE(positionStatus().in_position,uint8_t(1));
+        setAxisAngle(0,199.9998);setAngle(199.9998);
+        for(int i=0;i<200;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);}
+        QCOMPARE(axisPositionStatus(0).in_position,uint8_t(1));QCOMPARE(positionStatus().in_position,uint8_t(0));
+    }
+
     void ch0PositionReferenceStartsWithLimitedJerk(){
         setAxisAngle(0,0);PosCtrl_SetTargetPosAxis(0,10);VelCtrl_EnableAxis(0,1);
         tickAxis(0);tickAxis(0);PosCtrl_1msIsrAxis(0,1);
@@ -260,7 +287,7 @@ private slots:
             if((POS_CTRL_MICRO_ENABLE&&POS_CTRL_CH0_MICRO_ENABLE)?p.zone==1:p.in_position!=0){
                 finished=true;
                 if(POS_CTRL_MICRO_ENABLE&&POS_CTRL_CH0_MICRO_ENABLE){QCOMPARE(v.target_ramp,0.f);QVERIFY(std::abs(p.err)<=POS_CTRL_MICRO_ENTER);}
-                else{QCOMPARE(p.zone,uint8_t(0));QVERIFY(std::abs(p.err)<=POS_CTRL_SETTLE_TOL);QVERIFY(std::abs(v.vel_dps)<=POS_CTRL_MICRO_V_ENTER);}
+                else{QCOMPARE(p.zone,uint8_t(0));QVERIFY(std::abs(std::remainder(double(p.target)-axisEncoder(0).position*360./33554432.,360.))<=POS_CTRL_CH0_SETTLE_TOL);QVERIFY(std::abs(v.vel_dps)<=POS_CTRL_MICRO_V_ENTER);}
                 qInfo("CH0 ideal model %s: time=%.3fs overshoot=%.9fdeg",QTest::currentDataTag(),(i+1)*.001,overshoot);
                 break;
             }

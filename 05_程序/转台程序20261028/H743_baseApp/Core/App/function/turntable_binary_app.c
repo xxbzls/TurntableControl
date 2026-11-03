@@ -171,10 +171,10 @@ static void reject_all(uint8_t reason){reject_axis(0,reason);reject_axis(2,reaso
 static float norm360(float x){x=fmodf(x,360.0f);return x<0?x+360.0f:x;}
 static int moving_command(uint8_t op){return op==0x61||op==0x63||op==0x69;}
 static int safe_command(uint8_t op){return op==0x62||op==0x65;}
-static int axis_stopped(const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc,uint8_t velocity_mode){
+static int axis_stopped(unsigned a,const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc,uint8_t velocity_mode){
     if(fabsf(vc->vel_dps)>STOP_SPEED_DPS||fabsf(vc->target_ramp)>COMMAND_ZERO_DPS)return 0;
     if(velocity_mode&&fabsf(vc->target_set)>COMMAND_ZERO_DPS)return 0;
-    if(!velocity_mode&&pc->active&&(pc->profile_busy||fabsf(pc->err)>POS_CTRL_SETTLE_TOL))return 0;
+    if(!velocity_mode&&pc->active&&(pc->profile_busy||fabsf(pc->err)>(a==0u?POS_CTRL_CH0_SETTLE_TOL:POS_CTRL_SETTLE_TOL)))return 0;
     return 1;
 }
 uint8_t Binary_VelocityMode(uint8_t a){return controlled(a)?axis_state[a].velocity_mode:1u;}
@@ -237,7 +237,7 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
      * A physically quiet, finished position profile may select ZERO velocity even
      * with a residual position error. Nonzero speed still requires settled position.
      * This changes no enable line and does not bypass the busy-profile rejection. */
-    if(axis_state[a].velocity_mode!=(op==0x69?1u:0u)&&!axis_stopped(vc,pc,axis_state[a].velocity_mode)){
+    if(axis_state[a].velocity_mode!=(op==0x69?1u:0u)&&!axis_stopped(a,vc,pc,axis_state[a].velocity_mode)){
         /* CH0 keeps a small correction command while holding position. Permit an
          * explicit zero-rate handover only when both actual and commanded speed
          * are within the existing stopped-speed bound. CH2 keeps its old gate. */

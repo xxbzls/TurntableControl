@@ -59,6 +59,9 @@
 #define POS_CTRL_SETTLE_TOL        0.0001f    /* 到位判据（°）＝输出死区宽度。
                                               * 受DAC量化(1LSB≈153uV)与1ms脉冲
                                               * 节拍限制，实际落点≈0.0002° */
+#ifndef POS_CTRL_CH0_SETTLE_TOL
+#define POS_CTRL_CH0_SETTLE_TOL    (1.0f / 3600.0f) /* 用户确认：CH0到位窗口1角秒 */
+#endif
 #define POS_CTRL_SETTLE_MS         50u        /* 到位需持续（ms） */
 #define POS_CTRL_TARGET_LIMIT      360.0f     /* 目标限幅（°） */
 #define POS_CTRL_STAT_N            16u        /* POSSTAT残差环形深度 */
@@ -66,7 +69,7 @@
 typedef struct {
     uint8_t active;                 /* 位置模式且使能 */
     uint8_t zone;                   /* 0=行程(级联) 1=微步(直写DAC) */
-    uint8_t in_position;            /* 到位标志（|e|≤0.0001°持续50ms） */
+    uint8_t in_position;            /* 到位标志：CH0≤1角秒、CH2≤0.0001°，持续50ms */
     float   target;                 /* 位置目标（°，=用户PSEL设定，恒定） */
     float   err;                    /* 当前误差（°，最短路径） */
     float   out_v;                  /* 当前输出电压（V） */

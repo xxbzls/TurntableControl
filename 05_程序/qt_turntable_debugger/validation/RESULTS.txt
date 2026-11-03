@@ -348,3 +348,8 @@ COM4 verified boot PID, restored RAM position2/0/12. CH0-only enable gave no mov
 Tested positionD12->8->4->0 and positionP2->3->5->8, velocity PID always.4/.44/0. FinalRAM position8/0/0,target200,maxspeed1,positionacc/dec/jerk10; both axes enabled andCOM4 released. NoFlashwrites.
 P8 final10s positive200.1: maxabs.000078917deg,201/201arrived. Negative200: maxabs.000258684deg,107/201arrived. Extendedhold: maxabs.000183582deg,mean+.000114299deg,0/201arrived. Strict.0001deg/50ms is not consistently achieved.
 The original.0001/50ms thresholds came from uploadedRAR code, not a user-confirmed acceptance specification. Left unchanged. No nonzero velocityD live test; user-reported high-frequency vibration is consistent with existing unfiltered1ms error derivative, not a newly verified vibration model.
+
+2026-11-03 user-specified CH0 arrival window1arcsec:
+CH0 window1/3600deg,50ms, high-precision count-based arrival error. CH2 old0.0001deg/microstep unchanged. No PID default or Flash record changes.
+217tests pass; Keil0errors0warnings Code58412 RO1144 RW1240 ZI204344. HEX E98BDE02380DBA7172A5127B5BF9A582E1BA7D25EF0755E95A0585D673C07F64, no PID-sector overlap.
+Candidate not yet flashed. Multi-angle plan100,10,1,10,45,90,100,180,270,359,1deg, vmax1dps, existing acc/dec/jerk10; no scan motion commands sent yet.
