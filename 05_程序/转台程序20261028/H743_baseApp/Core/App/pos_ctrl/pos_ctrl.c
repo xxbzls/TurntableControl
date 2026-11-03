@@ -2,7 +2,8 @@
  * 位置运动规划+级联跟踪。规划及速度指令每1ms更新，随后下一拍速度PID
  * 使用该指令；微步直写DAC保持原调用顺序及输出互斥。
  * 目标/运动参数由主循环仅写对齐volatile float邮箱；规划状态仅ISR修改。
- * 规划采用分段恒加速度、精确跨段积分，支持三角形/梯形及途中反向。
+ * CH0采用恒jerk七段位置轨迹；CH2保留恒加速度三角/梯形参考。
+ * 非静止CH0重规划先连续制动，再生成新目标的静止到静止轨迹。
  *=============================================================================*/
 #include "pos_ctrl.h"
 #include "../fpga_io/fpga_io.h"
@@ -10,17 +11,18 @@
 #include <math.h>
 #include <string.h>
 
-#define POS_PLAN_PHASES 5u
+#define POS_PLAN_PHASES 11u /* 1段收加速度 + 最多3段制动 + 最多7段定位 */
 #define POS_DT 0.001
 
 /* Mailboxes, planner, jerk limiter, microstep and statistics are per-axis. */
 typedef struct {
     float kp, ki, kd;
     volatile float target, vmax, acc, dec, jerk;
-    double ref_pos, ref_vel, goal;
-    double phase_acc[POS_PLAN_PHASES], phase_left[POS_PLAN_PHASES];
+    double ref_pos, ref_vel, ref_acc, goal;
+    uint8_t reference_scurve;
+    double phase_acc[POS_PLAN_PHASES], phase_jerk[POS_PLAN_PHASES], phase_left[POS_PLAN_PHASES];
     uint8_t phase_count, phase_idx;
-    float planned_target, planned_vmax, planned_acc, planned_dec;
+    float planned_target, planned_vmax, planned_acc, planned_dec, planned_jerk;
     double cmd_vel, cmd_acc;
     float ref_pos_pub, ref_vel_pub;
     uint8_t zone, push;
@@ -94,7 +96,7 @@ static void pos_plan_add(PosCtrl_State_t *s, double acceleration, double seconds
 
 /* 从当前规划位置/速度重规划。当前速度朝反向或来不及刹停时，先按
  * PDEC停下（允许必要的规划过冲），然后再到新目标；不瞬间反向。 */
-static void pos_plan_build(PosCtrl_State_t *s, float vmax, float acc, float dec)
+static void pos_plan_build_legacy(PosCtrl_State_t *s, float vmax, float acc, float dec)
 {
     double x = s->ref_pos;
     double v = s->ref_vel;
@@ -137,8 +139,101 @@ static void pos_plan_build(PosCtrl_State_t *s, float vmax, float acc, float dec)
     pos_plan_add(s, -direction * dec, peak / dec);
     if (s->phase_count == 0u) {
         s->ref_pos = s->goal;
-        s->ref_vel = 0.0;
+        s->ref_vel = s->ref_acc = 0.0;
     }
+}
+
+/* Exact constant-jerk integration. All planning state remains ISR-owned.
+ * Public reference: Beckhoff NC 7-phase dynamics (position/velocity/acceleration
+ * are generated together). This is an independent C implementation, not vendor code.
+ * See 04_交付资料/商用控制器参考与CH0位置S曲线_20261103.md. */
+static void pos_scurve_add(PosCtrl_State_t *s, double j, double t,
+                           double *x, double *v, double *a)
+{
+    if (t <= 0.0) return;
+    /* Construction is bounded: 1 unwind + 3 braking + 7 positioning phases. */
+    s->phase_jerk[s->phase_count] = j;
+    s->phase_left[s->phase_count++] = t;
+    *x += *v * t + 0.5 * *a * t * t + j * t * t * t / 6.0;
+    *v += *a * t + 0.5 * j * t * t;
+    *a += j * t;
+}
+
+/* Time for one rest-to-peak ramp. Short moves omit the constant-a phase. */
+static double pos_scurve_ramp_time(double speed, double limit, double jerk)
+{
+    double tj = sqrt(speed / jerk);
+    if (tj <= limit / jerk) return 2.0 * tj;
+    return speed / limit + limit / jerk;
+}
+
+static double pos_scurve_distance(double peak, double acc, double dec, double jerk)
+{
+    return 0.5 * peak * (pos_scurve_ramp_time(peak, acc, jerk) +
+                         pos_scurve_ramp_time(peak, dec, jerk));
+}
+
+static void pos_scurve_ramp(PosCtrl_State_t *s, double direction, double speed,
+                            double limit, double jerk, double *x, double *v, double *a)
+{
+    double tj = sqrt(speed / jerk), tc = 0.0;
+    if (tj > limit / jerk) {
+        tj = limit / jerk;
+        tc = speed / limit - tj;
+    }
+    pos_scurve_add(s, direction * jerk, tj, x, v, a);
+    pos_scurve_add(s, 0.0, tc, x, v, a);
+    pos_scurve_add(s, -direction * jerk, tj, x, v, a);
+}
+
+static void pos_plan_build_scurve(PosCtrl_State_t *s, double vmax, double acc,
+                                   double dec, double jerk)
+{
+    double x = s->ref_pos, v = s->ref_vel, a = s->ref_acc;
+    double direction, distance, peak, cruise;
+    unsigned i;
+    s->phase_count = s->phase_idx = 0u;
+    /* Retargeting is continuous, not time-optimal blending: unwind existing
+     * acceleration then brake before starting a fresh rest-to-rest trajectory.
+     * A shorter target may be passed while braking; never jump position or a. */
+    if (a != 0.0) {
+        pos_scurve_add(s, a > 0.0 ? -jerk : jerk, fabs(a) / jerk, &x, &v, &a);
+        a = 0.0; /* arithmetic residue only; the integrated phase reaches zero */
+    }
+    if (fabs(v) > 1.e-12) {
+        direction = v > 0.0 ? 1.0 : -1.0;
+        pos_scurve_ramp(s, -direction, fabs(v), dec, jerk, &x, &v, &a);
+        v = a = 0.0;
+    }
+    distance = fabs(s->goal - x);
+    direction = s->goal >= x ? 1.0 : -1.0;
+    peak = vmax;
+    if (pos_scurve_distance(peak, acc, dec, jerk) > distance) {
+        double low = 0.0, high = vmax;
+        /* Fixed upper bound; no search in the per-cycle integrator. */
+        for (i = 0u; i < 40u; ++i) {
+            double mid = 0.5 * (low + high);
+            if (pos_scurve_distance(mid, acc, dec, jerk) > distance) high = mid;
+            else low = mid;
+        }
+        peak = 0.5 * (low + high);
+    }
+    if (distance > 1.e-12 && peak > 0.0) {
+        cruise = (distance - pos_scurve_distance(peak, acc, dec, jerk)) / peak;
+        pos_scurve_ramp(s, direction, peak, acc, jerk, &x, &v, &a);
+        pos_scurve_add(s, 0.0, cruise > 0.0 ? cruise : 0.0, &x, &v, &a);
+        pos_scurve_ramp(s, -direction, peak, dec, jerk, &x, &v, &a);
+    }
+    if (s->phase_count == 0u) {
+        s->ref_pos = s->goal;
+        s->ref_vel = s->ref_acc = 0.0;
+    }
+}
+
+static void pos_plan_build(PosCtrl_State_t *s, float vmax, float acc, float dec, float jerk)
+{
+    if (s->reference_scurve) pos_plan_build_scurve(s, vmax, acc, dec, jerk);
+    else pos_plan_build_legacy(s, vmax, acc, dec);
 }
 
 /* 在1ms内可跨越段边界，位置和速度连续；终点仅消除积分舍入误差。 */
@@ -148,16 +243,23 @@ static void pos_plan_step(PosCtrl_State_t *s)
     while (dt > 0.0 && s->phase_idx < s->phase_count) {
         double left = s->phase_left[s->phase_idx];
         double t = (left < dt) ? left : dt;
-        double a = s->phase_acc[s->phase_idx];
-        s->ref_pos += s->ref_vel * t + 0.5 * a * t * t;
-        s->ref_vel += a * t;
+        if (s->reference_scurve) {
+            double a = s->ref_acc, j = s->phase_jerk[s->phase_idx];
+            s->ref_pos += s->ref_vel * t + 0.5 * a * t * t + j * t * t * t / 6.0;
+            s->ref_vel += a * t + 0.5 * j * t * t;
+            s->ref_acc += j * t;
+        } else {
+            double a = s->phase_acc[s->phase_idx];
+            s->ref_pos += s->ref_vel * t + 0.5 * a * t * t;
+            s->ref_vel += a * t;
+        }
         dt -= t;
         s->phase_left[s->phase_idx] -= t;
         if (s->phase_left[s->phase_idx] <= 0.0) s->phase_idx++;
     }
     if (s->phase_idx >= s->phase_count) {
         s->ref_pos = s->goal;
-        s->ref_vel = 0.0;
+        s->ref_vel = s->ref_acc = 0.0;
     }
     /* 同时平移目标，保留跨0/360度的既定方向和连续距离。 */
     while (s->ref_pos >= 360.0) { s->ref_pos -= 360.0; s->goal -= 360.0; }
@@ -241,12 +343,14 @@ void PosCtrl_InitAxis(uint8_t axis)
     s->acc = POS_CTRL_DEF_ACC;
     s->dec = POS_CTRL_DEF_DEC;
     s->jerk = POS_CTRL_DEF_JERK;
-    s->ref_pos = s->ref_vel = s->goal = 0.0;
+    s->ref_pos = s->ref_vel = s->ref_acc = s->goal = 0.0;
+    s->reference_scurve = (axis == 0u && POS_CTRL_CH0_SCURVE) ? 1u : 0u;
     s->phase_count = s->phase_idx = 0u;
     s->planned_target = 0.0f;
     s->planned_vmax = s->vmax;
     s->planned_acc = s->acc;
     s->planned_dec = s->dec;
+    s->planned_jerk = s->jerk;
     s->cmd_vel = s->cmd_acc = 0.0f;
     s->ref_pos_pub = s->ref_vel_pub = 0.0f;
     s->zone = 0u;                        /* 0=行程 */
@@ -295,7 +399,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         }
         s->active_prev = 0u;
         s->ref_pos = s->goal = angle;
-        s->ref_vel = 0.0;
+        s->ref_vel = s->ref_acc = 0.0;
         s->phase_count = s->phase_idx = 0u;
         s->cmd_vel = 0.0f;
         s->cmd_acc = 0.0f;
@@ -316,6 +420,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     if (s->active_prev == 0u) {
         s->ref_pos = angle;
         s->ref_vel = vc.vel_dps;
+        s->ref_acc = 0.0;
         s->cmd_vel = vc.target_ramp;
         s->cmd_acc = 0.0f;
         s->goal = s->ref_pos + wrap180(target - angle);
@@ -323,11 +428,13 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         s->planned_vmax = vmax;
         s->planned_acc = acc;
         s->planned_dec = dec;
-        pos_plan_build(s, vmax, acc, dec);
+        s->planned_jerk = jerk;
+        pos_plan_build(s, vmax, acc, dec, jerk);
         s->zone = 0u;
         VelCtrl_ResetIntegratorAxis(axis);
     } else if (target != s->planned_target || vmax != s->planned_vmax ||
-               acc != s->planned_acc || dec != s->planned_dec) {
+               acc != s->planned_acc || dec != s->planned_dec ||
+               (s->reference_scurve && jerk != s->planned_jerk)) {
         if (target != s->planned_target) {
             /* 目标只在ISR改规划，保持规划位置/速度连续；单圈最短路径。 */
             s->goal = s->ref_pos + wrap180(target - (float)s->ref_pos);
@@ -338,7 +445,8 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         s->planned_vmax = vmax;
         s->planned_acc = acc;
         s->planned_dec = dec;
-        pos_plan_build(s, vmax, acc, dec);
+        s->planned_jerk = jerk;
+        pos_plan_build(s, vmax, acc, dec, jerk);
         s->zone = 0u;
         s->push = 0u;
     }

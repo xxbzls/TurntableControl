@@ -130,6 +130,126 @@ private slots:
         std::memset(dacCodes,0,sizeof(dacCodes));std::memset(dacWrites,0,sizeof(dacWrites));
         VelCtrl_InitAxis(0);VelCtrl_SetShapeAxis(0,0);PosCtrl_InitAxis(0);VelCtrl_Init();PosCtrl_Init();Binary_Init();
     }
+    void ch0PositionReferenceStartsWithLimitedJerk(){
+        setAxisAngle(0,0);PosCtrl_SetTargetPosAxis(0,10);VelCtrl_EnableAxis(0,1);
+        tickAxis(0);tickAxis(0);PosCtrl_1msIsrAxis(0,1);
+        const auto p=axisPositionStatus(0);
+        // Continuous integration of J=10 for 1ms: v=J*t^2/2, x=J*t^3/6.
+        QVERIFY(std::abs(p.ref_vel-0.000005f)<1.e-10f);
+        QVERIFY(std::abs(p.ref_pos-1.6666667e-9f)<1.e-13f);
+        // Preserve the already tested CH2 trapezoidal reference.
+        setAngle(0);PosCtrl_SetTargetPos(10);VelCtrl_Enable(1);tick();tick();PosCtrl_1msIsr(1);
+        QVERIFY(std::abs(positionStatus().ref_vel-.01f)<1.e-7f);
+    }
+    void ch0PositionReferenceDynamics_data(){
+        QTest::addColumn<float>("initial");QTest::addColumn<float>("target");
+        QTest::addColumn<float>("vmax");QTest::addColumn<float>("acc");
+        QTest::addColumn<float>("dec");QTest::addColumn<float>("jerk");
+        QTest::newRow("short-triangular")<<0.f<<.01f<<10.f<<10.f<<10.f<<10.f;
+        QTest::newRow("ten-degrees")<<0.f<<10.f<<10.f<<10.f<<10.f<<10.f;
+        QTest::newRow("cruise")<<0.f<<90.f<<10.f<<10.f<<10.f<<10.f;
+        QTest::newRow("asymmetric-negative")<<30.f<<0.f<<3.f<<2.f<<1.f<<10.f;
+        QTest::newRow("positive-wrap")<<359.f<<1.f<<10.f<<10.f<<10.f<<10.f;
+        QTest::newRow("negative-wrap")<<1.f<<359.f<<10.f<<10.f<<10.f<<10.f;
+        QTest::newRow("low-jerk")<<0.f<<1.f<<10.f<<10.f<<10.f<<.01f;
+    }
+    void ch0PositionReferenceDynamics(){
+        QFETCH(float,initial);QFETCH(float,target);QFETCH(float,vmax);
+        QFETCH(float,acc);QFETCH(float,dec);QFETCH(float,jerk);
+        setAxisAngle(0,initial);PosCtrl_SetTargetPosAxis(0,target);
+        PosCtrl_SetVMaxAxis(0,vmax);PosCtrl_SetAccAxis(0,acc);
+        PosCtrl_SetDecAxis(0,dec);PosCtrl_SetJerkAxis(0,jerk);PosCtrl_SetPidPAxis(0,0,0,0);
+        VelCtrl_EnableAxis(0,1);tickAxis(0);tickAxis(0);
+        double previousV=0,previousA=0,previousProgress=0;bool finished=false;
+        const double origin=double(axisEncoder(0).position)*360./double(POS_CTRL_ENC_MODULO);
+        const double direction=std::remainder(double(target)-origin,360.)>=0?1:-1;
+        for(int i=0;i<120000;++i){
+            PosCtrl_1msIsrAxis(0,1);const auto p=axisPositionStatus(0);
+            const double a=(double(p.ref_vel)-previousV)*1000.;
+            const double quantA=(floatUlp(p.ref_vel)+floatUlp(float(previousV)))*1000.;
+            const double quantJ=4*std::max(floatUlp(p.ref_vel),floatUlp(float(previousV)))*1.e6;
+            QVERIFY(std::isfinite(p.ref_pos));QVERIFY(std::isfinite(p.ref_vel));
+            QVERIFY(std::abs(p.ref_vel)<=vmax+1.e-5);
+            QVERIFY(direction*p.ref_vel>=-1.e-6);
+            const double progress=direction*std::remainder(double(p.ref_pos)-origin,360.);
+            const double positionQuant=4*(floatUlp(p.ref_pos)+floatUlp(initial))+1.e-8;
+            QVERIFY2(progress>=previousProgress-positionQuant,qPrintable(QString("i=%1 progress=%2 previous=%3 ref=%4 tol=%5").arg(i).arg(progress,0,'g',15).arg(previousProgress,0,'g',15).arg(p.ref_pos,0,'g',15).arg(positionQuant,0,'g',15)));
+            QVERIFY(progress<=std::abs(std::remainder(double(target)-origin,360.))+positionQuant);
+            previousProgress=progress;
+            QVERIFY(a*direction<=acc+quantA+1.e-5);QVERIFY(a*direction>=-dec-quantA-1.e-5);
+            QVERIFY2(std::abs(a-previousA)<=jerk*.001+quantJ+1.e-5,"Reference acceleration has an unbounded jerk step");
+            previousV=p.ref_vel;previousA=a;
+            setAxisAngle(0,p.ref_pos);tickAxis(0);
+            if(!p.profile_busy){finished=true;QCOMPARE(p.ref_vel,0.f);
+                QVERIFY(std::abs(std::remainder(double(p.ref_pos)-target,360.))<.00004);break;}
+        }
+        QVERIFY(finished);
+    }
+    void ch0PositionReferenceReplansWithoutAccelerationJump(){
+        PosCtrl_SetTargetPosAxis(0,30);VelCtrl_EnableAxis(0,1);tickAxis(0);tickAxis(0);
+        double previousV=0,previousA=0,previousX=0;bool finished=false;
+        for(int i=0;i<40000;++i){
+            if(i==700){PosCtrl_SetTargetPosAxis(0,350);PosCtrl_SetVMaxAxis(0,2);}
+            if(i==1800)PosCtrl_SetJerkAxis(0,5);
+            PosCtrl_1msIsrAxis(0,1);const auto p=axisPositionStatus(0);
+            const double a=(double(p.ref_vel)-previousV)*1000.;
+            const double quantJ=4*std::max(floatUlp(p.ref_vel),floatUlp(float(previousV)))*1.e6;
+            QVERIFY(std::abs(a-previousA)<=(i>=1800?5.:10.)*.001+quantJ+1.e-5);
+            QVERIFY(std::abs(std::remainder(double(p.ref_pos)-previousX,360.))<.011);
+            previousV=p.ref_vel;previousA=a;previousX=p.ref_pos;
+            setAxisAngle(0,p.ref_pos);tickAxis(0);
+            if(i>1800&&!p.profile_busy){finished=true;QCOMPARE(p.ref_vel,0.f);
+                QVERIFY(std::abs(std::remainder(double(p.ref_pos)-350.,360.))<.00004);break;}
+        }
+        QVERIFY(finished);
+    }
+    void ch0PositionCommandFollowingPlant_data(){
+        QTest::addColumn<float>("initial");QTest::addColumn<float>("target");
+        QTest::newRow("one")<<0.f<<1.f;
+        QTest::newRow("ten")<<0.f<<10.f;
+        QTest::newRow("thirty")<<0.f<<30.f;
+        QTest::newRow("ninety")<<0.f<<90.f;
+        QTest::newRow("negative-ten")<<30.f<<20.f;
+        QTest::newRow("wrap-positive")<<359.f<<1.f;
+        QTest::newRow("wrap-negative")<<1.f<<359.f;
+    }
+    void ch0PositionCommandFollowingPlant(){
+        QFETCH(float,initial);QFETCH(float,target);
+        setAxisAngle(0,initial);PosCtrl_SetTargetPosAxis(0,target);VelCtrl_EnableAxis(0,1);
+        tickAxis(0);tickAxis(0);
+        const double distance=std::remainder(double(target)-initial,360.);
+        const double direction=distance>=0?1:-1,goal=initial+distance;
+        double angle=initial,overshoot=0;CommandTrace trace;bool finished=false;
+        const QString directory=QString::fromLocal8Bit(qgetenv("TT_TRAJECTORY_TRACE_DIR"));
+        QFile file;QTextStream output;
+        if(!directory.isEmpty()){
+            QVERIFY(QDir().mkpath(directory));
+            file.setFileName(directory+"/"+QString::fromLatin1(QTest::currentDataTag())+".csv");
+            QVERIFY(file.open(QIODevice::WriteOnly|QIODevice::Truncate));output.setDevice(&file);
+            output<<"time_s,reference_deg,reference_dps,command_dps,actual_deg,actual_dps,error_deg,zone,busy\n";
+            output.setRealNumberNotation(QTextStream::FixedNotation);output.setRealNumberPrecision(9);
+        }
+        for(int i=0;i<60000;++i){
+            // Command-following ideal plant only, not a model of the motor/drive.
+            angle+=axisStatus(0).target_ramp*.001;setAxisAngle(0,angle);tickAxis(0);
+            PosCtrl_1msIsrAxis(0,1);const auto p=axisPositionStatus(0);const auto v=axisStatus(0);
+            trace.append(v.target_ramp);overshoot=std::max(overshoot,direction*(angle-goal));
+            QVERIFY(std::abs(v.target_ramp)<=10.f+1.e-5f);
+            QVERIFY(std::abs(std::remainder(double(p.err),360.))<=std::abs(distance)+5.);
+            if(file.isOpen())output<<(i+1)*.001<<','<<p.ref_pos<<','<<p.ref_vel<<','<<v.target_ramp<<','<<angle<<','<<v.vel_dps<<','<<p.err<<','<<int(p.zone)<<','<<int(p.profile_busy)<<'\n';
+            if(p.zone==1){
+                finished=true;QCOMPARE(v.target_ramp,0.f);QVERIFY(std::abs(p.err)<=POS_CTRL_MICRO_ENTER);
+                qInfo("CH0 ideal model %s: time=%.3fs overshoot=%.9fdeg",QTest::currentDataTag(),(i+1)*.001,overshoot);
+                break;
+            }
+        }
+        QVERIFY2(finished,"CH0 ideal plant must converge into terminal control");
+        QVERIFY2(trace.bounded(10,10,10),"CH0 final command violates acceleration/jerk bounds");
+#if POS_CTRL_CH0_SCURVE
+        // Interim model regression guard, NOT the final device accuracy target.
+        QVERIFY2(overshoot<1.1,"New reference regressed to the old large model overshoot");
+#endif
+    }
     void rateProfileDefaultsAndValidation(){
         VelCtrl_InitAxis(0);VelCtrl_Config_t a,b;VelCtrl_GetConfigAxis(0,&a);VelCtrl_GetConfigAxis(2,&b);
         QCOMPARE(a.shape,uint8_t(1));QCOMPARE(b.shape,uint8_t(0));QCOMPARE(a.jerk,10.f);QCOMPARE(a.kp,.001f);QCOMPARE(a.ki,.02f);QCOMPARE(a.kd,0.f);
