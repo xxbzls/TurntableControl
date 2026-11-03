@@ -328,3 +328,11 @@ Full chip erase in debugger can wipe saved PID. Real H743 ECC/power-loss/timing 
 Final package: dist-pid-flash-20261103; packaged EXE/HEX match build byte-for-byte. Offline smoke with Windows-system-only PATH exit0, tuning Flash section visually checked; no serial port opened.
 953C342E077DD53D66589C6CE463FCACBA5A45FD792A948F79682A7F71D17AB0  TurntableDebugger.exe
 D71AA9718DCAF6DD6497AE7FBA05336B2B438FC9B32434A996F5136C13B7757D  firmware/H743_baseApp.hex
+
+2026-11-03 single-turn angle display fix (Qt only):
+Corrected dashboard curves previously unwrapped across turns (560deg curve vs200deg numeric card). Curves now use0..360deg coordinates; actual/reference/target wrap boundaries disconnect individually. Wrap180 tracking/final errors and recorded data semantics unchanged.
+Regression covers CH0/CH2 forward/reverse wrap and200.06376deg endpoint vs numeric card; QImage render verifies no diagonal across359->1deg.
+Seven groups: protocol22 + GUI44 + firmware35 + motion65 + FPGA9 + transport14 + PID-store14 =203 passed,0 failed.
+UI-only package dist-angle-display-fix-20261103; no mainboard source/HEX modifications, no serial port opened or motor commands sent. User Keil uvoptx edits preserved.
+Packaged EXE matches build; no firmware subdirectory. Windows-system-only PATH offline smoke exit0. Visually checked angle scene: numeric200.063728deg and curve near200.0637deg, not560deg.
+EXE SHA256 BD63068FC8158A8B99AD38FF209FFF570F77C025FFD888F6C9623A870F0AA827

@@ -43,7 +43,7 @@ QPushButton *button(const QString &text,QLayout *layout=nullptr) {
 const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中框 / CH1"),QStringLiteral("横滚 / CH2")};
 }
 MainWindow::MainWindow(QWidget *parent):QMainWindow(parent) {
-    setWindowTitle(QStringLiteral("转台调试台 · 20261103 PID保存配套版"));resize(1560,1080);
+    setWindowTitle(QStringLiteral("转台调试台 · 20261103 角度显示修正版"));resize(1560,1080);
     m_axes[2].rateShape=0;m_clock.start();m_localTargets.fill(NaN);m_samples.reserve(65000);buildUi();refreshPorts();changeProfile();
     m_uiTimer.setInterval(33);connect(&m_uiTimer,&QTimer::timeout,this,&MainWindow::updateUi);m_uiTimer.start();
     m_demoTimer.setInterval(10);connect(&m_demoTimer,&QTimer::timeout,this,&MainWindow::demoTick);
@@ -713,6 +713,14 @@ void MainWindow::saveSmokeScreenshot(const QString &path){
                 d.rawPosition[0]=quint32((104+.00003*std::sin(i*.3))*33554432./360.);d.output=.005;d.hasMotionParameters=true;d.vmax=d.acc=d.dec=d.jerk=10;
                 t.position[0]=d.rawPosition[0]*360./33554432.;t.position[2]=50;t.hasVelocity.fill(true);ingest(t);ingestDebug(d);}
             m_dashboard->setTask(0);updateUi();QApplication::processEvents();ok=grab().save(path+".position.png")&&ok;
+            // Offline regression scene: cross a full turn, then settle near 200deg.
+            // An unwrapped curve used to show 560deg while the card showed 200deg.
+            t.status[0]=0x20;
+            for(int i=0;i<=350;++i){tt::DebugData d;d.axis=0;d.tick=30000+i*50;d.target=d.referencePosition=200;d.enabled=1;d.zone=1;d.encoderStatus=11;
+                const double rawAngle=i<=100?250.+i*3.1006376:560.06376+.00003*std::sin(i*.3);
+                d.rawPosition[0]=quint32(std::fmod(rawAngle,360.)*33554432./360.);d.hasMotionParameters=true;d.vmax=d.acc=d.dec=d.jerk=10;
+                t.position[0]=d.rawPosition[0]*360./33554432.;ingest(t);ingestDebug(d);}
+            updateUi();QApplication::processEvents();ok=grab().save(path+".angle.png")&&ok;
         }
         QApplication::exit(ok?0:2);
     });

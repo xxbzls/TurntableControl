@@ -68,7 +68,7 @@ void DebugDashboard::setTask(int task){if(task==0||task==1)m_task->setCurrentInd
 void DebugDashboard::updateTask(){
     const bool velocity=m_task->currentIndex()==1;m_errorChoice->setVisible(!velocity);
     m_primary->setField(velocity?PlotWidget::Velocity:PlotWidget::Position);
-    m_primary->setTitle(velocity?QStringLiteral("速度给定与实际速度 / °/s"):QStringLiteral("参考位置与实际位置 / °"));
+    m_primary->setTitle(velocity?QStringLiteral("速度给定与实际速度 / °/s"):QStringLiteral("参考位置与实际位置 / °（单圈角度）"));
     m_primary->setSeriesNames(velocity?QStringList{QStringLiteral("速度给定"),QStringLiteral("实时速度"),QStringLiteral("规划速度")}:QStringList{QStringLiteral("实际位置"),QStringLiteral("参考位置"),QStringLiteral("最终目标")});
     m_primary->setAxisVisible(2,!velocity);
     const int errorSeries=velocity?2:m_errorChoice->currentIndex();
@@ -76,7 +76,7 @@ void DebugDashboard::updateTask(){
     m_error->setTitle(velocity?QStringLiteral("速度误差：给定－实时 / °/s"):(errorSeries==0?QStringLiteral("规划跟踪误差：参考－实际 / °"):QStringLiteral("最终位置残差：目标－实际 / °")));
     m_error->setSeriesNames({QStringLiteral("规划跟踪误差"),QStringLiteral("最终位置残差"),QStringLiteral("速度误差")});
     m_guide->setText(velocity?QStringLiteral("先看速度是否跟上给定，再看恒速误差与波动，最后看DA是否持续顶限或周期摆动。实时速度取D0，不用1秒平均速度判断瞬时稳定性。"):
-        QStringLiteral("运动中看参考与实际是否重合、是否超调；停稳后看最终残差与到位状态。规划跟踪误差和最终残差可单独切换，避免大行程掩盖微小误差。"));
+        QStringLiteral("运动中看参考与实际是否重合、是否超调；停稳后看最终残差与到位状态。曲线与数值均为单圈角度，跨0°/360°断线显示；跟踪误差和最终残差可单独切换。"));
     m_statistics->setHorizontalHeaderLabels({velocity?QStringLiteral("平均速度误差 °/s"):QStringLiteral("到位后平均残差 °"),velocity?QStringLiteral("标准差 °/s"):QStringLiteral("标准差 °"),velocity?QStringLiteral("RMS误差 °/s"):QStringLiteral("RMS残差 °"),velocity?QStringLiteral("最大绝对误差 °/s"):QStringLiteral("最大绝对残差 °"),velocity?QStringLiteral("峰峰值 °/s"):QStringLiteral("峰峰值 °")});
 }
 void DebugDashboard::ingestTelemetry(const tt::Telemetry &data,double hostTime){
@@ -101,9 +101,12 @@ void DebugDashboard::ingestDebug(const tt::DebugData &data,double hostTime){
     Row row;row.data=data;row.ms=axis.elapsedMs;row.mode=axis.lastStatus>=0&&hostTime-axis.lastStatus<=.5&&!(axis.status&128)?(axis.status&15):-1;
     axis.rows.append(row);if(axis.rows.size()>2000)axis.rows.remove(0,500);axis.lastDebug=hostTime;
     const double angle=data.rawPosition[data.axis]*360./33554432.;
-    double continuous=angle;
-    if(!axis.plots.isEmpty())continuous=axis.plots.last().position[0]+tt::wrap180(angle-axis.plots.last().position[0]);
-    PlotSample p;p.time=axis.elapsedMs*.001;p.position={{continuous,continuous+tt::wrap180(data.referencePosition-angle),continuous+tt::wrap180(data.target-angle)}};
+    // Curves and the numeric angle use the same single-turn coordinates. Keep
+    // the original encoder angle; never add accumulated revolutions for display.
+    auto singleTurn=[](double value){value=std::fmod(value,360.);return value<0?value+360.:value;};
+    PlotSample p;p.time=axis.elapsedMs*.001;p.position={{singleTurn(angle),singleTurn(data.referencePosition),singleTurn(data.target)}};
+    if(!axis.plots.isEmpty())for(int i=0;i<3;++i)
+        p.breakPositionBefore[i]=std::abs(p.position[i]-axis.plots.last().position[i])>180.;
     p.velocity={{data.command,data.velocity[data.axis],data.referenceVelocity}};
     p.error={{tt::wrap180(data.referencePosition-angle),tt::wrap180(data.target-angle),data.command-data.velocity[data.axis]}};p.auxiliary={{data.output,NAN,NAN}};
     axis.plots.append(p);if(axis.plots.size()>65000)axis.plots.remove(0,5000);

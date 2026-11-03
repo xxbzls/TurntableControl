@@ -17,6 +17,9 @@
 class GuiTests:public QObject {
     Q_OBJECT
 private slots:
+    void dashboardSingleTurnAnglesMatchNumeric_data();
+    void dashboardSingleTurnAnglesMatchNumeric();
+    void positionPlotDoesNotConnectWrapBoundary();
     void pidStorageCapabilityAndAxisIsolation();
     void pidStorageTimeoutAndSafety();
     void dashboardSeparatesMotionAndTuning();
@@ -482,6 +485,41 @@ void GuiTests::pidStorageTimeoutAndSafety(){
     tt::PidStorageStatus d;d.token=9;d.axis=0;d.operation=1;d.result=0;d.loadedMask=1;d.savedMask=1;d.generation=2;
     w.ingestPidStorage(d);QVERIFY(!w.m_pidStoreUncertain);QVERIFY(w.m_pidStoreStatus->text().contains(QStringLiteral("从Flash加载")));
     w.m_pidStorePending=true;w.m_pidStoreOperation=1;w.disconnectSerial();QVERIFY(w.m_pidStoreUncertain);QVERIFY(!w.m_pidStorePending);QVERIFY(!w.m_pidStoreTimer.isActive());
+}
+
+
+void GuiTests::dashboardSingleTurnAnglesMatchNumeric_data(){
+    QTest::addColumn<int>("axis");QTest::addColumn<int>("direction");
+    for(int axis:{0,2})for(int direction:{-1,1})QTest::newRow(qPrintable(QString("axis%1-direction%2").arg(axis).arg(direction)))<<axis<<direction;
+}
+void GuiTests::dashboardSingleTurnAnglesMatchNumeric(){
+    QFETCH(int,axis);QFETCH(int,direction);DebugDashboard dashboard;dashboard.setAxis(axis);
+    auto single=[](double value){value=std::fmod(value,360.);return value<0?value+360.:value;};
+    tt::Telemetry t;t.hasStatus=true;t.status[axis]=0x20;tt::DebugData d;d.axis=quint8(axis);d.enabled=1;d.target=200;
+    bool wrapped=false;
+    for(int i=0;i<=100;++i){const double unwrapped=direction>0?250.+i*3.1006376:250.-i*4.0993624;
+        d.tick=quint32(i*50);d.rawPosition[axis]=quint32(std::llround(single(unwrapped)*33554432./360.))&0x1ffffff;
+        d.referencePosition=single(unwrapped-.06376);dashboard.ingestTelemetry(t,i*.05);dashboard.ingestDebug(d,i*.05);dashboard.refresh(i*.05,true);
+        const auto &p=dashboard.m_axes[axis].plots.last();const double measured=d.rawPosition[axis]*360./33554432.;
+        QVERIFY(p.position[0]>=0&&p.position[0]<360);QCOMPARE(p.position[0],measured);
+        QVERIFY(std::abs(dashboard.findChild<QLabel *>("dashboardValue0")->text().toDouble()-p.position[0])<=.00000051);
+        QCOMPARE(p.position[1],d.referencePosition);QCOMPARE(p.position[2],200.);
+        QCOMPARE(p.error[0],tt::wrap180(d.referencePosition-measured));QCOMPARE(p.error[1],tt::wrap180(200-measured));
+        wrapped=wrapped||p.breakPositionBefore[0];
+    }
+    QVERIFY(wrapped); // Reproduce both +360 and -360 accumulation cases.
+    QVERIFY(std::abs(dashboard.m_axes[axis].plots.last().position[0]-200.06376)<.000006);
+    d.tick+=50;d.target=360;d.referencePosition=360;dashboard.ingestDebug(d,5.05);
+    QCOMPARE(dashboard.m_axes[axis].plots.last().position[1],0.);QCOMPARE(dashboard.m_axes[axis].plots.last().position[2],0.);
+}
+void GuiTests::positionPlotDoesNotConnectWrapBoundary(){
+    QVector<PlotSample> samples(4);for(int i=0;i<4;++i){samples[i].time=i;samples[i].position[0]=i<2?359:1;}
+    PlotWidget plot(PlotWidget::Position);plot.resize(800,300);plot.setSamples(&samples);plot.setWindow(3);plot.setAxisVisible(1,false);plot.setAxisVisible(2,false);
+    auto crossings=[&]{QImage image(plot.size(),QImage::Format_RGB32);plot.render(&image);int count=0;
+        // Midpoint of the 359 -> 1 diagonal, inside the plot away from labels.
+        const int x=112+(800-133)/2,y=29+(300-29-26)/2;
+        for(int dy=-5;dy<=5;++dy)for(int dx=-5;dx<=5;++dx){const QColor c(image.pixel(x+dx,y+dy));if(c.red()<130&&c.green()>180&&c.blue()>210)++count;}return count;};
+    QVERIFY(crossings()>0);samples[2].breakPositionBefore[0]=true;QCOMPARE(crossings(),0);
 }
 
 QTEST_MAIN(GuiTests)

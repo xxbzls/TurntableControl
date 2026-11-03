@@ -6,6 +6,8 @@
 
 struct PlotSample {
     double time=0;
+    // A single-turn angle wraps at 0/360; do not connect across that boundary.
+    std::array<bool,3> breakPositionBefore{{false,false,false}};
     std::array<double,3> position{{0,0,0}}, velocity{{0,0,0}}, error{{0,0,0}}, auxiliary{{0,0,0}};
 };
 class PlotWidget : public QWidget {
