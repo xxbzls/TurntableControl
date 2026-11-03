@@ -323,6 +323,11 @@ static double pos_command_step(PosCtrl_State_t *s, double requested, float vmax,
 
 /* 终段状态复位（进入微步区时调用） */
 #if POS_CTRL_MICRO_ENABLE
+static int pos_micro_enabled(uint8_t axis)
+{
+    return axis != 0u || POS_CTRL_CH0_MICRO_ENABLE != 0u;
+}
+
 static void pos_fine_reset(PosCtrl_State_t *s)
 {
     s->push = 0u;
@@ -456,7 +461,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     /* 区选择（位置滞回+速度门控）：未降到低速前保持级联速度环，
      * 让速度环继续完成制动，避免微步直写阶段承接较大惯性。 */
 #if POS_CTRL_MICRO_ENABLE
-    if (s->zone == 0u && s->phase_idx >= s->phase_count &&
+    if (!pos_micro_enabled(axis)) {
+        /* CH0 must keep its inner-loop load-supporting integral/output even
+         * inside the final position band. Do not hand DAC ownership to pulses. */
+        s->zone = 0u;
+    } else if (s->zone == 0u && s->phase_idx >= s->phase_count &&
         aerr <= POS_CTRL_MICRO_ENTER && avel <= POS_CTRL_MICRO_V_ENTER &&
         s->cmd_vel == 0.0 && s->cmd_acc == 0.0) {
         s->zone = 1u;
@@ -483,7 +492,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         /* 微步候选区先经相同jerk限制平滑收速，速度/加速度均归零后
          * 才能在下一拍交给微步，禁止入口直接清掉尚在运动的指令。 */
 #if POS_CTRL_MICRO_ENABLE
-        if (s->phase_idx >= s->phase_count &&
+        if (pos_micro_enabled(axis) && s->phase_idx >= s->phase_count &&
             aerr <= POS_CTRL_MICRO_ENTER && avel <= POS_CTRL_MICRO_V_ENTER) {
             w = 0.0f;
         }

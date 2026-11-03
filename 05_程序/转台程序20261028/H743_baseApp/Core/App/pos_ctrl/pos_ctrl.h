@@ -16,8 +16,8 @@
  * 时允许旧加速度按jerk收回所需的短暂超限，不硬裁速度；撤使能立即停机。
  * PSEL更新目标；PVMAX/PACC/PDEC只更新运动参数，不改变闭环模式。
  * 运动中更改目标/参数会从当前规划位置、速度重新规划，不突然反转。
- * 微步由POS_CTRL_MICRO_ENABLE控制；只有规划完成、位置/实际速度/指令
- * 速度均满足门限，且指令速度及加速度平滑归零后才进入。关闭微步时，全程级联速度环并保持位置闭环。
+ * CH0默认全程串级，包括最终定位/保持，不切入清积分的直接电压微步。
+ * CH2保留微步逻辑；POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
  *=============================================================================*/
 
 /* ---- 可配置常量 ---- */
@@ -39,6 +39,9 @@
 #define POS_CTRL_DEF_KD            15.0f      /* 相对规划速度的阻尼，PIDP在线设置 */
 #ifndef POS_CTRL_MICRO_ENABLE
 #define POS_CTRL_MICRO_ENABLE      1u         /* 微步总开关：1=使能，0=禁止 */
+#endif
+#ifndef POS_CTRL_CH0_MICRO_ENABLE
+#define POS_CTRL_CH0_MICRO_ENABLE  0u /* CH0保留速度PI稳态输出，避免微步切换撤掉保持量 */
 #endif
 #define POS_CTRL_MICRO_ENTER       0.005f       /* 微步候选位置门限（°） */
 #define POS_CTRL_MICRO_V_ENTER     0.10f      /* 微步进入速度门限（°/s）：低速后切换 */

@@ -336,3 +336,9 @@ Seven groups: protocol22 + GUI44 + firmware35 + motion65 + FPGA9 + transport14 +
 UI-only package dist-angle-display-fix-20261103; no mainboard source/HEX modifications, no serial port opened or motor commands sent. User Keil uvoptx edits preserved.
 Packaged EXE matches build; no firmware subdirectory. Windows-system-only PATH offline smoke exit0. Visually checked angle scene: numeric200.063728deg and curve near200.0637deg, not560deg.
 EXE SHA256 BD63068FC8158A8B99AD38FF209FFF570F77C025FFD888F6C9623A870F0AA827
+
+2026-11-03 CH0 terminal hold candidate:
+COM4 captured25s with zero motion/PID/enable TX; D0 handover at200.0049deg coincided with DAcommand approx-0.36V->0 and retreat to200.1112deg. Encoder/watchdog/checksums normal. D6 read-only query: savedCH0 PID .4/.44/0,5/0/15 differs from live positionPID2/0/12.
+New firmware keeps CH0 in cascade, preserving velocity integral/output; CH2 microstep retained. Strict arrival threshold unchanged. Quiet CH0 explicit zero-rate handover supports small correction command<=0.1dps; CH2 gate unchanged.
+204 tests pass, Keil0errors0warnings Code58252 RO1144 RW1240 ZI204344. HEX reserve area verified. New candidate SHA256 B0935D1BD0B0D42F1223F7CA3B1085514C6F6D67CFDBFE320E497A2C16413890.
+Not flashed; no new-firmware physical performance validation yet. Mainboard reflash resets both axes and requires separate authorization. User Keil uvoptx edits retained.

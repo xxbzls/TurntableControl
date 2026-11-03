@@ -238,8 +238,12 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
      * with a residual position error. Nonzero speed still requires settled position.
      * This changes no enable line and does not bypass the busy-profile rejection. */
     if(axis_state[a].velocity_mode!=(op==0x69?1u:0u)&&!axis_stopped(vc,pc,axis_state[a].velocity_mode)){
+        /* CH0 keeps a small correction command while holding position. Permit an
+         * explicit zero-rate handover only when both actual and commanded speed
+         * are within the existing stopped-speed bound. CH2 keeps its old gate. */
+        const float quiet_command_limit=(a==0u&&!POS_CTRL_CH0_MICRO_ENABLE)?STOP_SPEED_DPS:COMMAND_ZERO_DPS;
         const int quiet_zero=op==0x69&&p1==0.f&&!pc->profile_busy&&
-            fabsf(vc->vel_dps)<=STOP_SPEED_DPS&&fabsf(vc->target_ramp)<=COMMAND_ZERO_DPS;
+            fabsf(vc->vel_dps)<=STOP_SPEED_DPS&&fabsf(vc->target_ramp)<=quiet_command_limit;
         if(!quiet_zero)return 9u;
     }
     if(op==0x61||op==0x63)return p1< -360.f||p1>360.f||p2<.001f||p2>2000.f?2u:0u;
