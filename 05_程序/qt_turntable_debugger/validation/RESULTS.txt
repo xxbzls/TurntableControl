@@ -342,3 +342,9 @@ COM4 captured25s with zero motion/PID/enable TX; D0 handover at200.0049deg coinc
 New firmware keeps CH0 in cascade, preserving velocity integral/output; CH2 microstep retained. Strict arrival threshold unchanged. Quiet CH0 explicit zero-rate handover supports small correction command<=0.1dps; CH2 gate unchanged.
 204 tests pass, Keil0errors0warnings Code58252 RO1144 RW1240 ZI204344. HEX reserve area verified. New candidate SHA256 B0935D1BD0B0D42F1223F7CA3B1085514C6F6D67CFDBFE320E497A2C16413890.
 Not flashed; no new-firmware physical performance validation yet. Mainboard reflash resets both axes and requires separate authorization. User Keil uvoptx edits retained.
+
+2026-11-03 user-flashed CH0-hold live tests:
+COM4 verified boot PID, restored RAM position2/0/12. CH0-only enable gave no movement;1V test guard stoppedCH0. User explicitly authorized both enables, then CH0 motion worked. No CH2 motion/PID commands.
+Tested positionD12->8->4->0 and positionP2->3->5->8, velocity PID always.4/.44/0. FinalRAM position8/0/0,target200,maxspeed1,positionacc/dec/jerk10; both axes enabled andCOM4 released. NoFlashwrites.
+P8 final10s positive200.1: maxabs.000078917deg,201/201arrived. Negative200: maxabs.000258684deg,107/201arrived. Extendedhold: maxabs.000183582deg,mean+.000114299deg,0/201arrived. Strict.0001deg/50ms is not consistently achieved.
+The original.0001/50ms thresholds came from uploadedRAR code, not a user-confirmed acceptance specification. Left unchanged. No nonzero velocityD live test; user-reported high-frequency vibration is consistent with existing unfiltered1ms error derivative, not a newly verified vibration model.
