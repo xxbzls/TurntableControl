@@ -30,6 +30,9 @@ private:
     QWidget *buildExtensionTab();
     QWidget *buildRateTestTab();
     void refreshRateTest();
+    void requestPidStorage(int operation);
+    void ingestPidStorage(const tt::PidStorageStatus &data);
+    void refreshPidStorage();
     void ingestParameters(const tt::ActualParameters &data);
     void captureAction(int operation);
     bool startCaptureExport(const QString &path);
@@ -76,7 +79,14 @@ private:
     QSerialPort m_serial;
     tt::Parser m_parser;
     QTimer m_uiTimer,m_demoTimer,m_txTimer;
-    QTimer m_captureTimer;
+    QTimer m_captureTimer,m_pidStoreTimer;
+    struct PidStoreState { tt::PidStorageStatus data; double received=-1; };
+    std::array<PidStoreState,3> m_pidStores;
+    bool m_pidStorePending=false,m_pidStoreUncertain=false;
+    quint32 m_pidStoreToken=0;
+    int m_pidStoreAxis=0,m_pidStoreOperation=0;
+    QLabel *m_pidStoreStatus,*m_pidStoreValues;
+    QPushButton *m_pidStoreQuery,*m_pidStoreSave;
     QSaveFile m_captureFile;
     bool m_exporting=false;
     int m_exportAxis=0,m_exportRetries=0;

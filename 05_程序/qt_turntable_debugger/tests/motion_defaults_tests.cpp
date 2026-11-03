@@ -13,6 +13,8 @@ extern "C" {
 #include "turntable_wire.h"
 #include "turntable_binary_app.h"
 #include "firmware_test_shim.h"
+#include "pid_flash_mock.h"
+#include "pid_store.h"
 }
 namespace {
 FPGA_IO_Enc_t encoder;
@@ -122,7 +124,7 @@ void FPGA_IO_DAC_WriteIsr(uint8_t channel,uint16_t code){if(channel!=0&&channel!
 class MotionDefaultsTests:public QObject {
     Q_OBJECT
 private slots:
-    void init(){
+    void init(){PIDFlashMock_Reset();
         fpgaReady=true;std::memset(&encoder,0,sizeof(encoder));std::memset(auxiliaryEncoders,0,sizeof(auxiliaryEncoders));
         encoder.online=1;encoder.status=11;for(auto &e:auxiliaryEncoders){e.online=1;e.status=11;}
         uartRx.clear();uartTx.clear();appTick=0;velocityMode=1;
@@ -130,6 +132,24 @@ private slots:
         std::memset(dacCodes,0,sizeof(dacCodes));std::memset(dacWrites,0,sizeof(dacWrites));
         VelCtrl_InitAxis(0);VelCtrl_SetShapeAxis(0,0);PosCtrl_InitAxis(0);VelCtrl_Init();PosCtrl_Init();Binary_Init();
     }
+
+    void pidStorageLoadsRealControllersWithoutEnable(){
+        const float pid[6]={.4f,.44f,0,6,0,16};QCOMPARE(PIDStore_SaveAxis(0,pid),int(PID_STORE_OK));
+        VelCtrl_Init();VelCtrl_InitAxis(0);PosCtrl_Init();PosCtrl_InitAxis(0);Binary_Init();
+        VelCtrl_Config_t c;VelCtrl_GetConfigAxis(0,&c);QCOMPARE(c.kp,.4f);QCOMPARE(c.ki,.44f);QCOMPARE(c.kd,0.f);
+        float posPid[3];PosCtrl_GetPidAxis(0,posPid);QCOMPARE(posPid[0],6.f);QCOMPARE(posPid[2],16.f);
+        VelCtrl_GetConfigAxis(2,&c);QCOMPARE(c.kp,.001f);QCOMPARE(c.ki,.02f); // Unsaved CH2 defaults retained.
+        for(uint8_t a:{uint8_t(0),uint8_t(2)}){QCOMPARE(axisStatus(a).enabled,uint8_t(0));VelCtrl_GetConfigAxis(a,&c);QCOMPARE(c.enable_pending,uint8_t(0));}
+        QCOMPARE(enablePin,GPIO_PIN_RESET);QCOMPARE(enablePin0,GPIO_PIN_RESET);
+    }
+    void pidStorageRejectsPendingEnable(){
+        std::array<tt::AxisCommand,3> axes;axes[0].opcode=0x64;receiveControl(axesControlFrame(axes));Binary_BeforeControlAxes();
+        VelCtrl_Config_t c;VelCtrl_GetConfigAxis(0,&c);QVERIFY(c.enable_pending);QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+        receiveControl(tt::buildPidStorage(1,1,123,0));Binary_BeforeControlAxes();Binary_AfterControlAxes();
+        tt::Parser parser;bool rejected=false;for(const auto &p:parser.feed(uartTx))if(p.kind==tt::Packet::Storage){QCOMPARE(p.storage.result,quint8(2));rejected=true;}
+        QVERIFY(rejected);appTick+=2;Binary_PersistenceTask();QCOMPARE(pid_mock_erases,0u);
+    }
+
     void ch0PositionReferenceStartsWithLimitedJerk(){
         setAxisAngle(0,0);PosCtrl_SetTargetPosAxis(0,10);VelCtrl_EnableAxis(0,1);
         tickAxis(0);tickAxis(0);PosCtrl_1msIsrAxis(0,1);

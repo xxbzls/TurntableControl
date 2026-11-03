@@ -1,5 +1,6 @@
 #include "turntable_binary_app.h"
 #include "turntable_wire.h"
+#include "pid_store.h"
 #if defined(TT_HOST_TEST)
 #include "firmware_test_shim.h"
 #else
@@ -52,6 +53,53 @@ static TT_CaptureSample capture_records[TT_CAPTURE_CAPACITY];
 static uint8_t parameter_pending,parameter_frame[TT_PARAM_SIZE],capture_frame[TT_CAPTURE_MAX_FRAME];
 static uint32_t last_parameter_tick;
 static uint8_t next_parameter_axis;
+static volatile uint8_t storage_busy,storage_job,storage_reply_pending;
+static uint32_t storage_requested_tick;
+static float storage_pid[6];
+static TT_StorageStatus storage_reply;
+static uint8_t storage_frame[TT_STORAGE_SIZE];
+static void storage_status(uint8_t result){
+    PIDStore_Status status;PIDStore_GetStatus(&status);storage_reply.result=result;
+    storage_reply.generation=status.generation;storage_reply.boot_generation=status.boot_generation;storage_reply.saved_mask=status.saved_mask;storage_reply.loaded_mask=status.loaded_mask;
+    storage_reply.health=status.health;storage_reply.slot=status.slot;storage_reply.hal_error=status.hal_error;storage_reply.bad_slots=status.bad_slots;storage_reply.busy=storage_busy;
+    storage_reply.revision=axis_state[storage_reply.axis].revision;
+    memset(storage_reply.pid,0,sizeof(storage_reply.pid));PIDStore_GetSavedAxis(storage_reply.axis,storage_reply.pid);
+}
+static int storage_outputs_disabled(void){
+    unsigned a;for(a=0;a<=2;a+=2){VelCtrl_Status_t v;VelCtrl_Config_t c;
+        VelCtrl_GetStatusAxis((uint8_t)a,&v);VelCtrl_GetConfigAxis((uint8_t)a,&c);
+        if(v.enabled||c.enable_pending||fabsf(v.vel_dps)>.1f||fabsf(v.out_v)>.0001f)return 0;
+    }return 1;
+}
+static void storage_request(const TT_Event *e){
+    unsigned a;VelCtrl_Config_t v;
+    if(e->axis!=1&&e->axis!=3){reject_all(1u);return;}a=e->axis-1u;
+    if(storage_busy||storage_reply_pending){reject_axis(a,11u);return;}
+    memset(&storage_reply,0,sizeof(storage_reply));storage_reply.axis=(uint8_t)a;storage_reply.operation=e->selector;storage_reply.token=e->storage_token;
+    if(e->selector>1u){reject_axis(a,2u);return;}
+    if(e->selector==0u){storage_status(0);storage_reply_pending=1;return;}
+    if(e->storage_revision!=axis_state[a].revision){storage_status(5);storage_reply_pending=1;return;}
+    if(!storage_outputs_disabled()||capture.state==1||capture.state==2||capture.download_pending){storage_status(2);storage_reply_pending=1;return;}
+    VelCtrl_GetConfigAxis((uint8_t)a,&v);storage_pid[0]=v.kp;storage_pid[1]=v.ki;storage_pid[2]=v.kd;PosCtrl_GetPidAxis((uint8_t)a,storage_pid+3);
+    storage_requested_tick=App_Timer1_GetTick();storage_busy=1;storage_job=1;
+    /* Never replay old regular work after the Flash maintenance window. */
+    queue_read=queue_write;
+}
+void Binary_PersistenceTask(void){
+    uint8_t bytes[USART_MAX_SEND_LEN];uint32_t mask;unsigned i;int rc;
+    if(storage_job!=1u||(uint32_t)(App_Timer1_GetTick()-storage_requested_tick)<2u)return;
+    storage_job=2;
+    rc=storage_outputs_disabled()?PIDStore_SaveAxis(storage_reply.axis,storage_pid):-1;
+    /* Discard partial/queued traffic received while servicing Flash. */
+    /* RX FIFO holds up to 20 x 500B; 64 x 300B drains its full capacity. */
+    for(i=0;i<64u&&Uart_rxData_get(UART_RS422_1,bytes,sizeof(bytes));++i){}
+    TT_ParserInit(&parser);
+    mask=__get_PRIMASK();__disable_irq();queue_read=queue_write;storage_job=0;storage_busy=0;
+    storage_status(rc==PID_STORE_OK?0u:rc==PID_STORE_UNCHANGED?1u:rc==PID_STORE_LAYOUT_ERROR?6u:rc==PID_STORE_INVALID?3u:rc<0?2u:4u);
+    if(storage_reply.result==4u)reject_axis(storage_reply.axis,14u);else if(storage_reply.result==6u)reject_axis(storage_reply.axis,15u);else axis_state[storage_reply.axis].last_error=0;
+    storage_reply_pending=1;__DMB();__set_PRIMASK(mask);
+}
+
 static void fill_parameters(unsigned a,TT_Parameters *p){
     VelCtrl_Config_t c;VelCtrl_Status_t v;PosCtrl_Status_t q;float pid[3];
     memset(p,0,sizeof(*p));VelCtrl_GetConfigAxis((uint8_t)a,&c);VelCtrl_GetStatusAxis((uint8_t)a,&v);
@@ -131,7 +179,9 @@ static int axis_stopped(const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc,ui
 }
 uint8_t Binary_VelocityMode(uint8_t a){return controlled(a)?axis_state[a].velocity_mode:1u;}
 void Binary_Init(void){
-    unsigned a;TT_ParserInit(&parser);queue_read=queue_write=urgent_stop_mask=0;
+    unsigned a;float boot_pid[6];TT_ParserInit(&parser);queue_read=queue_write=urgent_stop_mask=0;
+    storage_busy=storage_job=storage_reply_pending=0;memset(&storage_reply,0,sizeof(storage_reply));PIDStore_Init();
+    for(a=0;a<=2;a+=2)if(PIDStore_LoadAxis((uint8_t)a,boot_pid)){VelCtrl_SetPidAxis((uint8_t)a,boot_pid[0],boot_pid[1],boot_pid[2]);PosCtrl_SetPidPAxis((uint8_t)a,boot_pid[3],boot_pid[4],boot_pid[5]);}
     memset(axis_state,0,sizeof(axis_state));memset(&capture,0,sizeof(capture));
     parameter_pending=5;last_parameter_tick=0;next_parameter_axis=0;
     for(a=0;a<3;++a){axis_state[a].motion_mode=9;axis_state[a].velocity_mode=1;axis_state[a].last_error=FPGA_IO_Ready()?0u:8u;}
@@ -145,7 +195,7 @@ void Binary_Init(void){
 static void cancel_queued_axis(unsigned a){
     uint8_t i;for(i=queue_read;i!=queue_write;i=(uint8_t)((i+1u)%COMMAND_QUEUE_SIZE)){
         if(queue[i].kind==0)queue[i].command[a].opcode=0;
-        else if((queue[i].kind==0xd1||queue[i].kind==0xc6||queue[i].kind==0xd3)&&queue[i].axis==a+1u){
+        else if((queue[i].kind==0xd1||queue[i].kind==0xc6||queue[i].kind==0xd3||queue[i].kind==0xd6)&&queue[i].axis==a+1u){
             memset(&queue[i],0,sizeof(queue[i]));
         }
     }
@@ -230,6 +280,8 @@ void Binary_BeforeControlAxes(void){
     if(queue_read==queue_write)return;
     e=queue[queue_read];queue_read=(uint8_t)((queue_read+1u)%COMMAND_QUEUE_SIZE);
     if(e.kind==0xd4){if(e.selector){reject_all(2u);return;}if(e.axis!=1&&e.axis!=3){reject_all(1u);return;}parameter_pending|=(uint8_t)(1u<<(e.axis-1u));return;}
+    if(e.kind==0xd6){storage_request(&e);return;}
+    if(storage_busy){reject_all(11u);return;}
     if(e.kind==0xd5){capture_command(&e);return;}
     if(e.kind==0xc1){reject_all(6u);return;}
     /* Two debug streams share 115200 with 100Hz base feedback. */
@@ -290,6 +342,7 @@ static void after_control(int legacy_debug){
     capture_sample(now,vc);
     history_index=(uint16_t)((history_index+1u)%1000u);
     if(Uart_tx_busy(UART_RS422_1))return;
+    if(storage_reply_pending){TT_EncodeStorage(storage_frame,&storage_reply);Uart_send(UART_RS422_1,storage_frame,TT_STORAGE_SIZE);storage_reply_pending=0;return;}
     if(now-last_feedback_tick>=10u){TT_EncodeFeedback(feedback_frame,&feedback);Uart_send(UART_RS422_1,feedback_frame,sizeof(feedback_frame));last_feedback_tick+=10u;if(now-last_feedback_tick>100)last_feedback_tick=now;return;}
     if(capture.download_pending){
         if(!capture_outputs_disabled()){capture.download_pending=0;reject_axis(capture.axis,11u);parameter_pending|=(uint8_t)(1u<<capture.axis);return;}

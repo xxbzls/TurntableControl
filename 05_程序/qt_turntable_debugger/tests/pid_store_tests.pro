@@ -1,0 +1,10 @@
+QT += core testlib
+QT -= gui
+CONFIG += console testcase c++14
+TEMPLATE = app
+TARGET = pid_store_tests
+isEmpty(FIRMWARE): FIRMWARE = $$PWD/../../转台程序20261028/H743_baseApp/Core/App
+DEFINES += TT_HOST_TEST
+INCLUDEPATH += . $$FIRMWARE/function
+SOURCES += pid_store_tests.cpp pid_flash_mock.c $$FIRMWARE/function/pid_store.c
+HEADERS += pid_flash_mock.h $$FIRMWARE/function/pid_store.h

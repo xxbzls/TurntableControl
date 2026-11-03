@@ -17,6 +17,8 @@
 class GuiTests:public QObject {
     Q_OBJECT
 private slots:
+    void pidStorageCapabilityAndAxisIsolation();
+    void pidStorageTimeoutAndSafety();
     void dashboardSeparatesMotionAndTuning();
     void dashboardReadbackIsActualAndStaleAware();
     void dashboardVelocityStatisticsExcludeRamps();
@@ -459,5 +461,28 @@ void GuiTests::prioritySafetyPreservesPendingFrameBoundaries(){
     QVERIFY(w.queueTx(urgent,QStringLiteral("CH0停车"),true));QCOMPARE(w.m_queue.size(),2);QCOMPARE(w.m_queue.head().bytes,urgent);QCOMPARE(w.m_queue.at(1).bytes,pending);
     QVERIFY(!w.m_waiting);QVERIFY(w.m_pending.bytes.isEmpty());QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));
 }
+
+void GuiTests::pidStorageCapabilityAndAxisIsolation(){
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();QVERIFY(!w.m_pidStoreSave->isEnabled());
+    tt::ActualParameters a;a.axis=0;a.value[0]=.001;a.value[1]=.02;w.ingestParameters(a);a.axis=2;w.ingestParameters(a);
+    tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=9;w.ingest(t);
+    w.m_pidStorePending=true;w.m_pidStoreAxis=0;w.m_pidStoreOperation=0;w.m_pidStoreToken=7;
+    tt::PidStorageStatus d;d.token=8;d.axis=0;d.savedMask=1;d.pid[0]=.4;w.ingestPidStorage(d);QVERIFY(w.m_pidStorePending);QVERIFY(!w.m_pidStoreSave->isEnabled());
+    d.token=7;d.axis=2;w.ingestPidStorage(d);QVERIFY(w.m_pidStorePending);
+    d.axis=0;w.ingestPidStorage(d);QVERIFY(!w.m_pidStorePending);w.refreshPidStorage();QVERIFY(w.m_pidStoreSave->isEnabled());QVERIFY(w.m_pidStoreValues->text().contains("0.400000"));
+    QCOMPARE(w.m_p->value(),.001);w.m_axis->setCurrentIndex(2);QVERIFY(!w.m_pidStoreSave->isEnabled());QVERIFY(w.m_pidStoreValues->text().isEmpty());
+    w.m_axis->setCurrentIndex(0);a.enabled=1;w.ingestParameters(a);w.refreshPidStorage();QVERIFY(!w.m_pidStoreSave->isEnabled());
+    w.m_log->clear();w.requestPidStorage(1);QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("两轴")));QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::pidStorageTimeoutAndSafety(){
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();w.m_pidStorePending=true;w.m_pidStoreOperation=1;w.m_pidStoreAxis=0;w.m_pidStoreToken=9;
+    QMetaObject::invokeMethod(&w.m_pidStoreTimer,"timeout",Qt::DirectConnection);QVERIFY(w.m_pidStoreUncertain);QVERIFY(!w.m_pidStorePending);
+    w.m_log->clear();w.sendBinaryAction(0x64,0,0,"enable");QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("暂不发送")));
+    w.m_log->clear();w.sendBinaryAction(0x62,0,0,"stop");QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("预览TX")));
+    tt::PidStorageStatus d;d.token=9;d.axis=0;d.operation=1;d.result=0;d.loadedMask=1;d.savedMask=1;d.generation=2;
+    w.ingestPidStorage(d);QVERIFY(!w.m_pidStoreUncertain);QVERIFY(w.m_pidStoreStatus->text().contains(QStringLiteral("从Flash加载")));
+    w.m_pidStorePending=true;w.m_pidStoreOperation=1;w.disconnectSerial();QVERIFY(w.m_pidStoreUncertain);QVERIFY(!w.m_pidStorePending);QVERIFY(!w.m_pidStoreTimer.isActive());
+}
+
 QTEST_MAIN(GuiTests)
 #include "gui_tests.moc"

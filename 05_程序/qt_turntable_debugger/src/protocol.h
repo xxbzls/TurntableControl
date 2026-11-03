@@ -45,6 +45,11 @@ struct ActualParameters {
     quint16 captureCount=0,capacity=0,sampleHz=0;
     std::array<double,14> value{};
 };
+struct PidStorageStatus {
+    quint8 axis=0,result=0,savedMask=0,loadedMask=0,busy=0,health=0,slot=255,operation=0,badSlots=0;
+    quint32 token=0,generation=0,bootGeneration=0,halError=0,revision=0;
+    std::array<double,6> pid{};
+};
 struct CaptureSample {
     quint32 tick=0,rawPosition=0;
     quint16 sequence=0,flags=0;
@@ -59,8 +64,9 @@ struct CaptureChunk {
     QVector<CaptureSample> samples;
 };
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage } kind = Text;
     ActualParameters actual;
+    PidStorageStatus storage;
     CaptureChunk capture;
     Telemetry telemetry;
     DebugData debug;
@@ -99,6 +105,7 @@ QByteArray buildFinePid(int axis,bool positionLoop,double p,double i,double d,QS
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error);
 QByteArray buildDebugSwitch(bool enabled,int rate);
 QByteArray buildParameterQuery(int axis);
+QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expectedRevision=0);
 QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=1);
 QString statusText(quint8 status);
 double wrap180(double angle);

@@ -43,7 +43,7 @@ QPushButton *button(const QString &text,QLayout *layout=nullptr) {
 const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中框 / CH1"),QStringLiteral("横滚 / CH2")};
 }
 MainWindow::MainWindow(QWidget *parent):QMainWindow(parent) {
-    setWindowTitle(QStringLiteral("转台调试台 · 20261103 清晰调试版"));resize(1560,1080);
+    setWindowTitle(QStringLiteral("转台调试台 · 20261103 PID保存配套版"));resize(1560,1080);
     m_axes[2].rateShape=0;m_clock.start();m_localTargets.fill(NaN);m_samples.reserve(65000);buildUi();refreshPorts();changeProfile();
     m_uiTimer.setInterval(33);connect(&m_uiTimer,&QTimer::timeout,this,&MainWindow::updateUi);m_uiTimer.start();
     m_demoTimer.setInterval(10);connect(&m_demoTimer,&QTimer::timeout,this,&MainWindow::demoTick);
@@ -53,6 +53,11 @@ MainWindow::MainWindow(QWidget *parent):QMainWindow(parent) {
         else log(QStringLiteral("应答超时：%1；状态未确认，取消后续队列，不自动重发。").arg(m_pending.description));
         m_queue.clear();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;
     });
+    m_pidStoreTimer.setSingleShot(true);m_pidStoreTimer.setInterval(10000);
+    connect(&m_pidStoreTimer,&QTimer::timeout,this,[this]{
+        if(!m_pidStorePending)return;m_pidStorePending=false;
+        if(m_pidStoreOperation==1)m_pidStoreUncertain=true;
+        log(QStringLiteral("PID Flash应答超时；不自动重发保存。请读取保存状态确认，旧固件可能不支持D6。"));refreshPidStorage();});
     m_captureTimer.setSingleShot(true);m_captureTimer.setInterval(1500);
     connect(&m_captureTimer,&QTimer::timeout,this,[this]{
         if(!m_exporting)return;
@@ -218,7 +223,7 @@ QWidget *MainWindow::buildControlTab() {
 }
 QWidget *MainWindow::buildTuningTab(){
     auto *w=new QWidget;w->setObjectName("tuningPage");auto *layout=new QVBoxLayout(w);
-    auto *help=new QLabel(QStringLiteral("先读取实际参数 → 复制到输入框 → 每次小步修改一个参数 → 发送 → 核对回读与曲线。参数只在RAM中生效。"));help->setWordWrap(true);layout->addWidget(help);
+    auto *help=new QLabel(QStringLiteral("先读取实际参数 → 复制到输入框 → 每次小步修改一个参数 → 发送 → 核对回读与曲线。发送只改RAM；下方可明确保存到Flash。"));help->setWordWrap(true);layout->addWidget(help);
     auto *pid=new QGroupBox(QStringLiteral("PID待发送值"));auto *pidForm=new QFormLayout(pid);layout->addWidget(pid);
     m_pidLoop=new QComboBox;m_pidLoop->addItems({QStringLiteral("速度环"),QStringLiteral("位置环")});pidForm->addRow(QStringLiteral("控制环"),m_pidLoop);
     m_p=number(0,10000,.001);m_i=number(0,10000,.02);m_d=number(0,10000,0);pidForm->addRow("P",m_p);pidForm->addRow("I",m_i);pidForm->addRow("D",m_d);
@@ -239,6 +244,13 @@ QWidget *MainWindow::buildTuningTab(){
         const int base=m_pidLoop->currentIndex()==0?0:3;m_p->setValue(a.actual.value[base]);m_i->setValue(a.actual.value[base+1]);m_d->setValue(a.actual.value[base+2]);refreshRateTest();});
     m_pidPendingStatus=new QLabel;m_pidPendingStatus->setObjectName("pendingPidStatus");m_pidPendingStatus->setWordWrap(true);layout->addWidget(m_pidPendingStatus);
     for(auto *value:{m_p,m_i,m_d})connect(value,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this]{if(m_dashboard)refreshRateTest();});
+    auto *store=new QGroupBox(QStringLiteral("上电PID（主板Flash）"));auto *storeLayout=new QVBoxLayout(store);storeLayout->setContentsMargins(7,6,7,6);
+    m_pidStoreStatus=new QLabel(QStringLiteral("尚未读取保存状态；在线发送PID只修改RAM。"));m_pidStoreStatus->setObjectName("pidStoreStatus");m_pidStoreStatus->setWordWrap(true);storeLayout->addWidget(m_pidStoreStatus);
+    m_pidStoreValues=new QLabel;m_pidStoreValues->setObjectName("pidStoreValues");m_pidStoreValues->setWordWrap(true);storeLayout->addWidget(m_pidStoreValues);
+    auto *storeButtons=new QHBoxLayout;storeLayout->addLayout(storeButtons);m_pidStoreQuery=button(QStringLiteral("读取Flash状态"),storeButtons);m_pidStoreQuery->setObjectName("queryPidStorage");
+    m_pidStoreSave=button(QStringLiteral("保存当前轴两环PID"),storeButtons);m_pidStoreSave->setObjectName("savePidStorage");m_pidStoreSave->setEnabled(false);
+    connect(m_pidStoreQuery,&QPushButton::clicked,this,[this]{requestPidStorage(0);});connect(m_pidStoreSave,&QPushButton::clicked,this,[this]{requestPidStorage(1);});
+    auto *storeNote=new QLabel(QStringLiteral("先发送PID并核对回读，再保存主板实际值。仅保存当前轴的两套PID；要求两轴退出闭环并停稳，不会自动撤使能。"));storeNote->setWordWrap(true);storeLayout->addWidget(storeNote);layout->addWidget(store);
     layout->addWidget(buildExtensionTab());layout->insertWidget(1,m_extensions);layout->addStretch();return w;
 }
 QWidget *MainWindow::buildExtensionTab() {
@@ -323,7 +335,7 @@ void MainWindow::changeProfile(){
     resetSession();updatePreview();
 }
 void MainWindow::resetSession(){finishCaptureExport(QStringLiteral("会话重置，取消采样导出。"));m_parser.reset(profile());m_samples.clear();m_haveFeedback=false;m_lastFeedback=-1;m_feedbackGeneration=0;m_localTargets.fill(NaN);m_clock.restart();m_lastFrameCount=0;m_lastRateTime=0;m_frameRate=0;m_txBytes=0;m_dirty=true;
-    m_details->clear();
+    m_details->clear();m_pidStoreTimer.stop();if(m_pidStorePending&&m_pidStoreOperation==1)m_pidStoreUncertain=true;m_pidStorePending=false;for(auto &store:m_pidStores)store.received=-1;
     for(auto &axis:m_axes){axis.debugSamples.clear();axis.lastDebug=-1;axis.debugLatest={};axis.requiredFeedbackGeneration=0;axis.lastActual=-1;axis.actual={};}
     m_dashboard->reset();refreshDebugView();
     for(int r=0;r<3;++r)for(int c=0;c<6;++c){m_feedback->item(r,c)->setText(QStringLiteral("—"));m_feedback->item(r,c)->setToolTip(QString());}}
@@ -355,7 +367,7 @@ void MainWindow::connectSerial(){
     resetSession();m_baud->setEnabled(false);m_port->setEnabled(false);m_open->setText(QStringLiteral("断开连接"));
     log(QStringLiteral("已连接 %1 @ %2，未自动发送任何控制指令。").arg(m_serial.portName()).arg(m_serial.baudRate()));
 }
-void MainWindow::disconnectSerial(){finishCaptureExport(QStringLiteral("连接关闭，取消采样导出。"));m_txTimer.stop();m_queue.clear();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;m_demoTimer.stop();m_demo=false;m_serial.close();stopRecording();
+void MainWindow::disconnectSerial(){m_pidStoreTimer.stop();if(m_pidStorePending&&m_pidStoreOperation==1)m_pidStoreUncertain=true;m_pidStorePending=false;finishCaptureExport(QStringLiteral("连接关闭，取消采样导出。"));m_txTimer.stop();m_queue.clear();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;m_demoTimer.stop();m_demo=false;m_serial.close();stopRecording();
     m_sessionLocked=false;setContractControlsEnabled(true);m_baud->setEnabled(true);m_port->setEnabled(true);m_open->setText(QStringLiteral("连接串口"));
     m_haveFeedback=false;m_dirty=true;log(QStringLiteral("连接已关闭；未自动发送停车指令。设备是否停车需由实际反馈或硬件确认。"));}
 void MainWindow::startDemo(){
@@ -386,6 +398,7 @@ void MainWindow::receive(const QByteArray &bytes){
         if(p.kind==tt::Packet::Feedback)ingest(p.telemetry);
         else if(p.kind==tt::Packet::Debug)ingestDebug(p.debug);
         else if(p.kind==tt::Packet::Actual)ingestParameters(p.actual);
+        else if(p.kind==tt::Packet::Storage)ingestPidStorage(p.storage);
         else if(p.kind==tt::Packet::Capture)ingestCapture(p.capture);
         else if(p.kind==tt::Packet::Parameters)log(QStringLiteral("RX 参数回读 0x%1（字段映射待确认） %2").arg(p.parameterId,2,16,QChar('0')).arg(QString::fromLatin1(p.raw.toHex(' '))));
         else handleText(p.text);
@@ -438,7 +451,7 @@ void MainWindow::refreshDebugView(){
     for(int n=0;n<3;++n){m_debugPlots[n]->setSamples(&s.debugSamples);m_debugPlots[n]->setTitle(axis+" "+titles[n]);}
     if(s.lastDebug<0)m_debugLabel->setText(axis+QStringLiteral(" · 等待本轴D0调试反馈"));
     else{
-        const QStringList errors={QStringLiteral("无"),QStringLiteral("轴未实现"),QStringLiteral("参数非法"),QStringLiteral("指令未实现"),QStringLiteral("未使能/编码器无有效反馈"),QStringLiteral("队列满"),QStringLiteral("运行期编码器配置不支持"),QStringLiteral("位置运动中拒绝换指令"),QStringLiteral("初始化未就绪"),QStringLiteral("切换模式前需停车"),QStringLiteral("CH0输出接线未确认"),QStringLiteral("采样忙/需退出闭环"),QStringLiteral("采样中参数锁定"),QStringLiteral("采样ID/轴不匹配")};
+        const QStringList errors={QStringLiteral("无"),QStringLiteral("轴未实现"),QStringLiteral("参数非法"),QStringLiteral("指令未实现"),QStringLiteral("未使能/编码器无有效反馈"),QStringLiteral("队列满"),QStringLiteral("运行期编码器配置不支持"),QStringLiteral("位置运动中拒绝换指令"),QStringLiteral("初始化未就绪"),QStringLiteral("切换模式前需停车"),QStringLiteral("CH0输出接线未确认"),QStringLiteral("采样忙/需退出闭环"),QStringLiteral("采样中参数锁定"),QStringLiteral("采样ID/轴不匹配"),QStringLiteral("PID Flash写入失败"),QStringLiteral("PID Flash分区/芯片不支持")};
         m_debugLabel->setText(QStringLiteral("%1 | 设备tick=%2ms | 调试序号=%3 | zone=%4（0串级/1微步）| busy=%5 | 到位=%6 | 使能=%7 | 看门狗=%8\n采样序号=%9 | 编码器状态=0x%10 | 错误帧=%11 | 最近拒绝原因=%12 | 拒绝计数低字节=%13")
             .arg(axis).arg(d.tick).arg(d.sequence).arg(d.zone).arg(d.busy).arg(d.inPosition).arg(d.enabled).arg(d.watchdog).arg(d.sampleSequence)
             .arg(d.encoderStatus,4,16,QChar('0')).arg(d.encoderErrors).arg(d.lastError<errors.size()?errors[d.lastError]:QString::number(d.lastError)).arg(d.rejectedLowByte));
@@ -487,12 +500,14 @@ void MainWindow::updateUi(){
     }
     const auto &axisState=m_axes[m_selectedAxis];
     if(axisState.lastDebug>=0 && now-axisState.lastDebug>.5)m_debugLabel->setText(axisNames[m_selectedAxis]+QStringLiteral(" · D0调试反馈已超时，最后数据仅供历史查看。"));
-    refreshPlanningReadback();refreshRateTest();m_dashboard->refresh(now,m_demo||m_serial.isOpen(),m_demo);
+    refreshPlanningReadback();refreshRateTest();refreshPidStorage();m_dashboard->refresh(now,m_demo||m_serial.isOpen(),m_demo);
     if(m_dirty && !m_pause->isChecked()){for(auto *p:m_plots)p->update();for(auto *p:m_debugPlots)p->update();m_dirty=false;}
 }
 void MainWindow::log(const QString &s){m_log->appendPlainText(QDateTime::currentDateTime().toString("HH:mm:ss.zzz")+"  "+s);}
 bool MainWindow::send(const QByteArray &b,const QString &description,bool priority){
     if(b.isEmpty())return false;
+    const bool storageQuery=b.size()==20&&quint8(b[2])==0xd6&&b[7]==0;
+    if((m_pidStoreUncertain||(m_pidStorePending&&m_pidStoreOperation==1))&&!priority&&!storageQuery){log(QStringLiteral("PID Flash保存进行中或结果未确认；先读取Flash状态，暂不发送运动或参数设置。"));return false;}
     std::array<bool,3> needsFeedback{{false,false,false}};
     if(profile()==tt::Profile::Document){
         QString error;if(!binaryReady(false,&error)){log(error);return false;}
@@ -731,7 +746,9 @@ QWidget *MainWindow::buildRateTestTab(){
     l->addStretch();return w;
 }
 void MainWindow::ingestParameters(const tt::ActualParameters &d){
-    if(d.axis!=0&&d.axis!=2)return;m_axes[d.axis].actual=d;m_axes[d.axis].lastActual=m_clock.nsecsElapsed()/1e9;m_dashboard->ingestParameters(d,m_axes[d.axis].lastActual);refreshRateTest();
+    if(d.axis!=0&&d.axis!=2)return;
+    if(m_axes[d.axis].lastActual>=0&&quint32(d.tick-m_axes[d.axis].actual.tick)>0x80000000u)for(auto &store:m_pidStores)store.received=-1;
+    m_axes[d.axis].actual=d;m_axes[d.axis].lastActual=m_clock.nsecsElapsed()/1e9;m_dashboard->ingestParameters(d,m_axes[d.axis].lastActual);refreshRateTest();
 }
 void MainWindow::refreshRateTest(){
     const auto &s=m_axes[m_selectedAxis];const auto &d=s.actual;
@@ -753,6 +770,56 @@ void MainWindow::refreshRateTest(){
     else if(s.lastActual<0)m_captureStatus->setText(QStringLiteral("采样状态：等待D4回读"));
     else {const QStringList states={QStringLiteral("空闲"),QStringLiteral("环形采样/等待触发"),QStringLiteral("触发后采样"),QStringLiteral("已冻结")};
         m_captureStatus->setText(QStringLiteral("共享采样缓冲：%1 · CH%2 · ID %3 · %4/2048 点%5").arg(states.value(d.captureState)).arg(d.captureAxis==255?QStringLiteral("—"):QString::number(d.captureAxis)).arg(d.captureId).arg(d.captureCount).arg(fresh?QString():QStringLiteral("（历史状态）")));}
+}
+void MainWindow::requestPidStorage(int operation){
+    if(profile()!=tt::Profile::Document||m_pidStorePending){log(QStringLiteral("PID Flash需要配套二进制固件，且一次只处理一条保存/查询请求。"));return;}
+    const double now=m_clock.nsecsElapsed()/1e9;const auto &axis=m_axes[m_selectedAxis];
+    if(operation==1){
+        if(m_pidStoreUncertain){log(QStringLiteral("请先查询Flash状态，确认上次保存结果。"));return;}
+        if(m_pidStores[m_selectedAxis].received<0){log(QStringLiteral("请先读取Flash状态，确认主板支持PID保存。"));return;}
+        if(m_exporting||axis.lastActual<0||now-axis.lastActual>2||!m_haveFeedback||now-m_lastFeedback>.5){log(QStringLiteral("保存需要新鲜PID/状态回读，且不能正在采样导出。"));return;}
+        for(int a:{0,2})if(m_axes[a].lastActual<0||now-m_axes[a].lastActual>2||m_axes[a].actual.enabled||(m_latest.status[a]&32)){
+            log(QStringLiteral("保存PID要求两轴均退出闭环；不会自动撤销任何轴使能。"));return;}
+        const int base=m_pidLoop->currentIndex()==0?0:3;
+        if(std::abs(m_p->value()-axis.actual.value[base])>1.e-6||std::abs(m_i->value()-axis.actual.value[base+1])>1.e-6||std::abs(m_d->value()-axis.actual.value[base+2])>1.e-6){log(QStringLiteral("输入与实际回读不同。请先发送并确认，或复制实际值后再保存。"));return;}
+    }
+    const quint32 token=++m_pidStoreToken;const auto bytes=tt::buildPidStorage(m_selectedAxis+1,operation,token,operation?axis.actual.revision:0);
+    if(send(bytes,axisNames[m_selectedAxis]+(operation?QStringLiteral(" 保存主板实际两环PID到Flash"):QStringLiteral(" 查询PID Flash状态")))){
+        m_pidStorePending=true;m_pidStoreAxis=m_selectedAxis;m_pidStoreOperation=operation;m_pidStoreTimer.start();refreshPidStorage();}
+}
+void MainWindow::ingestPidStorage(const tt::PidStorageStatus &d){
+    if(d.token!=m_pidStoreToken||d.axis!=m_pidStoreAxis||d.operation!=m_pidStoreOperation||(!m_pidStorePending&&!m_pidStoreUncertain)){
+        log(QStringLiteral("忽略不匹配的PID Flash应答，未据此确认保存。"));return;}
+    m_pidStoreTimer.stop();m_pidStorePending=false;m_pidStores[d.axis].data=d;m_pidStores[d.axis].received=m_clock.nsecsElapsed()/1e9;
+    if(d.result<=1&&!d.busy)m_pidStoreUncertain=false;
+    const QStringList results={QStringLiteral("完成"),QStringLiteral("参数相同，未重复擦写"),QStringLiteral("拒绝：两轴需退出闭环、停稳且结束采样"),QStringLiteral("拒绝：参数非法"),QStringLiteral("失败：Flash写入/校验错误，保留旧有效记录"),QStringLiteral("拒绝：参数版本已变化，请重新回读"),QStringLiteral("失败：Flash分区或芯片配置不支持")};
+    log(axisNames[d.axis]+QStringLiteral(" PID Flash：%1；保存版本 %2，token %3").arg(results.value(d.result)).arg(d.generation).arg(d.token));refreshPidStorage();
+}
+void MainWindow::refreshPidStorage(){
+    const auto &state=m_pidStores[m_selectedAxis];const auto &d=state.data;
+    m_pidStoreQuery->setEnabled(!m_pidStorePending&&profile()==tt::Profile::Document);
+    bool canSave=state.received>=0&&!m_pidStorePending&&!m_pidStoreUncertain&&!m_exporting&&(m_demo||m_serial.isOpen())&&profile()==tt::Profile::Document;
+    const double now=m_clock.nsecsElapsed()/1e9;
+    for(int a:{0,2})canSave=canSave&&m_axes[a].lastActual>=0&&now-m_axes[a].lastActual<=2&&!m_axes[a].actual.enabled;
+    canSave=canSave&&m_haveFeedback&&now-m_lastFeedback<=.5&&!(m_latest.status[0]&32)&&!(m_latest.status[2]&32)&&d.health!=4;
+    m_pidStoreSave->setEnabled(canSave);
+    if(m_pidStorePending){m_pidStoreStatus->setText(QStringLiteral("正在%1 CH%2 PID Flash%3").arg(m_pidStoreOperation?QStringLiteral("保存"):QStringLiteral("查询")).arg(m_pidStoreAxis).arg(m_pidStoreOperation?QStringLiteral("；暂不允许运动或调参"):QString()));}
+    else if(m_pidStoreUncertain)m_pidStoreStatus->setText(QStringLiteral("保存结果未确认；请读取Flash状态，不要重复点击保存。"));
+    else if(state.received<0)m_pidStoreStatus->setText(QStringLiteral("尚未读取Flash状态；旧固件可能不支持D6。在线PID仍可用，但不自动保存。"));
+    else{
+        const QStringList health={QStringLiteral("记录有效"),QStringLiteral("无保存记录"),QStringLiteral("记录无效，启动用默认值"),QStringLiteral("读取异常，已检查备用记录"),QStringLiteral("不支持当前Flash配置")};
+        m_pidStoreStatus->setText(QStringLiteral("CH%1 本次启动：%2；Flash：%3；保存版本%4 / 启动版本%5%6")
+            .arg(m_selectedAxis).arg(d.loadedMask&(1u<<m_selectedAxis)?QStringLiteral("从Flash加载PID"):QStringLiteral("源码默认PID"))
+            .arg(health.value(d.health)).arg(d.generation).arg(d.bootGeneration).arg((m_demo||m_serial.isOpen())?QString():QStringLiteral("（历史状态）")));
+    }
+    if(state.received>=0&&d.result>=2&&!m_pidStorePending&&!m_pidStoreUncertain){
+        const QStringList reasons={QStringLiteral("两轴需退出闭环、停稳并结束采样"),QStringLiteral("参数非法"),QStringLiteral("Flash写入/校验失败，保留旧记录"),QStringLiteral("RAM参数版本变化，请重新回读"),QStringLiteral("Flash分区或芯片配置不支持")};
+        m_pidStoreStatus->setText(reasons.value(d.result-2)+QStringLiteral("；")+m_pidStoreStatus->text());
+    }
+    m_pidStoreStatus->setStyleSheet(m_pidStoreUncertain?"color:#b54728":"color:#47617a");
+    if(state.received>=0&&(d.savedMask&(1u<<m_selectedAxis)))m_pidStoreValues->setText(QStringLiteral("Flash速度PID：%1 / %2 / %3\nFlash位置PID：%4 / %5（I预留）/ %6")
+        .arg(display(d.pid[0])).arg(display(d.pid[1])).arg(display(d.pid[2])).arg(display(d.pid[3])).arg(display(d.pid[4])).arg(display(d.pid[5])));
+    else m_pidStoreValues->clear();
 }
 void MainWindow::captureAction(int op){
     const auto &s=m_axes[m_selectedAxis];const auto &d=s.actual;

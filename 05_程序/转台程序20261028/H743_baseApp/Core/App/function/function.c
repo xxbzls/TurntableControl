@@ -505,6 +505,7 @@ void Function_Task(void)
 {
 #if TT_BINARY_PROTOCOL
     Binary_Task();
+    Binary_PersistenceTask();
 #else
     static uint32_t enc_report_timer = 0;
 

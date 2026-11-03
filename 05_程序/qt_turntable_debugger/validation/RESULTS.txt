@@ -316,3 +316,15 @@ CMake+Ninja同源构建成功，CTest六组6/6通过（dual-axis-cmake.log）；
 打包EXE在PATH仅含Windows系统目录时--smoke-test离线启动并退出0。
 已目视检查dual-axis-smoke.png及.debug.png：默认CH0，CH0/CH2分区、当前轴停车/全部停车、CH0规划及曲线标签正确。
 全程不打开真实串口、不烧录、不驱动硬件。
+
+2026-11-03 PID Flash persistence paired release (not flashed):
+Seven test groups: protocol22 + GUI39 + firmware35 + motion65 + FPGA9 + transport14 + PID-store14 =198 passed,0 failed.
+Storage core and integration tests simulate Flash failures/ECC unreadable slots; no actual Flash erase/program/power-cut was performed.
+Keil rebuild:0 errors,0 warnings; Code58204 RO1144 RW1240 ZI204344.
+Custom scatter reserves Bank2 sectors6/7 (0x081C0000,0x081E0000). Intel HEX checksums and all data ranges verified below reserved area.
+Online C6/D3 PID remains RAM-only. Explicit D6 save requires both axes disabled/stationary and no active capture/export; startup loads valid saved PID, else defaults. No automatic enable.
+This package inherits unflashed experimental CH0 position S-reference changes from local development branch. CH2 position algorithm unchanged. No COM4 access, no board flash or physical motion test in this change.
+Full chip erase in debugger can wipe saved PID. Real H743 ECC/power-loss/timing must still be validated.
+Final package: dist-pid-flash-20261103; packaged EXE/HEX match build byte-for-byte. Offline smoke with Windows-system-only PATH exit0, tuning Flash section visually checked; no serial port opened.
+953C342E077DD53D66589C6CE463FCACBA5A45FD792A948F79682A7F71D17AB0  TurntableDebugger.exe
+D71AA9718DCAF6DD6497AE7FBA05336B2B438FC9B32434A996F5136C13B7757D  firmware/H743_baseApp.hex

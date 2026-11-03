@@ -32,6 +32,7 @@ if ($RunTests) {
     # Qt5.9 qmake在中文文件名的跨工程路径上有编码限制；junction不复制、不修改源码。
     if (!(Test-Path -LiteralPath $link)) { New-Item -ItemType Junction -Path $link -Target $fwPath | Out-Null }
     Build-Project 'build-firmware-tests' '../tests/firmware_tests.pro' @('FIRMWARE=../build-firmware-tests/firmware-source')
+    Build-Project 'build-pid-store-tests' '../tests/pid_store_tests.pro' @('FIRMWARE=../build-firmware-tests/firmware-source')
     Build-Project 'build-motion-tests' '../tests/motion_defaults_tests.pro' @('FIRMWARE=../build-firmware-tests/firmware-source')
     Build-Project 'build-fpga-tests' '../tests/fpga_safety_tests.pro' @('FIRMWARE=../build-firmware-tests/firmware-source')
     $corePath = (Resolve-Path (Join-Path $fwPath '..')).Path
@@ -41,7 +42,7 @@ if ($RunTests) {
     if (!(Test-Path -LiteralPath $coreLink)) { New-Item -ItemType Junction -Path $coreLink -Target $corePath | Out-Null }
     Build-Project 'build-transport-tests' '../tests/transport_tests.pro' @('FIRMWARE_CORE=../build-transport-tests/firmware-core')
     $env:QT_QPA_PLATFORM = 'windows'
-    foreach ($test in @('build-tests/release/protocol_tests.exe','build-gui-tests/release/gui_tests.exe','build-firmware-tests/release/firmware_tests.exe','build-motion-tests/release/motion_defaults_tests.exe','build-fpga-tests/release/fpga_safety_tests.exe','build-transport-tests/release/transport_tests.exe')) {
+    foreach ($test in @('build-tests/release/protocol_tests.exe','build-gui-tests/release/gui_tests.exe','build-firmware-tests/release/firmware_tests.exe','build-motion-tests/release/motion_defaults_tests.exe','build-fpga-tests/release/fpga_safety_tests.exe','build-transport-tests/release/transport_tests.exe','build-pid-store-tests/release/pid_store_tests.exe')) {
         & (Join-Path $projectRoot $test) '-txt'
         if ($LASTEXITCODE -ne 0) { throw "Tests failed: $test" }
     }
@@ -58,7 +59,7 @@ if ($Package) {
     Copy-Item -LiteralPath (Join-Path $projectRoot 'qt.conf') -Destination (Join-Path $dist 'qt.conf')
     $taskGuide = if ($SkipFirmware) { '20261103_调试界面使用说明.md' } else { 'README.md' }
     Copy-Item -LiteralPath (Join-Path $projectRoot $taskGuide) -Destination (Join-Path $dist '使用说明.md')
-    foreach ($guide in @('20261102_速率测试步骤.md','D4_D5_诊断扩展.md','20261103_调试界面使用说明.md')) {
+    foreach ($guide in @('20261102_速率测试步骤.md','D4_D5_诊断扩展.md','D6_PID掉电保存扩展.md','20261103_调试界面使用说明.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $guide) -Destination (Join-Path $dist $guide)
     }
     $hex = Join-Path $projectRoot '../转台程序20261028/H743_baseApp/MDK-ARM/H743_baseApp/H743_baseApp.hex'

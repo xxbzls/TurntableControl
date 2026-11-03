@@ -19,6 +19,7 @@ typedef struct {
     uint8_t kind, axis, selector, enabled, rate;
     TT_AxisCommand command[3];
     float value, pid[3];
+    uint32_t storage_token,storage_revision;
     uint32_t capture_id;uint16_t capture_index;uint8_t capture_mode;
 } TT_Event;
 typedef struct {
@@ -55,6 +56,13 @@ typedef struct {
     float value[10];
 } TT_CaptureSample;
 typedef char TT_CaptureSampleSizeCheck[sizeof(TT_CaptureSample)==TT_CAPTURE_RECORD_SIZE?1:-1];
+#define TT_STORAGE_SIZE 64u
+typedef struct {
+    uint32_t token,generation,boot_generation,hal_error,revision;
+    float pid[6];
+    uint8_t axis,result,saved_mask,loaded_mask,busy,health,slot,operation,bad_slots;
+} TT_StorageStatus;
+void TT_EncodeStorage(uint8_t out[TT_STORAGE_SIZE],const TT_StorageStatus *s);
 void TT_EncodeParameters(uint8_t out[TT_PARAM_SIZE],const TT_Parameters *p);
 unsigned TT_EncodeCapture(uint8_t out[TT_CAPTURE_MAX_FRAME],const TT_Parameters *params,
     uint32_t capture_id,uint16_t first,uint16_t total,uint16_t trigger,

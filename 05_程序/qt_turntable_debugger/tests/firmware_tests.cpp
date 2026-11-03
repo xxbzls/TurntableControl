@@ -5,6 +5,8 @@ extern "C" {
 #include "turntable_wire.h"
 #include "turntable_binary_app.h"
 #include "firmware_test_shim.h"
+#include "pid_flash_mock.h"
+#include "pid_store.h"
 }
 namespace {
 QByteArray rx,tx;
@@ -65,7 +67,11 @@ int VelCtrl_SetPid(float p,float i,float d){return VelCtrl_SetPidAxis(2,p,i,d);}
 class FirmwareTests:public QObject {
     Q_OBJECT
 private slots:
-    void init(){rx.clear();tx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;Binary_Init();}
+    void init(){PIDFlashMock_Reset();rx.clear();tx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;Binary_Init();}
+    void pidStorageOnlineSaveAndBootLoad();
+    void pidStorageGuardsAndFailedSave();
+    void pidStorageMaintenanceDoesNotReplayCommands();
+    void pidStorageWireValidation();
     void manualCaptureWrapExportAndGuards();
     void diagnosticsWireValidation();
     void hostToFirmwareControl();
@@ -387,5 +393,60 @@ void FirmwareTests::stopCancelsOnlyItsOwnQueuedParameters(){
     Binary_BeforeControlAxes();Binary_BeforeControlAxes();
     QCOMPARE(position0.acc,0.f);QCOMPARE(position.acc,8.f);
 }
+
+void FirmwareTests::pidStorageOnlineSaveAndBootLoad(){
+    QString error;deliverAxes(tt::buildFinePid(1,false,.4,.44,0,&error));
+    deliverAxes(tt::buildFinePid(1,true,5,0,15,&error));
+    deliverAxes(tt::buildFinePid(3,false,.2,.3,0,&error));
+    QCOMPARE(pid_mock_erases,0u);QCOMPARE(velocityPid[0][0],.4f);
+    deliverAxes(tt::buildPidStorage(1,1,0x12345678,2));
+    QCOMPARE(pid_mock_erases,0u);Binary_PersistenceTask();QCOMPARE(pid_mock_erases,0u);
+    tick=2;Binary_PersistenceTask();QCOMPARE(pid_mock_erases,1u);QCOMPARE(pid_mock_programs,4u);
+    Binary_AfterControlAxes();tt::Parser parser;auto packets=parser.feed(tx);bool found=false;
+    for(const auto &p:packets)if(p.kind==tt::Packet::Storage){found=true;QCOMPARE(p.storage.token,quint32(0x12345678));QCOMPARE(p.storage.axis,quint8(0));QCOMPARE(p.storage.result,quint8(0));QCOMPARE(p.storage.operation,quint8(1));QCOMPARE(p.storage.savedMask,quint8(1));QCOMPARE(p.storage.loadedMask,quint8(0));QCOMPARE(p.storage.pid[0],double(.4f));QCOMPARE(p.storage.pid[5],15.);}
+    QVERIFY(found);
+    // Simulate controller default initialization before a reboot. Unsaved CH2 must stay default.
+    std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));Binary_Init();
+    QCOMPARE(velocityPid[0][0],.4f);QCOMPARE(velocityPid[0][1],.44f);QCOMPARE(positionPid[0][2],15.f);QCOMPARE(velocityPid[2][0],0.f);
+    QCOMPARE(velocity0.enabled,uint8_t(0));QCOMPARE(velocity.enabled,uint8_t(0));
+    PIDStore_Status st;PIDStore_GetStatus(&st);QCOMPARE(st.loaded_mask,uint8_t(1));QCOMPARE(st.boot_generation,uint32_t(1));
+}
+void FirmwareTests::pidStorageGuardsAndFailedSave(){
+    auto request=[&](quint32 revision){deliverAxes(tt::buildPidStorage(1,1,99,revision));};
+    auto reply=[&](){tx.clear();Binary_AfterControlAxes();tt::Parser p;for(const auto &r:p.feed(tx))if(r.kind==tt::Packet::Storage)return int(r.storage.result);return -1;};
+    request(1);QCOMPARE(reply(),5);QCOMPARE(pid_mock_erases,0u);
+    velocity.enabled=1;request(0);QCOMPARE(reply(),2);velocity.enabled=0;
+    velocity0.enabled=1;request(0);QCOMPARE(reply(),2);velocity0.enabled=0;
+    velocity0.vel_dps=.2f;request(0);QCOMPARE(reply(),2);velocity0.vel_dps=0;
+    deliverAxes(tt::buildCaptureCommand(1,0));request(0);QCOMPARE(reply(),2);Binary_Init();
+    float oldPid[6]={.1f,.02f,0,5,0,15};QCOMPARE(PIDStore_SaveAxis(0,oldPid),int(PID_STORE_OK));
+    QString error;deliverAxes(tt::buildFinePid(1,false,.4,.44,0,&error));
+    pid_mock_fail_word=2;request(1);tick+=2;Binary_PersistenceTask();QCOMPARE(reply(),4);
+    QCOMPARE(velocityPid[0][0],.4f); // Runtime update is independent of persistence failure.
+    Binary_Init();QCOMPARE(velocityPid[0][0],.1f);QCOMPARE(velocityPid[0][1],.02f);
+}
+void FirmwareTests::pidStorageMaintenanceDoesNotReplayCommands(){
+    QString error;deliverAxes(tt::buildFinePid(1,false,.4,.44,0,&error));
+    deliverAxes(tt::buildPidStorage(1,1,7,1));
+    deliverAxes(tt::buildFinePid(1,false,9,9,9,&error));QCOMPARE(velocityPid[0][0],.4f);
+    std::array<tt::AxisCommand,3> a;a[0].opcode=0x64;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(velocity0.enabled,uint8_t(0));
+    // A full unparsed enable frame received during programming must also be discarded.
+    rx=QByteArray(9800,'x')+tt::buildControl(a,fixedContract(),&error);tick=2;Binary_PersistenceTask();for(int n=0;n<64;++n){Binary_Task();Binary_BeforeControlAxes();}QCOMPARE(velocity0.enabled,uint8_t(0));
+    QCOMPARE(pid_mock_erases,1u);Binary_AfterControlAxes();
+    deliverAxes(tt::buildPidStorage(1,1,8,1));tick+=2;Binary_PersistenceTask();QCOMPARE(pid_mock_erases,1u); // Same PID doesn't wear Flash.
+}
+void FirmwareTests::pidStorageWireValidation(){
+    auto request=tt::buildPidStorage(3,1,0x12345678,0x89abcdef);QCOMPARE(request.size(),20);
+    QCOMPARE(request.left(19).toHex(),QByteArray("a5a5d6011400030178563412efcdab89000000"));
+    TT_Parser device;TT_Event event;TT_ParserInit(&device);int count=0;
+    for(char b:request)count+=TT_Feed(&device,quint8(b),&event);QCOMPARE(count,1);QCOMPARE(event.storage_token,uint32_t(0x12345678));QCOMPARE(event.storage_revision,uint32_t(0x89abcdef));
+    TT_StorageStatus status={};status.axis=2;status.token=7;status.saved_mask=5;status.slot=1;status.pid[0]=.4f;status.revision=3;
+    uint8_t bytes[TT_STORAGE_SIZE];TT_EncodeStorage(bytes,&status);QByteArray frame(reinterpret_cast<char *>(bytes),sizeof(bytes));
+    for(int split=0;split<=frame.size();++split){tt::Parser p;auto r=p.feed(frame.left(split));r+=p.feed(frame.mid(split));QCOMPARE(r.size(),1);QCOMPARE(r[0].kind,tt::Packet::Storage);QCOMPARE(r[0].storage.pid[0],double(.4f));QCOMPARE(r[0].storage.revision,quint32(3));}
+    for(int offset:{6,7,16,17,18,19,20,21,22,60,61,62}){auto bad=frame;bad[offset]=char(0xfe);bad[63]=char(tt::sum(bad,2,63));tt::Parser p;QCOMPARE(p.feed(bad+frame).size(),1);}
+    auto bad=frame;bad.replace(24,4,QByteArray::fromHex("0000c07f"));bad[63]=char(tt::sum(bad,2,63));tt::Parser p;QCOMPARE(p.feed(bad+frame).size(),1);
+    request[16]=1;request[19]=char(tt::sum(request,2,19));TT_ParserInit(&device);count=0;for(char b:request)count+=TT_Feed(&device,quint8(b),&event);QCOMPARE(count,0);
+}
+
 QTEST_GUILESS_MAIN(FirmwareTests)
 #include "firmware_tests.moc"

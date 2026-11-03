@@ -78,24 +78,31 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 const quint16 length=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
                 if((version==1&&length==72)||(version==2&&length==88)||(version==3&&length==89))size=int(length);
             }
-            if(type==0xd4||type==0xd5){
+            if(type==0xd4||type==0xd5||type==0xd6){
                 if(m_buffer.size()<6)break;
                 const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
-                if(quint8(m_buffer.at(3))==2&&((type==0xd4&&n==88)||(type==0xd5&&n>=85&&n<=297)))size=n;
+                if(quint8(m_buffer.at(3))==2&&((type==0xd4&&n==88)||(type==0xd5&&n>=85&&n<=297)||(type==0xd6&&n==64)))size=n;
             }
             if(size==0) { discard(1); continue; }
             if(m_buffer.size()<size) break;
             const QByteArray raw=m_buffer.left(size);
-            if(sum(raw,(type==0xd0||type==0xd4||type==0xd5)?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
+            if(sum(raw,(type==0xd0||type==0xd4||type==0xd5||type==0xd6)?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
             // 数据反馈第4字节为保留0，拒绝碰巧校验相等的未知帧。
-            if(type!=0xba && type!=0xd0 && type!=0xd4 && type!=0xd5 && raw.at(3)!=0) { discard(1); continue; }
+            if(type!=0xba && type!=0xd0 && type!=0xd4 && type!=0xd5 && type!=0xd6 && raw.at(3)!=0) { discard(1); continue; }
             Packet p; p.raw=raw;
-            if(type==0xd4||type==0xd5){
+            if(type==0xd4||type==0xd5||type==0xd6){
                 auto u32=[&](int o){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+o));};
                 auto u16=[&](int o){return qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+o));};
                 auto f32=[&](int o){quint32 u=u32(o);float f;std::memcpy(&f,&u,4);return double(f);};
                 bool valid=quint8(raw[6])==0||quint8(raw[6])==2;
-                if(type==0xd4){
+                if(type==0xd6){
+                    auto &d=p.storage;d.axis=quint8(raw[6]);d.result=quint8(raw[7]);d.token=u32(8);d.generation=u32(12);
+                    d.savedMask=quint8(raw[16]);d.loadedMask=quint8(raw[17]);d.busy=quint8(raw[18]);d.health=quint8(raw[19]);d.slot=quint8(raw[20]);d.operation=quint8(raw[21]);
+                    d.bootGeneration=u32(48);d.halError=u32(52);d.revision=u32(56);d.badSlots=quint8(raw[60]);
+                    valid=valid&&d.result<=6&&!(d.savedMask&~5)&&!(d.loadedMask&~5)&&d.busy<=1&&d.health<=4&&(d.slot<=1||d.slot==255)&&d.operation<=1&&u16(22)==1&&d.badSlots<=3&&raw[61]==0&&raw[62]==0;
+                    for(int i=0;i<6;++i){d.pid[i]=f32(24+i*4);valid=valid&&std::isfinite(d.pid[i])&&d.pid[i]>=0&&d.pid[i]<=10000;}
+                    p.kind=Packet::Storage;
+                }else if(type==0xd4){
                     auto &d=p.actual;d.axis=quint8(raw[6]);d.tick=u32(8);d.revision=u32(12);
                     for(int i=0;i<14;++i){d.value[i]=f32(16+i*4);valid=valid&&std::isfinite(d.value[i]);}
                     d.shape=quint8(raw[72]);d.captureState=quint8(raw[73]);d.captureCount=u16(74);d.captureId=u32(76);
@@ -232,6 +239,11 @@ QByteArray legacyPid(bool pos,double p,double i,double d,QString *error) {
 }
 QByteArray buildParameterQuery(int axis){
     if(axis!=1&&axis!=3)return {};QByteArray b(12,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd4);b[3]=1;b[4]=12;b[6]=char(axis);b[11]=char(sum(b,2,11));return b;
+}
+QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expectedRevision){
+    if((axis!=1&&axis!=3)||operation<0||operation>1)return {};
+    QByteArray b(20,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd6);b[3]=1;b[4]=20;b[6]=char(axis);b[7]=char(operation);
+    qToLittleEndian<quint32>(token,reinterpret_cast<uchar *>(b.data()+8));qToLittleEndian<quint32>(expectedRevision,reinterpret_cast<uchar *>(b.data()+12));b[19]=char(sum(b,2,19));return b;
 }
 QByteArray buildCaptureCommand(int axis,int op,quint32 id,quint16 index,int mode){
     if((axis!=1&&axis!=3)||op<0||op>3||mode<0||mode>1||index>=2048)return {};

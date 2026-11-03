@@ -3,6 +3,8 @@
 #include <stdint.h>
 void Binary_Init(void);
 void Binary_Task(void);
+/* Main-loop only; never erase/program Flash in the 1ms ISR. */
+void Binary_PersistenceTask(void);
 void Binary_BeforeControlAxes(void);
 void Binary_AfterControlAxes(void);
 uint8_t Binary_VelocityMode(uint8_t axis);

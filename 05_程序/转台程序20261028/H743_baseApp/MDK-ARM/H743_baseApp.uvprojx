@@ -362,16 +362,16 @@
             </VariousControls>
           </Aads>
           <LDads>
-            <umfTarg>1</umfTarg>
+            <umfTarg>0</umfTarg>
             <Ropi>0</Ropi>
             <Rwpi>0</Rwpi>
             <noStLib>0</noStLib>
             <RepFail>1</RepFail>
-            <useFile>0</useFile>
+            <useFile>1</useFile>
             <TextAddressRange></TextAddressRange>
             <DataAddressRange></DataAddressRange>
             <pXoBase></pXoBase>
-            <ScatterFile></ScatterFile>
+            <ScatterFile>turntable_app.sct</ScatterFile>
             <IncludeLibs></IncludeLibs>
             <IncludeLibsPath></IncludeLibsPath>
             <Misc>--undefined=_printf_fp_dec --undefined=_printf_fp_hex</Misc>
@@ -960,6 +960,11 @@
               <FileName>turntable_wire.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Core\App\function\turntable_wire.c</FilePath>
+            </File>
+            <File>
+              <FileName>pid_store.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\App\function\pid_store.c</FilePath>
             </File>
             <File>
               <FileName>turntable_binary_app.c</FileName>

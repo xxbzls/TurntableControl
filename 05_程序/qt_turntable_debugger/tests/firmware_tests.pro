@@ -6,6 +6,6 @@ TARGET = firmware_tests
 isEmpty(FIRMWARE): FIRMWARE = $$PWD/../../转台程序20261028/H743_baseApp/Core/App
 DEFINES += TT_HOST_TEST VEL_CTRL_CH0_OUTPUT_CONFIRMED=1
 INCLUDEPATH += ../src $$PWD $$FIRMWARE/function $$FIRMWARE/fpga_io $$FIRMWARE/vel_ctrl $$FIRMWARE/pos_ctrl
-SOURCES += firmware_tests.cpp ../src/protocol.cpp $$FIRMWARE/function/turntable_wire.c $$FIRMWARE/function/turntable_binary_app.c
+SOURCES += pid_flash_mock.c $$FIRMWARE/function/pid_store.c firmware_tests.cpp ../src/protocol.cpp $$FIRMWARE/function/turntable_wire.c $$FIRMWARE/function/turntable_binary_app.c
 HEADERS += ../src/protocol.h firmware_test_shim.h $$FIRMWARE/function/turntable_wire.h $$FIRMWARE/function/turntable_binary_app.h
 msvc: QMAKE_CXXFLAGS += /utf-8
