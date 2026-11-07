@@ -17,6 +17,8 @@
  * PSEL更新目标；PVMAX/PACC/PDEC只更新运动参数，不改变闭环模式。
  * 运动中更改目标/参数会从当前规划位置、速度重新规划，不突然反转。
  * CH0默认全程串级，包括最终定位/保持，不切入清积分的直接电压微步。
+ * CH0规划结束后，内半角秒稳定50ms可冻结速度积分增量，保留原积分偏置和P/D/DAC；
+ * 误差到0.75角秒或运动恢复即退出该保持，到位判据仍独立按1角秒/50ms计算。
  * CH2保留微步逻辑；POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
  *=============================================================================*/
 
@@ -63,12 +65,29 @@
 #define POS_CTRL_CH0_SETTLE_TOL    (1.0f / 3600.0f) /* 用户确认：CH0到位窗口1角秒 */
 #endif
 #define POS_CTRL_SETTLE_MS         50u        /* 到位需持续（ms） */
+#ifndef POS_CTRL_CH0_BRAKE_ENVELOPE
+#define POS_CTRL_CH0_BRAKE_ENVELOPE 1u /* Predict remaining-distance braking after tracking correction. */
+#endif
+#ifndef POS_CTRL_CH0_HOLD_ENABLE
+#define POS_CTRL_CH0_HOLD_ENABLE    1u /* Inner I freeze with retained output, not DAC bypass. */
+#endif
+#define POS_CTRL_CH0_HOLD_ENTER     (0.5 * POS_CTRL_CH0_SETTLE_TOL)
+#define POS_CTRL_CH0_HOLD_EXIT      (0.75 * POS_CTRL_CH0_SETTLE_TOL)
+#define POS_CTRL_CH0_HOLD_MS        50u
+#define POS_CTRL_CH0_HOLD_V_ENTER   0.05f
+#ifndef POS_CTRL_CH0_BIAS_RECOVERY_ENABLE
+#define POS_CTRL_CH0_BIAS_RECOVERY_ENABLE 1u
+#endif
+#define POS_CTRL_CH0_RECOVERY_MS 50u
+#define POS_CTRL_CH0_RECOVERY_ENTER (0.5 * POS_CTRL_CH0_SETTLE_TOL)
+#define POS_CTRL_CH0_RECOVERY_MAX_ERROR 0.01
+#define POS_CTRL_CH0_RECOVERY_PROGRESS (720.0 / POS_CTRL_ENC_MODULO)
 #define POS_CTRL_TARGET_LIMIT      360.0f     /* 目标限幅（°） */
 #define POS_CTRL_STAT_N            16u        /* POSSTAT残差环形深度 */
 
 typedef struct {
     uint8_t active;                 /* 位置模式且使能 */
-    uint8_t zone;                   /* 0=行程(级联) 1=微步(直写DAC) */
+    uint8_t zone;                   /* 0=串级纠偏 1=微步 2=串级保持(I冻结，DAC仍由内环驱动) */
     uint8_t in_position;            /* 到位标志：CH0≤1角秒、CH2≤0.0001°，持续50ms */
     float   target;                 /* 位置目标（°，=用户PSEL设定，恒定） */
     float   err;                    /* 当前误差（°，最短路径） */

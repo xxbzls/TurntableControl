@@ -23,6 +23,7 @@ private slots:
     void pidStorageCapabilityAndAxisIsolation();
     void pidStorageTimeoutAndSafety();
     void dashboardSeparatesMotionAndTuning();
+    void dashboardCascadeHoldIsNotMicrostep();
     void dashboardReadbackIsActualAndStaleAware();
     void dashboardVelocityStatisticsExcludeRamps();
     void dashboardStatisticsResetOnChanges();
@@ -79,6 +80,16 @@ void GuiTests::dashboardReadbackIsActualAndStaleAware(){
     dashboard.setAxis(2);dashboard.refresh(1,true);QCOMPARE(table->item(0,0)->text(),QStringLiteral("—"));
     dashboard.setAxis(0);dashboard.refresh(4,true);QCOMPARE(table->item(0,0)->text(),QString("0.400000"));
     QVERIFY(dashboard.findChild<QLabel *>("dashboardParameterStatus")->text().contains(QStringLiteral("历史")));
+}
+void GuiTests::dashboardCascadeHoldIsNotMicrostep(){
+    DebugDashboard dashboard;tt::DebugData d;d.axis=0;d.enabled=1;d.zone=2;d.tick=100;
+    tt::Telemetry t;t.hasStatus=true;t.status[0]=0x60;
+    dashboard.ingestTelemetry(t,1);dashboard.ingestDebug(d,1);dashboard.refresh(1,true);
+    QVERIFY(dashboard.m_liveStatus->text().contains(QStringLiteral("串级保持")));
+    QVERIFY(dashboard.m_liveStatus->text().contains(QStringLiteral("积分冻结")));
+    QVERIFY(!dashboard.m_liveStatus->text().contains(QStringLiteral("微步")));
+    d.zone=1;d.tick=150;dashboard.ingestDebug(d,1.05);dashboard.refresh(1.05,true);
+    QVERIFY(dashboard.m_liveStatus->text().contains(QStringLiteral("末端微步")));
 }
 void GuiTests::dashboardVelocityStatisticsExcludeRamps(){
     DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=0x31;tt::DebugData d;d.axis=0;d.enabled=1;

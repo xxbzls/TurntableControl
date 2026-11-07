@@ -124,7 +124,7 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
             m_liveStatus->setText(QStringLiteral("%1 · %2 · %3 · 看门狗 %4 · 编码器错误计数 %5 · 最近拒绝码 %6")
                 .arg(axis.lastStatus>=0&&hostTime-axis.lastStatus<=.5?tt::statusText(axis.status):QStringLiteral("基本状态待回传"))
                 .arg(d.busy?QStringLiteral("轨迹规划中"):QStringLiteral("规划已结束"))
-                .arg(d.zone?QStringLiteral("末端微步"):QStringLiteral("串级控制")).arg(d.watchdog).arg(d.encoderErrors).arg(d.lastError));}
+                .arg(d.zone==2?QStringLiteral("串级保持（积分冻结）"):d.zone==1?QStringLiteral("末端微步"):d.zone==0?QStringLiteral("串级纠偏"):QStringLiteral("未知控制阶段%1").arg(d.zone)).arg(d.watchdog).arg(d.encoderErrors).arg(d.lastError));}
     }
     const bool alarm=live&&((statusLive&&(axis.status&128))||(!axis.rows.isEmpty()&&(axis.rows.last().data.watchdog||axis.rows.last().data.lastError)));
     if(simulated)m_liveStatus->setText(QStringLiteral("离线模拟 · ")+m_liveStatus->text());

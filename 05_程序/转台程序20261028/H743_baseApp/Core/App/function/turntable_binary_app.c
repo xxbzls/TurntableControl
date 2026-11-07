@@ -119,8 +119,8 @@ static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
     r=&capture_records[capture.head];r->tick=now;r->raw_position=enc->position;r->sample_seq=enc->sample_seq;
     r->flags=(uint16_t)((vc[a].enabled?1:0)|(vc[a].watchdog?2:0)|(axis_state[a].velocity_mode?4:0)|
         (fabsf(d.unclamped)>VEL_CTRL_OUT_V_LIMIT?8:0)|(d.sample_delta?16:0)|
-        (!enc->online||(enc->status&((1u<<4)|(1u<<9)))?32:0));
-    r->value[0]=vc[a].target_ramp;r->value[1]=d.raw_velocity;r->value[2]=vc[a].vel_dps;
+        (!enc->online||(enc->status&((1u<<4)|(1u<<9)))?32:0)|(d.bias_recovery?64:0));
+    r->value[0]=d.command_used;r->value[1]=d.raw_velocity;r->value[2]=vc[a].vel_dps;
     r->value[3]=d.p_term;r->value[4]=d.i_candidate;r->value[5]=d.d_term;r->value[6]=d.unclamped;
     r->value[7]=vc[a].out_v;r->value[8]=d.command_acceleration;r->value[9]=vc[a].target_set;
     capture.head=(uint16_t)((capture.head+1u)%TT_CAPTURE_CAPACITY);if(capture.count<TT_CAPTURE_CAPACITY)++capture.count;++capture.serial;

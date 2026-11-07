@@ -24,6 +24,11 @@ typedef struct {
     uint8_t phase_count, phase_idx;
     float planned_target, planned_vmax, planned_acc, planned_dec, planned_jerk;
     double cmd_vel, cmd_acc;
+    uint16_t hold_count;
+    uint8_t hold_active;
+    uint16_t recovery_still_ms;
+    double recovery_anchor_error;
+    double recovery_filtered_error;
     float ref_pos_pub, ref_vel_pub;
     uint8_t zone, push;
     float dir, u, ang0;
@@ -284,41 +289,159 @@ static double pos_command_acc_bound(double distance, double jerk)
 /* 反向先平滑停到0且收尽加速度，再向新方向加速。在线降低上限或
  * 请求突变时，旧加速度必须按jerk收回，允许物理上必要的暂时超限；
  * 固定上限的制动包络同时约束两侧，避免追踪请求变化造成额外超速。 */
-static double pos_command_step(PosCtrl_State_t *s, double requested, float vmax, float acc,
+static double pos_command_step(double velocity, double *acceleration, double requested, float vmax, float acc,
                                float dec, float jerk)
 {
     double delta, target_acc, limit, bound;
     double da = (double)jerk * POS_DT;
     double next;
 
-    if (s->cmd_vel * requested < 0.0 ||
-        (s->cmd_vel == 0.0 && s->cmd_acc != 0.0)) {
+    if (velocity * requested < 0.0 ||
+        (velocity == 0.0 && *acceleration != 0.0)) {
         requested = 0.0;
     }
-    delta = requested - s->cmd_vel;
+    delta = requested - velocity;
     /* 同向增速用PACC；减速及反向制动用PDEC。 */
-    limit = (s->cmd_vel * requested >= 0.0 &&
-             fabs(requested) > fabs(s->cmd_vel)) ? acc : dec;
+    limit = (velocity * requested >= 0.0 &&
+             fabs(requested) > fabs(velocity)) ? acc : dec;
     target_acc = pos_command_acc_bound(fabs(delta), jerk);
     if (target_acc > limit) target_acc = limit;
     if (delta < 0.0) target_acc = -target_acc;
 
-    bound = pos_command_acc_bound((double)vmax - s->cmd_vel, jerk);
+    bound = pos_command_acc_bound((double)vmax - velocity, jerk);
     if (target_acc > bound) target_acc = bound;
-    bound = -pos_command_acc_bound((double)vmax + s->cmd_vel, jerk);
+    bound = -pos_command_acc_bound((double)vmax + velocity, jerk);
     if (target_acc < bound) target_acc = bound;
 
-    if (target_acc > s->cmd_acc + da) target_acc = s->cmd_acc + da;
-    if (target_acc < s->cmd_acc - da) target_acc = s->cmd_acc - da;
-    next = s->cmd_vel + target_acc * POS_DT;
+    if (target_acc > *acceleration + da) target_acc = *acceleration + da;
+    if (target_acc < *acceleration - da) target_acc = *acceleration - da;
+    next = velocity + target_acc * POS_DT;
     /* 仅清除积分舍入；加速度仍由本拍实际速度增量计算，不提前清零。 */
     if (fabs(next - requested) < 1.0e-13 && fabs(target_acc) <= da &&
-        fabs((requested - s->cmd_vel) / POS_DT - s->cmd_acc) <= da * 1.000001) {
+        fabs((requested - velocity) / POS_DT - *acceleration) <= da * 1.000001) {
         next = requested;
-        target_acc = (next - s->cmd_vel) / POS_DT;
+        target_acc = (next - velocity) / POS_DT;
     }
-    s->cmd_acc = target_acc;
+    *acceleration = target_acc;
     return next;
+}
+
+/* Positive travel to zero speed/acceleration with maximum braking jerk and dec.
+ * Includes nonzero initial acceleration; unlike v^2/(2*dec), this also covers
+ * triangular jerk braking. Pure command kinematics, not a mechanical model. */
+static double pos_braking_distance(double v, double a, double dec, double jerk)
+{
+    double b, t1, t2 = 0.0, t3, x = 0.0, t;
+    if (v < 0.0) v = 0.0;
+    if (a < 0.0 && v < a * a / (2.0 * jerk)) {
+        /* Already too much negative a to stop without crossing v=0. Bound the
+         * positive excursion while recovering a with +J; never sqrt a negative. */
+        t = (-a - sqrt(a * a - 2.0 * jerk * v)) / jerk;
+        return v * t + 0.5 * a * t * t + jerk * t * t * t / 6.0;
+    }
+    if (a < -dec) {
+        /* Online reduction of PDEC: release an existing excessive deceleration
+         * at +J before using the new limit; do not pretend a can jump. */
+        t = (-dec - a) / jerk;
+        x = v * t + 0.5 * a * t * t + jerk * t * t * t / 6.0;
+        v += a * t + 0.5 * jerk * t * t;
+        a = -dec;
+    }
+    b = sqrt(jerk * v + 0.5 * a * a);
+    if (b > dec) {
+        b = dec;
+        t2 = (v + (a * a - 2.0 * b * b) / (2.0 * jerk)) / b;
+    }
+    t1 = (a + b) / jerk;
+    t3 = b / jerk;
+    x += v * t1 + 0.5 * a * t1 * t1 - jerk * t1 * t1 * t1 / 6.0;
+    v += a * t1 - 0.5 * jerk * t1 * t1;
+    x += v * t2 - 0.5 * b * t2 * t2;
+    v -= b * t2;
+    x += v * t3 - 0.5 * b * t3 * t3 + jerk * t3 * t3 * t3 / 6.0;
+    return x > 0.0 ? x : 0.0;
+}
+
+static double pos_ch0_command(PosCtrl_State_t *s, double requested, double error,
+                              double measured_velocity, float vmax, float acc,
+                              float dec, float jerk)
+{
+    double a = s->cmd_acc;
+    double next = pos_command_step(s->cmd_vel, &a, requested, vmax, acc, dec, jerk);
+#if POS_CTRL_CH0_BRAKE_ENVELOPE
+    double direction = next > 0.0 ? 1.0 : next < 0.0 ? -1.0 : 0.0;
+    if (direction != 0.0) {
+        double closing = direction * measured_velocity;
+        double distance = direction * error;
+        double travel, stop_speed = fabs(next), stop_acc = direction * a;
+        if (closing < fabs(s->cmd_vel)) closing = fabs(s->cmd_vel);
+        /* Position ISR -> next velocity ISR -> FPGA DAC refresh: reserve two
+         * software ticks, plus one encoder count. No guessed motor time constant. */
+        travel = 2.0 * POS_DT * closing + 360.0 / POS_CTRL_ENC_MODULO;
+        /* A lagging speed loop may still be moving faster than its reduced
+         * command. Do not credit it with command deceleration it has not achieved.
+         * At low speed use command state only: 1ms encoder differentiation noise
+         * must not block sub-arcsecond corrections. */
+        if (direction * measured_velocity > stop_speed &&
+            direction * measured_velocity > POS_CTRL_CH0_HOLD_V_ENTER) {
+            stop_speed = direction * measured_velocity;
+            if (stop_acc < 0.0) stop_acc = 0.0;
+        }
+        if (distance < travel + pos_braking_distance(stop_speed, stop_acc, dec, jerk)) {
+            a = s->cmd_acc;
+            next = pos_command_step(s->cmd_vel, &a, 0.0, vmax, acc, dec, jerk);
+        }
+    }
+#endif
+    s->cmd_acc = a;
+    return next;
+}
+
+static void pos_ch0_hold(PosCtrl_State_t *s, double error, float speed)
+{
+#if POS_CTRL_CH0_HOLD_ENABLE && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE)
+    if (s->phase_idx < s->phase_count || fabs(error) >= POS_CTRL_CH0_HOLD_EXIT ||
+        speed > POS_CTRL_MICRO_V_ENTER) {
+        s->hold_active = 0u;
+        s->hold_count = 0u;
+    } else if (!s->hold_active) {
+        if (fabs(error) <= POS_CTRL_CH0_HOLD_ENTER && speed <= POS_CTRL_CH0_HOLD_V_ENTER &&
+            fabs(s->cmd_vel) <= 0.005 && fabs(s->cmd_acc) <= 0.1) {
+            if (s->hold_count < POS_CTRL_CH0_HOLD_MS) ++s->hold_count;
+            if (s->hold_count >= POS_CTRL_CH0_HOLD_MS) s->hold_active = 1u;
+        } else s->hold_count = 0u;
+    }
+#else
+    s->hold_active = 0u;
+    s->hold_count = 0u;
+#endif
+}
+
+/* Candidate CH0-only terminal recovery. It is not calibrated friction
+ * compensation: only an opposing I bias may unwind, at a bounded extra rate.
+ * Progress is checked on a 16ms first-order error estimate so a few raw
+ * encoder jitter counts cannot keep restarting the stall timer. This estimate
+ * is diagnostic gating only; it never replaces the position control error. */
+static void pos_ch0_recovery(PosCtrl_State_t *s, double error, float speed)
+{
+    int8_t direction = 0;
+#if POS_CTRL_CH0_BIAS_RECOVERY_ENABLE
+    s->recovery_filtered_error += 0.0625 * (error - s->recovery_filtered_error);
+    if (s->phase_idx < s->phase_count || s->hold_active ||
+        fabs(s->recovery_filtered_error) <= POS_CTRL_CH0_RECOVERY_ENTER ||
+        fabs(error) > POS_CTRL_CH0_RECOVERY_MAX_ERROR ||
+        speed > 0.05f || fabs(s->cmd_vel) > 0.1 || fabs(s->cmd_acc) > 0.1 ||
+        fabs(s->recovery_filtered_error - s->recovery_anchor_error) >= POS_CTRL_CH0_RECOVERY_PROGRESS) {
+        s->recovery_still_ms = 0u;
+        s->recovery_anchor_error = s->recovery_filtered_error;
+    } else {
+        if (s->recovery_still_ms < POS_CTRL_CH0_RECOVERY_MS) ++s->recovery_still_ms;
+        if (s->recovery_still_ms >= POS_CTRL_CH0_RECOVERY_MS) direction = error > 0.0 ? 1 : -1;
+    }
+#else
+    (void)s; (void)error; (void)speed;
+#endif
+    VelCtrl_SetBiasRecoveryAxis(0u, direction);
 }
 
 /* 终段状态复位（进入微步区时调用） */
@@ -357,6 +480,12 @@ void PosCtrl_InitAxis(uint8_t axis)
     s->planned_dec = s->dec;
     s->planned_jerk = s->jerk;
     s->cmd_vel = s->cmd_acc = 0.0f;
+    s->hold_active = 0u;
+    s->hold_count = 0u;
+    s->recovery_still_ms = 0u;
+    s->recovery_anchor_error = 0.0;
+    s->recovery_filtered_error = 0.0;
+    VelCtrl_SetBiasRecoveryAxis(axis, 0);
     s->ref_pos_pub = s->ref_vel_pub = 0.0f;
     s->zone = 0u;                        /* 0=行程 */
     s->push = 0u;
@@ -392,6 +521,9 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     const float jerk = s->jerk;
     const float err = wrap180(target - angle);
     const float aerr = (err >= 0.0f) ? err : -err;
+    double precise_error = (double)target - (double)e->position * 360.0 / POS_CTRL_ENC_MODULO;
+    if (precise_error >= 180.0) precise_error -= 360.0;
+    else if (precise_error < -180.0) precise_error += 360.0;
     VelCtrl_Status_t vc;
     float avel;
 
@@ -399,6 +531,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     avel = (vc.vel_dps >= 0.0f) ? vc.vel_dps : -vc.vel_dps;
     /* 失活：清终段状态（DAC输出归vel_ctrl——其停机路径已归零） */
     if (active == 0u) {
+        s->recovery_still_ms = 0u;
+        VelCtrl_SetBiasRecoveryAxis(axis, 0);
+        s->hold_active = 0u;
+        s->hold_count = 0u;
+        VelCtrl_SetIntegratorHoldAxis(axis, 0u);
         if (s->active_prev != 0u) {
             FPGA_IO_DAC_WriteIsr(axis, pos_volt_to_code(0.0f));
         }
@@ -423,6 +560,13 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         return;
     }
     if (s->active_prev == 0u) {
+        s->recovery_still_ms = 0u;
+        s->recovery_anchor_error = precise_error;
+        s->recovery_filtered_error = precise_error;
+        VelCtrl_SetBiasRecoveryAxis(axis, 0);
+        s->hold_active = 0u;
+        s->hold_count = 0u;
+        VelCtrl_SetIntegratorHoldAxis(axis, 0u);
         s->ref_pos = angle;
         s->ref_vel = vc.vel_dps;
         s->ref_acc = 0.0;
@@ -440,6 +584,13 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     } else if (target != s->planned_target || vmax != s->planned_vmax ||
                acc != s->planned_acc || dec != s->planned_dec ||
                (s->reference_scurve && jerk != s->planned_jerk)) {
+        s->recovery_still_ms = 0u;
+        s->recovery_anchor_error = precise_error;
+        s->recovery_filtered_error = precise_error;
+        VelCtrl_SetBiasRecoveryAxis(axis, 0);
+        s->hold_active = 0u;
+        s->hold_count = 0u;
+        VelCtrl_SetIntegratorHoldAxis(axis, 0u);
         if (target != s->planned_target) {
             /* 目标只在ISR改规划，保持规划位置/速度连续；单圈最短路径。 */
             s->goal = s->ref_pos + wrap180(target - (float)s->ref_pos);
@@ -457,6 +608,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     }
     s->active_prev = 1u;
     pos_plan_step(s);
+    if (axis == 0u) {
+        pos_ch0_hold(s, precise_error, avel);
+        VelCtrl_SetIntegratorHoldAxis(axis, s->hold_active);
+        pos_ch0_recovery(s, precise_error, avel);
+    }
 
     /* 区选择（位置滞回+速度门控）：未降到低速前保持级联速度环，
      * 让速度环继续完成制动，避免微步直写阶段承接较大惯性。 */
@@ -484,7 +640,10 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         VelCtrl_SetOutputHoldAxis(axis, 0u);
         /* 规划速度前馈+规划位置误差修正；D仅阻尼速度偏差。
          * 若沿用-Kd×实际速度，会抵消正常规划匀速，无法按设定速度运行。 */
-        float track_err = wrap180(s->ref_pos_pub - angle);
+        double precise_track = s->ref_pos - (double)e->position * 360.0 / POS_CTRL_ENC_MODULO;
+        if (precise_track >= 180.0) precise_track -= 360.0;
+        else if (precise_track < -180.0) precise_track += 360.0;
+        float track_err = axis == 0u ? (float)precise_track : wrap180(s->ref_pos_pub - angle);
         float w = s->ref_vel_pub + s->kp * track_err -
                   s->kd * (vc.vel_dps - s->ref_vel_pub);
         if (w > vmax) w = vmax;
@@ -497,7 +656,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
             w = 0.0f;
         }
 #endif
-        s->cmd_vel = pos_command_step(s, w, vmax, acc, dec, jerk);
+        if (axis == 0u) {
+            /* Hold only freezes I growth. Keep position stiffness and velocity
+             * damping active inside the hold band instead of overriding P to zero. */
+            s->cmd_vel = pos_ch0_command(s, w, precise_error, vc.vel_dps, vmax, acc, dec, jerk);
+        } else s->cmd_vel = pos_command_step(s->cmd_vel, &s->cmd_acc, w, vmax, acc, dec, jerk);
         VelCtrl_SetTargetFastAxis(axis, s->cmd_vel);
         s->out_v = vc.out_v; /* 本拍速度环已按上一拍指令写DAC，发布真实内环输出 */
     } else {
@@ -561,7 +724,8 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         FPGA_IO_DAC_WriteIsr(axis, pos_volt_to_code(v_out));
     }
 
-    /* Arrival is a reporting window, not a CH0 output deadband. Use encoder
+    /* Arrival is independent of the tighter hold hysteresis and never disables
+     * CH0 DAC ownership. Use encoder
      * count precision for CH0 so the flag agrees with the host's raw-angle error,
      * including near 359deg where float angle subtraction loses several counts. */
     double arrival_error = err;
@@ -668,7 +832,7 @@ void PosCtrl_GetStatusAxis(uint8_t axis, PosCtrl_Status_t *st)
     float angle = enc_deg(e);
 
     st->active = s->active_prev;
-    st->zone = s->zone;
+    st->zone = s->hold_active ? 2u : s->zone;
     st->in_position = s->in_pos;
     st->target = s->target;
     st->err = wrap180(s->target - angle);

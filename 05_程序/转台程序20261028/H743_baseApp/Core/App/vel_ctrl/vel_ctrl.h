@@ -14,9 +14,9 @@
  * 节拍：1ms，FPGA_IO_1msIsrService() 之后依次调用两轴1msIsrAxis。
  *
  * 设计原则：只有一个PID，没有模式状态机/前馈/摩擦补偿。
- * 默认参数为 H743_testApp 步骤4 在同款驱动器+编码器上整定并实测的值：
- *   Kp=0.001 V/(°/s)、Ki=0.02（积分时间50ms）、Kd=0
- *   （实测5~1000°/s稳态误差≤0.15%，阶跃零超调），可用 $set,PIDV 在线改。
+ * 默认参数为历史工程初值：Kp=0.001、Ki=0.02、Kd=0。
+ * 现场参数以Flash加载及实际回读为准。历史同款设备的测试说明不能
+ * 作为本机速度范围、稳速精度或零超调的验证结果。
  *
  * 调参口径：
  *   Kp 加大 → 反应快、抗扰强，过大振荡（每0.001即误差100°/s出0.1V）；
@@ -43,6 +43,7 @@
 #define VEL_CTRL_DEF_KI            0.02f
 #define VEL_CTRL_DEF_KD            0.0f
 #define VEL_CTRL_I_LIMIT_DEF       5.0f      /* 默认积分限幅（V，≈不限制） */
+#define VEL_CTRL_CH0_BIAS_RECOVERY_VPS 0.02f /* Candidate: extra unwind only, V/s. */
 
 typedef struct {
     uint8_t enabled;                /* 对应轴驱动器使能状态 */
@@ -74,6 +75,10 @@ void VelCtrl_GetStatus(VelCtrl_Status_t *st);
 void VelCtrl_InitAxis(uint8_t axis);
 void VelCtrl_1msIsrAxis(uint8_t axis);
 void VelCtrl_SetOutputHoldAxis(uint8_t axis, uint8_t hold);
+/* ISR-only position hold: freeze I without clearing bias, disabling DAC or P/D. */
+void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold);
+/* ISR-only CH0 terminal stall hint: -1/0/+1 position correction direction. */
+void VelCtrl_SetBiasRecoveryAxis(uint8_t axis, int8_t direction);
 int VelCtrl_SetTargetAxis(uint8_t axis, float dps);
 void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps);
 int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2);
@@ -91,7 +96,9 @@ typedef struct {
 } VelCtrl_Config_t;
 typedef struct {
     float raw_velocity,p_term,i_candidate,d_term,unclamped,command_acceleration;
-    uint16_t sample_delta;
+    uint16_t sample_delta; /* Seq delta used in this speed calculation; 0 if no update. */
+    uint8_t bias_recovery; /* 1 only when the bounded extra unwind was applied. */
+    float command_used; /* Velocity command actually consumed by this PID cycle. */
 } VelCtrl_Diagnostics_t;
 void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg);
 void VelCtrl_GetDiagnosticsAxis(uint8_t axis,VelCtrl_Diagnostics_t *diag);

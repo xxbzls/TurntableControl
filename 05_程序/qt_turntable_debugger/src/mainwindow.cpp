@@ -43,7 +43,7 @@ QPushButton *button(const QString &text,QLayout *layout=nullptr) {
 const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中框 / CH1"),QStringLiteral("横滚 / CH2")};
 }
 MainWindow::MainWindow(QWidget *parent):QMainWindow(parent) {
-    setWindowTitle(QStringLiteral("转台调试台 · 20261103 角度显示修正版"));resize(1560,1080);
+    setWindowTitle(QStringLiteral("转台调试台 · 20261103 保持区位置纠偏版"));resize(1560,1080);
     m_axes[2].rateShape=0;m_clock.start();m_localTargets.fill(NaN);m_samples.reserve(65000);buildUi();refreshPorts();changeProfile();
     m_uiTimer.setInterval(33);connect(&m_uiTimer,&QTimer::timeout,this,&MainWindow::updateUi);m_uiTimer.start();
     m_demoTimer.setInterval(10);connect(&m_demoTimer,&QTimer::timeout,this,&MainWindow::demoTick);
@@ -452,7 +452,7 @@ void MainWindow::refreshDebugView(){
     if(s.lastDebug<0)m_debugLabel->setText(axis+QStringLiteral(" · 等待本轴D0调试反馈"));
     else{
         const QStringList errors={QStringLiteral("无"),QStringLiteral("轴未实现"),QStringLiteral("参数非法"),QStringLiteral("指令未实现"),QStringLiteral("未使能/编码器无有效反馈"),QStringLiteral("队列满"),QStringLiteral("运行期编码器配置不支持"),QStringLiteral("位置运动中拒绝换指令"),QStringLiteral("初始化未就绪"),QStringLiteral("切换模式前需停车"),QStringLiteral("CH0输出接线未确认"),QStringLiteral("采样忙/需退出闭环"),QStringLiteral("采样中参数锁定"),QStringLiteral("采样ID/轴不匹配"),QStringLiteral("PID Flash写入失败"),QStringLiteral("PID Flash分区/芯片不支持")};
-        m_debugLabel->setText(QStringLiteral("%1 | 设备tick=%2ms | 调试序号=%3 | zone=%4（0串级/1微步）| busy=%5 | 到位=%6 | 使能=%7 | 看门狗=%8\n采样序号=%9 | 编码器状态=0x%10 | 错误帧=%11 | 最近拒绝原因=%12 | 拒绝计数低字节=%13")
+        m_debugLabel->setText(QStringLiteral("%1 | 设备tick=%2ms | 调试序号=%3 | zone=%4（0串级纠偏/1微步/2串级保持·I冻结）| busy=%5 | 到位=%6 | 使能=%7 | 看门狗=%8\n采样序号=%9 | 编码器状态=0x%10 | 错误帧=%11 | 最近拒绝原因=%12 | 拒绝计数低字节=%13")
             .arg(axis).arg(d.tick).arg(d.sequence).arg(d.zone).arg(d.busy).arg(d.inPosition).arg(d.enabled).arg(d.watchdog).arg(d.sampleSequence)
             .arg(d.encoderStatus,4,16,QChar('0')).arg(d.encoderErrors).arg(d.lastError<errors.size()?errors[d.lastError]:QString::number(d.lastError)).arg(d.rejectedLowByte));
     }
@@ -709,14 +709,14 @@ void MainWindow::saveSmokeScreenshot(const QString &path){
         if(profile()==tt::Profile::Document){
             m_demoTimer.stop();views->setCurrentIndex(0);controls->setCurrentIndex(0);motion->setCurrentIndex(0);
             tt::Telemetry t;t.hasStatus=true;t.status[0]=0x60;t.status[2]=0x29;
-            for(int i=0;i<50;++i){tt::DebugData d;d.axis=0;d.tick=20000+i*50;d.target=104;d.referencePosition=104;d.enabled=1;d.inPosition=1;d.zone=1;d.encoderStatus=11;
+            for(int i=0;i<50;++i){tt::DebugData d;d.axis=0;d.tick=20000+i*50;d.target=104;d.referencePosition=104;d.enabled=1;d.inPosition=1;d.zone=2;d.encoderStatus=11;
                 d.rawPosition[0]=quint32((104+.00003*std::sin(i*.3))*33554432./360.);d.output=.005;d.hasMotionParameters=true;d.vmax=d.acc=d.dec=d.jerk=10;
                 t.position[0]=d.rawPosition[0]*360./33554432.;t.position[2]=50;t.hasVelocity.fill(true);ingest(t);ingestDebug(d);}
             m_dashboard->setTask(0);updateUi();QApplication::processEvents();ok=grab().save(path+".position.png")&&ok;
             // Offline regression scene: cross a full turn, then settle near 200deg.
             // An unwrapped curve used to show 560deg while the card showed 200deg.
             t.status[0]=0x20;
-            for(int i=0;i<=350;++i){tt::DebugData d;d.axis=0;d.tick=30000+i*50;d.target=d.referencePosition=200;d.enabled=1;d.zone=1;d.encoderStatus=11;
+            for(int i=0;i<=350;++i){tt::DebugData d;d.axis=0;d.tick=30000+i*50;d.target=d.referencePosition=200;d.enabled=1;d.zone=2;d.encoderStatus=11;
                 const double rawAngle=i<=100?250.+i*3.1006376:560.06376+.00003*std::sin(i*.3);
                 d.rawPosition[0]=quint32(std::fmod(rawAngle,360.)*33554432./360.);d.hasMotionParameters=true;d.vmax=d.acc=d.dec=d.jerk=10;
                 t.position[0]=d.rawPosition[0]*360./33554432.;ingest(t);ingestDebug(d);}

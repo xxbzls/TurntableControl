@@ -22,11 +22,14 @@ typedef struct {
     float target_acceleration,jerk;
     double ramp_velocity,ramp_acceleration;
     uint8_t shape;
+    uint8_t fast_target; /* Diagnostic marker only; no control-state change. */
     VelCtrl_Diagnostics_t diag;
     float i, err_last, out_v;
     uint8_t enabled, en_pending, watchdog;
     float i_limit;
     uint8_t output_hold;
+    uint8_t integrator_hold; /* Keep learned load bias; P/D and DAC remain active. */
+    int8_t bias_recovery_direction;
     uint16_t last_seq;
     uint32_t last_pos;
     uint8_t vel_first;
@@ -80,8 +83,11 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     s->enabled = 0u;
     s->en_pending = 0u;
     s->i = 0.0f;
+    s->integrator_hold = 0u;
+    s->bias_recovery_direction = 0;
     s->err_last = 0.0f;
     s->target_ramp = 0.0f;
+    s->fast_target = 0u;
     s->ramp_velocity = s->ramp_acceleration = 0.0;
     memset(&s->diag,0,sizeof(s->diag));
     s->out_v = 0.0f;
@@ -116,7 +122,7 @@ void VelCtrl_InitAxis(uint8_t axis)
 static void vel_measure(VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
 {
     uint16_t dseq = (uint16_t)(e->sample_seq - s->last_seq);
-    s->diag.sample_delta=dseq;
+    s->diag.sample_delta=dseq<=20u?dseq:0u; /* Rejected gaps are not new speed computations. */
 
     if (s->vel_first != 0u) {
         s->vel_first = 0u;
@@ -203,6 +209,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
 
     const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
     float u = 0.0f;
+    s->diag.bias_recovery = 0u;
 
     if (FPGA_IO_Ready() == 0u) {
         vel_stop_internal(axis, s);
@@ -240,8 +247,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
          * 对应轴DAC每拍仅由pos_ctrl一个写者——消除双写竞态（1ms刷新边界
          * 偶尔落在两写之间时，陈旧/饱和的内环输出会泄漏到真实输出） */
         s->target_ramp = 0.0f;
+        s->fast_target = 0u;
         s->ramp_velocity=s->ramp_acceleration=0;
-        s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=0;
+        s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=s->diag.command_used=0;
         s->i = 0.0f;
         s->err_last = 0.0f;
         s->out_v = 0.0f;
@@ -264,14 +272,32 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         }
 
         if(!s->shape){s->ramp_velocity=s->target_ramp;s->ramp_acceleration=0;}
-        s->diag.command_acceleration=s->shape?(float)s->ramp_acceleration:(s->target_ramp-previous_command)*1000.f;
+        /* Position has already written target_ramp for this PID cycle.
+         * Preserve the prior consumed command only for aligned diagnostics.
+         * The rate ramp and all PID/output calculations remain unchanged. */
+        s->diag.command_acceleration=s->fast_target?
+            (s->target_ramp-s->diag.command_used)*1000.f:
+            s->shape?(float)s->ramp_acceleration:(s->target_ramp-previous_command)*1000.f;
+        s->diag.command_used=s->target_ramp;
         /* PID（1ms）：P+I(clamping抗饱和)+D */
         {
             float err = s->target_ramp - s->vel_filt;
             float p = s->kp * err;
             float d = s->kd * (err - s->err_last) * 1000.0f;
-            float i_new = s->i + s->ki * err * 0.001f;
+            float i_new = s->integrator_hold ? s->i : s->i + s->ki * err * 0.001f;
             float sat;
+
+            /* A stalled terminal correction can inherit the opposite travel
+             * bias. Unwind that bias gradually, never add reinforcing bias,
+             * never clear the supporting integral on arrival. The position
+             * loop withdraws this hint as soon as encoder progress resumes. */
+            if (axis == 0u && !s->integrator_hold &&
+                (float)s->bias_recovery_direction * s->i < 0.0f) {
+                i_new += (float)s->bias_recovery_direction *
+                         VEL_CTRL_CH0_BIAS_RECOVERY_VPS * 0.001f;
+                if (i_new * s->i < 0.0f) i_new = 0.0f;
+                s->diag.bias_recovery = 1u;
+            }
 
             s->err_last = err;
             /* 条件积分限幅（位置终段收紧用）：限住积分储能在摩擦死区
@@ -295,8 +321,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     } else {
         /* 未使能：输出0V，控制器保持清零（斜坡从0软起） */
         s->target_ramp = 0.0f;
+        s->fast_target = 0u;
         s->ramp_velocity=s->ramp_acceleration=0;
-        s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=0;
+        s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=s->diag.command_used=0;
         s->i = 0.0f;
         s->err_last = 0.0f;
     }
@@ -305,18 +332,36 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(s->out_v));
 }
 
+void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s != 0) s->integrator_hold = hold ? 1u : 0u;
+}
+
+void VelCtrl_SetBiasRecoveryAxis(uint8_t axis, int8_t direction)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s != 0 && axis == 0u)
+        s->bias_recovery_direction = direction > 0 ? 1 : direction < 0 ? -1 : 0;
+}
+
 void VelCtrl_SetOutputHoldAxis(uint8_t axis, uint8_t hold)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return;
 
     s->output_hold = hold;
+    if (hold != 0u) s->fast_target = 0u;
 }
 
 int VelCtrl_SetTargetAxis(uint8_t axis, float dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return -1;
+
+    s->fast_target = 0u;
+    s->integrator_hold = 0u; /* Explicit rate command must not inherit position I hold. */
+    s->bias_recovery_direction = 0;
 
     if (dps > VEL_CTRL_TARGET_LIMIT)  dps = VEL_CTRL_TARGET_LIMIT;
     if (dps < -VEL_CTRL_TARGET_LIMIT) dps = -VEL_CTRL_TARGET_LIMIT;
@@ -337,6 +382,7 @@ void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
     s->target_set = dps;
     s->target_ramp = dps;
     s->ramp_velocity=dps;s->ramp_acceleration=0;
+    s->fast_target = (s->enabled != 0u && s->output_hold == 0u) ? 1u : 0u;
 }
 
 int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2)
@@ -357,6 +403,7 @@ void VelCtrl_ResetIntegratorAxis(uint8_t axis)
     /* 位置环旁路速度环期间每拍调用：积分与D记忆保持清零，
      * 防止旁路期间隐秘积甩、切回速度环时残量甩出。 */
     s->i = 0.0f;
+    s->integrator_hold = 0u;
     s->err_last = 0.0f;
 }
 

@@ -353,3 +353,39 @@ The original.0001/50ms thresholds came from uploadedRAR code, not a user-confirm
 CH0 window1/3600deg,50ms, high-precision count-based arrival error. CH2 old0.0001deg/microstep unchanged. No PID default or Flash record changes.
 217tests pass; Keil0errors0warnings Code58412 RO1144 RW1240 ZI204344. HEX E98BDE02380DBA7172A5127B5BF9A582E1BA7D25EF0755E95A0585D673C07F64, no PID-sector overlap.
 Candidate not yet flashed. Multi-angle plan100,10,1,10,45,90,100,180,270,359,1deg, vmax1dps, existing acc/dec/jerk10; no scan motion commands sent yet.
+
+2026-11-03 user-flashed 1-arcsec COM4 multi-angle characterization:
+Restored CH0 RAM velocity PID .40/.44/0, position PID8/0/0; vmax1dps, positionacc/dec/jerk10. Both enables restored under prior explicit user authorization; no CH2 motion/PID or Flash writes.
+Completed11 motion captures:100,10,1,10,45,90,100,180,270,359,1deg including359->1 shortest-path crossing. Only1/11 initial last10s windows had all samples within1arcsec and all in-position; the other segments did not meet that observation-window criterion. Dynamic overshoot .158258.. .255926deg remains.
+Separate100deg extended hold last10s maxabs .000123978deg,201/201 in-position; recording gap means first stable settling time is unknown. Final1deg60s hold maxabs .000463963deg,753/1201 in-position; final10s maxabs .000201225deg,201/201 in-position. Short terminal windows do not prove sustained full-angle performance.
+All16 completed TX records audited:CH1NOP;CH2only authorized enable/NOP;no CH2 motion or Flash save. CH2 drift at first long move approx-.02734deg; CH2 is enabled zero-velocity control, not position holding. User reported normal operation/no hand contact.
+FinalCOM4 handle closed; CH0 target1deg remains in closed-loop, both enables retained. FinalD0 CH0.999863148deg,watchdog0,encoder_errors0,zone0;CH2revision0. No firmware algorithm changes during these tests. Raw16captures,TX metadata,hashes,and plots kept locally in validation/live_1arcsec_scan_20261103_211527; no raw data uploaded.
+
+2026-11-03 CH0 distance-braking and terminal-integral-hold candidate (NOT flashed):
+CH0 now previews command braking distance with actual remaining angle, nonzero acceleration, deceleration and jerk; command rate/jerk limits retained. Adds quiet terminal I-hold hysteresis0.5arcsec enter/0.75arcsec exit,50ms; learned bias/P-D/DAC remain active. Arrival remains1arcsec/50ms. CH2 logic and velocity-mode PI/S-ramp retained; defaultsacc/dec/jerk remain10/10/10.
+D0zone2 denotes cascade I-hold; Qt title20261103 brake/hold candidate and labels updated. Frame sizes unchanged.
+232tests pass: protocol22 GUI45 firmware35 motion93 FPGA9 transport14 PID-store14. Includes quantized follower lag20/50/100ms, parameter variants, reverse retarget while lowering deceleration, retained I/output, hysteresis release, mode isolation and watchdog. Separate feature-disabled stress build intentionally fails new regression limits, confirming issue detection; NOT counted as passing validation.
+Synthetic20ms-lag100deg: feature-disabledovershoot.203288deg vs candidate.011224deg;100ms-lag10deg candidate still.086381deg. These are command-following models, not identified motor/drive or measured physical improvements. Static friction and true1ms ISR margin require board tests.
+Keil0errors0warnings Code59908 RO1144 RW1256 ZI204344. HEXchecksums/ranges verified:lastbyte0x0800EEDF,no PID reserved-sector overlap. Packaged smoke with Windows-system-onlyPATH exits0; screenshot visually confirms zone2 cascade I-hold and correct single-turn angle.
+HEX SHA256 0484F0D9924A33BCEB315795C7863D5B5E1F5BFC8DDB818C8E3AEE652094E6B0
+EXE SHA256 443E3A65D10F6010E45FCB1D465E4BF02DFE6E4622E072835F04DB4E9B2DC382
+Package dist-brake-hold-20261103. No COM4 access, board flash, physical motion or Flash writes in this change; user Keil uvoptx edits preserved. After user flash, keep disabled and verify/restoreRAM velocity.4/.44/0 position8/0/0 before controlled comparison; existing Flash may still hold position5/0/15.
+
+2026-11-03 user-flashed brake/hold v1 live COM4 comparison:
+BootreadCH0 velocity.40/.44/0,position5/0/15; restoredRAM position8/0/0 and authorized both enables,CH0motion only. Flashed packageHEX0484F0D9924A33BCEB315795C7863D5B5E1F5BFC8DDB818C8E3AEE652094E6B0;D0zone2observed.
+Atvmax1,A/D/J10:1->10overshoot.037727deg(previous.253538);90->100.017107(previous.231082);100->10.002656(previous.198404);10->1.004278(previous.158258). Preceding conditions differ,not randomizedA/B.
+10deg60s maxabs.000145435,1201/1201arrived.100deg60s maxabs.000456572,768/1201arrived. Continuous reverse10/1 final60s maxabs.000348091/.000415802,952/1201 and1028/1201arrived;final10s both201/201. First boot small move also drifted out of band. Sustained full-angle1arcsec is NOT achieved.
+Trialpositionjerk5only:positive10overshoot.046493deg,last60max.000510216;negative1overshoot.004525,last60max.000292301. Not consistently better;restoredpositionjerk10,acc/dec10. NoFlashsave.
+15captures/16TXaudited;allchecksumerrors0,CH2revisionalways0,noCH2motion/PID ordisable. User confirmed first1->10normal/noabnormal. FinalCH0target1,angle1.000034809,PID.4/.44/0 and8/0/0,bothenabled,COM4closed. Rawdata validation/live_brake_hold_COM4_20261103_215858 remains local.
+
+2026-11-03 hold-position-P v2 candidate (NOT flashed):
+RemovedCH0holdoverridew=0;positionP/velocitydamping remain active whileIincrementfreezes. Arrival1arcsec/50ms,braking,CH2,velocitymode,Flash/defaultPID andA/D/J10 unchanged.
+233tests pass(protocol22 GUI45 firmware35 motion94 FPGA9 transport14 store14). New regression verifies nonzero position correction in hold with I unchanged. Keil0errors0warnings Code59892 RO1144 RW1256 ZI204344. HEXlast0x0800EECF,no PID reserved-sector overlap. Packaged smoke Windows-system-onlyPATH exit0. V2not burned;physical records above remainv1.
+HEX8140362D89A28841478F61A97E6E5220989CA1044330ABB2C6449260D9294EE6
+EXEFA2A3D75AFDB08B53A02330C0944D6DEC0F69A943925036FF60A1320423735C5
+Package dist-hold-position-p-20261103;priorv1 package preserved unchanged. User Keiluvoptx retained. After user burn,keepdisabled,verifyRAM before next livecomparison.
+
+2026-11-07 current source snapshot:
+Control sources retain the restored Nov5 baseline; Nov6 approach/stiction/30ms-reserve experiments are not included. Current source adds diagnostic-only D5 consumed-command alignment and position-command acceleration diagnostics. PID/output calculation block is unchanged by this diagnostic patch. D5 wire version/length unchanged; historical records require their original firmware context.
+Qt identifies cascade correction/microstep/integrator hold; new packages must be under Release. Main Keil project and shared-source velocity-verification project retained. No engineering compilation, new EXE/HEX generation, flashing, serial commands or device parameter/Flash writes were performed for this Git snapshot. Newly added C/C++ test sources have NOT been rebuilt in this snapshot task; earlier counts above are historical.
+Position overshoot <=2arcsec, repeatability and sustained +/-1arcsec remain unqualified. Both-enable dependency reported onsite remains unresolved. Read 04_交付资料/版本说明_20261107_当前源码快照.md before building/testing. Raw measurements, field scripts, rollback files, external reference records and unfinished reports remain local.

@@ -1,7 +1,7 @@
 param(
     [string]$QtBin = 'D:\Qt\Qt5.9.9\5.9.9\mingw53_32\bin',
     [string]$MingwBin = 'D:\Qt\Qt5.9.9\Tools\mingw530_32\bin',
-    [string]$PackageDir = 'dist-rate-diagnostics-20261102',
+    [string]$PackageDir = 'Release',
     [string]$PackageExeName = 'TurntableDebugger.exe',
     [switch]$RunTests,
     [switch]$Package,
@@ -48,7 +48,13 @@ if ($RunTests) {
     }
 }
 if ($Package) {
-    $dist = Join-Path $projectRoot $PackageDir
+    $releaseRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'Release'))
+    $dist = [IO.Path]::GetFullPath((Join-Path $projectRoot $PackageDir))
+    $releasePrefix = $releaseRoot + [IO.Path]::DirectorySeparatorChar
+    if (!$dist.Equals($releaseRoot, [StringComparison]::OrdinalIgnoreCase) -and
+        !$dist.StartsWith($releasePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'PackageDir must be Release or a subdirectory of Release.'
+    }
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     if ($SkipFirmware -and (Test-Path -LiteralPath (Join-Path $dist 'firmware'))) { throw 'UI-only target already contains firmware; choose a new package directory.' }
     $exe = Join-Path $dist $PackageExeName
