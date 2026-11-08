@@ -1,0 +1,71 @@
+{
+  "file": "continuousI_rebuilt_10_to100.rx.bin",
+  "status": "completed",
+  "parser": {
+    "bad_checksum": 0,
+    "discarded": 11,
+    "remaining": 0
+  },
+  "target": 100.0,
+  "overshoot_arcsec": 5.2700042724609375,
+  "first_arrival_s": 94.2,
+  "reference_end_s": 90.60000000000001,
+  "trailing_arrived_s": 85.7,
+  "arrival_dropouts": 0,
+  "tail60": {
+    "error_arcsec": {
+      "n": 601,
+      "mean": -0.06722927886912113,
+      "std": 0.08047821150640058,
+      "rms": 0.10486428593439714,
+      "max_abs": 0.2875328063964844,
+      "peak_to_peak": 0.5021095275878906
+    },
+    "arrived": 601,
+    "samples": 601,
+    "duration_s": 60.0,
+    "passed": true
+  },
+  "max_DA": 0.4453352093696594,
+  "basic_100Hz_overshoot_arcsec": 5.399999999974625,
+  "maximum_sampled_overshoot_arcsec": 5.399999999974625,
+  "first_crossing_D0_s": 91.2,
+  "max_CH2_delta_deg": 0.002849999999995134,
+  "cruise_1s_speed_error": {
+    "n": 8610,
+    "mean": -9.260627177700246e-05,
+    "rms": 0.0033977904004088215,
+    "std": 0.003396528180883813,
+    "minimum": -0.009850000000000025,
+    "maximum": 0.007530000000000037,
+    "peak_absolute": 0.009850000000000025
+  },
+  "cruise_speed_005_sampled_pass": false,
+  "tail60_basic": {
+    "error_arcsec": {
+      "n": 6001,
+      "mean": 0.00085785702435741,
+      "rms": 0.08965710383800102,
+      "std": 0.08965299967064044,
+      "minimum": -0.32400000000052387,
+      "maximum": 0.2519999999776701,
+      "peak_absolute": 0.32400000000052387
+    },
+    "arrival_dropouts": 0,
+    "duration_s": 60.0,
+    "passed": true
+  },
+  "captured_1khz_peak_overshoot_arcsec": 5.385875701904297,
+  "capture_samples": 2048,
+  "position_2arcsec_sampled_pass": false,
+  "velocity_PID": [
+    0.4000000059604645,
+    10.800000190734863,
+    0.0
+  ],
+  "position_PID": [
+    8.0,
+    0.0,
+    0.0
+  ]
+}

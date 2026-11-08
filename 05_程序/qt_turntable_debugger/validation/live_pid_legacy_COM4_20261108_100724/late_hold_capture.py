@@ -26,16 +26,33 @@ class LateHoldCapture(PositionCapture):
         matching=abs((d['target']-self.target+180)%360-180)<1e-5
         if self.state=='recording' and matching:
             error=(self.target-d['angle']+180)%360-180
-            if d['in_position'] and not self.arrived_once:
+            observations=[('D0',error)]
+            basic=getattr(run,'basic',None)
+            basic_time=getattr(run,'basic_time',0)
+            # D0 is slower than the 100Hz basic reply. A short holding spike
+            # can reset the 50ms arrival timer without appearing in D0 at all.
+            basic_valid=(basic is not None and 'angle0' in basic and
+                basic_time>getattr(self,'arm_host',0) and 0<=now-basic_time<.2 and
+                basic.get('status0',0)&0x2f==0x20)
+            if basic_valid:
+                observations.append(('basic',(self.target-basic['angle0']+180)%360-180))
+            arrived=d['in_position'] or (basic_valid and not d['busy'] and basic['status0']&64)
+            if arrived and not self.arrived_once:
                 self.arrived_once=True
                 run.event('late_hold_observer_first_arrival',capture_id=self.capture_id)
-            if -self.direction*error>0:
+            if any(-self.direction*e>0 for _,e in observations):
                 self.crossed_once=True
             if self.trigger_reason is None:
-                if self.crossed_once and -self.direction*error>2/3600:
-                    self.trigger(run,'excursion_above_2arcsec',now)
-                elif self.arrived_once and abs(error)>1/3600:
-                    self.trigger(run,'arrival_departure_above_1arcsec',now)
-                elif finish:
+                for source,e in observations:
+                    reason=None
+                    if self.crossed_once and -self.direction*e>2/3600:
+                        reason='excursion_above_2arcsec'
+                    elif self.arrived_once and abs(e)>1/3600:
+                        reason='arrival_departure_above_1arcsec'
+                    if reason:
+                        run.event('late_hold_error_observed',source=source,error_arcsec=e*3600)
+                        self.trigger(run,('basic_' if source=='basic' else '')+reason,now)
+                        break
+                if self.trigger_reason is None and finish:
                     self.trigger(run,'hold_end_without_excursion',now,delay=0)
         super().step(run,now=now,finish=finish)

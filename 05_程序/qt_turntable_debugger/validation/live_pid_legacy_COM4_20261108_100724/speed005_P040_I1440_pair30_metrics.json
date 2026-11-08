@@ -1,0 +1,98 @@
+{
+  "status": "completed",
+  "parser": {
+    "bad_checksum": 0,
+    "discarded": 43,
+    "remaining": 0
+  },
+  "segments": [
+    {
+      "stage": "P040_I1440",
+      "p": 0.4,
+      "ki": 14.4,
+      "direction": 1,
+      "duration_s": 30.0,
+      "sampled_realtime_error": {
+        "n": 751,
+        "mean": -0.0008855526361579742,
+        "rms": 0.015990616552828303,
+        "std": 0.015966076984287036,
+        "minimum": -0.05956852436065674,
+        "maximum": 0.06450009346008301,
+        "peak_absolute": 0.06450009346008301
+      },
+      "net_speed": 0.9998785257339478,
+      "max_abs_da": 0.42068231105804443,
+      "firmware_1s_error": {
+        "n": 2980,
+        "mean": -5.774496644295168e-05,
+        "rms": 0.00239072956487115,
+        "std": 0.002390032085809624,
+        "minimum": -0.005789999999999962,
+        "maximum": 0.005519999999999969,
+        "peak_absolute": 0.005789999999999962
+      },
+      "firmware_1s_within_001_count": 2980,
+      "firmware_1s_within_limit_count": 2917,
+      "firmware_1s_all_received_windows_pass": false,
+      "encoder_window_error": {
+        "n": 745,
+        "mean": -5.385859700657377e-05,
+        "rms": 0.002390802654463656,
+        "std": 0.002390195930069112,
+        "minimum": -0.005694389343261719,
+        "maximum": 0.005495786666870117,
+        "peak_absolute": 0.005694389343261719
+      },
+      "window_duration_range_s": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "stage": "P040_I1440",
+      "p": 0.4,
+      "ki": 14.4,
+      "direction": -1,
+      "duration_s": 30.0,
+      "sampled_realtime_error": {
+        "n": 751,
+        "mean": -0.000294532423489262,
+        "rms": 0.01458589199020919,
+        "std": 0.014582917945375754,
+        "minimum": -0.04653763771057129,
+        "maximum": 0.046122074127197266,
+        "peak_absolute": 0.04653763771057129
+      },
+      "net_speed": -1.0000101327896118,
+      "max_abs_da": 0.5307303667068481,
+      "firmware_1s_error": {
+        "n": 2980,
+        "mean": -2.2627516778522927e-05,
+        "rms": 0.00229537055978145,
+        "std": 0.0022952590272550606,
+        "minimum": -0.0045200000000000795,
+        "maximum": 0.005920000000000036,
+        "peak_absolute": 0.005920000000000036
+      },
+      "firmware_1s_within_001_count": 2980,
+      "firmware_1s_within_limit_count": 2935,
+      "firmware_1s_all_received_windows_pass": false,
+      "encoder_window_error": {
+        "n": 745,
+        "mean": -2.3331418133422032e-05,
+        "rms": 0.0022956782840612353,
+        "std": 0.0022955597201637385,
+        "minimum": -0.0044765472412109375,
+        "maximum": 0.0058553218841552734,
+        "peak_absolute": 0.0058553218841552734
+      },
+      "window_duration_range_s": [
+        1.0,
+        1.0
+      ]
+    }
+  ],
+  "incomplete_segments": [],
+  "one_second_speed_error_limit_dps": 0.005
+}

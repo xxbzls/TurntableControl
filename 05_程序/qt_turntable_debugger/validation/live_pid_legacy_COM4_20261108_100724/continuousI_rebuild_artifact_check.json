@@ -1,0 +1,29 @@
+{
+  "artifacts": [
+    {
+      "file": "H743_baseApp.axf",
+      "bytes": 572828,
+      "changed_since_previous_attempt": true,
+      "sha256": "9b79659fca04b8c0dd7d9b98d47b44a285a10ade46ef9e953c03d22325106c2e",
+      "mtime_ns": 1794111995546680700
+    },
+    {
+      "file": "H743_baseApp.hex",
+      "bytes": 179990,
+      "changed_since_previous_attempt": true,
+      "sha256": "e6b6911b1593ba7087b805d4b052248cac25b11601dd60c9f2d075c6e8007a4e",
+      "mtime_ns": 1794111995624726500
+    },
+    {
+      "file": "pos_ctrl.o",
+      "bytes": 67988,
+      "changed_since_previous_attempt": true,
+      "sha256": "4bcf0758d73e7b00c206237cd4c1c9cfab0520bdf8f9243ae9fd8cac4597c233",
+      "mtime_ns": 1794111995357727000
+    }
+  ],
+  "build_elapsed": [
+    "00:00:03"
+  ],
+  "compiled_pos_ctrl": true
+}

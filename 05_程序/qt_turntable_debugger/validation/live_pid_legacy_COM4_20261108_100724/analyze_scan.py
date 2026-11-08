@@ -68,7 +68,9 @@ def main():
     rows = [r for r in rows if r['axis'] == 0]
     basic = timed_basic(raw.read_bytes())
     events = outcome['events']
-    result = dict(status=outcome['status'], parser=parser, segments=[], incomplete_segments=[])
+    speed_limit = outcome.get('acceptance', {}).get('one_second_speed_error_dps', .01)
+    result = dict(status=outcome['status'], parser=parser, segments=[], incomplete_segments=[],
+                  one_second_speed_error_limit_dps=speed_limit)
     for event in events:
         if not event['name'].endswith('_measurement_start'):
             continue
@@ -103,6 +105,8 @@ def main():
             max_abs_da=max(abs(r['output']) for r in part),
             firmware_1s_error=stats(measured),
             firmware_1s_within_001_count=sum(abs(x)<=.01 for x in measured),
+            firmware_1s_within_limit_count=sum(abs(x)<=speed_limit for x in measured),
+            firmware_1s_all_received_windows_pass=all(abs(x)<=speed_limit for x in measured),
             encoder_window_error=stats(window_errors),
             window_duration_range_s=[min(durations), max(durations)]))
     (folder/(tag+'_metrics.json')).write_text(json.dumps(result,indent=2),encoding='utf-8')

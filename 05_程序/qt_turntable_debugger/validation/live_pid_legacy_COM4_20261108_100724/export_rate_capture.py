@@ -53,12 +53,15 @@ class Download(Run):
 
 def main():
     folder=Path(__file__).resolve().parent
-    tag=sys.argv[1]; assert tag in ('positive_stop','negative_stop','P040_steady','zero_noise','P048_I044_steady','P048_I096_steady','P064_I066_steady','frozen_I_diagnostic','P100_I066_steady','P040_I120_negative_steady','P040_I180_negative_steady','P040_I260_negative_steady','P040_I260_repeat_negative_steady','P040_I400_negative_steady','P040_I600_negative_steady','P040_I900_negative_steady','P040_I1080_negative_steady'); r=Download(folder,tag+'_download'); result={}; disabled=False; initial=None; records=[]
+    tag=sys.argv[1]; assert tag in ('positive_stop','negative_stop','P040_steady','zero_noise','P048_I044_steady','P048_I096_steady','P064_I066_steady','frozen_I_diagnostic','P100_I066_steady','P040_I120_negative_steady','P040_I180_negative_steady','P040_I260_negative_steady','P040_I260_repeat_negative_steady','P040_I400_negative_steady','P040_I600_negative_steady','P040_I900_negative_steady','P040_I1080_negative_steady','P040_I1800_negative_steady','P040_I1980_repeat_negative_steady','P040_I2160_repeat_negative_steady','P040_I2520_fullstroke_negative_steady')
+    if any((folder/(tag+s)).exists() for s in ('_download.rx.bin','_download.json','_1khz.csv')):
+        raise RuntimeError('Refusing to overwrite a frozen export')
+    r=Download(folder,tag+'_download'); result={}; disabled=False; initial=None; records=[]
     try:
         r.port=CaptureTap(); r.pump(1.4); r.require()
         p=r.p[0]; d=r.d[0]
         if p['capture_state']!=3 or p['capture_axis']!=0 or p['lpf']!=.5 or d['busy']:
-            raise RuntimeError('Frozen cascaded-10ms CH0 capture required')
+            raise RuntimeError('Frozen CH0 capture with original IIR feedback required')
         if abs(d['velocity'])>.1 or abs(d['command'])>.01 or abs(r.basic['mean_velocity0'])>.01:
             raise RuntimeError('CH0 is not quiet enough for relay transition')
         if not (d['enabled'] and r.basic['status2']&32): raise RuntimeError('Expected both enabled before export')

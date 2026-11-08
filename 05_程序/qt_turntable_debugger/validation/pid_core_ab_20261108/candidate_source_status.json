@@ -1,7 +1,7 @@
 {
   "date": "2026-11-08",
-  "status": "continuous_PI_hold_comparison_pending_user_Keil_build_flash",
-  "main_project": "05_\u7a0b\u5e8f/\u8f6c\u53f0\u7a0b\u5e8f20261028/H743_baseApp/MDK-ARM/H743_baseApp.uvprojx",
+  "status": "hold_disabled_I2520_speed_passed_position_not_fully_met",
+  "main_project": "05_程序/转台程序20261028/H743_baseApp/MDK-ARM/H743_baseApp.uvprojx",
   "tested_rollback_commit": "19bedec",
   "changes": [
     "Terminal feedback gate uses active measurement span instead of disabled moving-average length",
@@ -12,8 +12,39 @@
   "C_Cpp_regressions_executed": false,
   "position_maximum_overshoot_requirement_not_yet_met": true,
   "tested_previous_candidate": "bc6798a",
-  "previous_candidate_retest_metrics": "05_\u7a0b\u5e8f\\qt_turntable_debugger\\validation\\live_pid_legacy_COM4_20261108_100724\\holdfix_retest_status.json",
+  "previous_candidate_retest_metrics": "05_程序\\qt_turntable_debugger\\validation\\live_pid_legacy_COM4_20261108_100724\\holdfix_retest_status.json",
   "next_main_target_define": "POS_CTRL_CH0_HOLD_ENABLE=0",
   "previous_candidate_retest_max_1khz_excursion_arcsec": 3.9610862731933594,
-  "previous_candidate_cruise_1s_speed_error_dps": 0.00956
+  "previous_candidate_cruise_1s_speed_error_dps": 0.00956,
+  "tested_source_commit": "da0c1ca46fd8de30d630e0a5eb772115aedde434",
+  "runtime_hold_disabled_confirmed": true,
+  "continuous_PI_retest_metrics": "../live_pid_legacy_COM4_20261108_100724/continuousI_rebuilt_retest_status.json",
+  "latest_position_sampled_peak_arcsec": {
+    "negative": 1.8719999999802894,
+    "positive": 1.3320000000135224
+  },
+  "current_speed_goal_dps": 0.005,
+  "speed_measurement_window_seconds": 1,
+  "tested_main_hold_enable": 0,
+  "velocity_PID": [
+    0.4,
+    25.2,
+    0
+  ],
+  "position_PID": [
+    8,
+    0,
+    0
+  ],
+  "latest_position_tail60_basic_peak_arcsec": {
+    "negative": 0.39600000002337765,
+    "positive": 1.0799999999335341
+  },
+  "speed_90s_pair_peak_errors_dps": [
+    0.00442,
+    0.00493
+  ],
+  "speed_005_passed_for_tested_scope": true,
+  "position_all_requirements_met": false,
+  "next_plan": "Fixed I25.2 A/B comparison of position holding with HOLD_ENABLE=1; do not change gains, planner or thresholds at the same time."
 }

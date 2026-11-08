@@ -9,7 +9,8 @@ from live_ch0_position import Run, Port, query, control
 
 folder=Path(__file__).resolve().parent
 tag=sys.argv[1] if len(sys.argv)>1 else 'holdfix_restore_enables'
-if tag not in ('holdfix_restore_enables','continuousI_restore_enables'):
+if tag not in ('holdfix_restore_enables','continuousI_restore_enables',
+               'continuousI_rebuild_restore_enables'):
     raise RuntimeError('Unknown restore phase')
 if (folder/(tag+'.rx.bin')).exists():
     raise RuntimeError('Refusing to overwrite restore data')

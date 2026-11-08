@@ -1,0 +1,90 @@
+{
+  "source_commit": "da0c1ca46fd8de30d630e0a5eb772115aedde434",
+  "runtime_hold_disabled_confirmed": true,
+  "velocity_PID": [
+    0.4,
+    10.8,
+    0
+  ],
+  "position_PID": [
+    8,
+    0,
+    0
+  ],
+  "position_A_D_J": [
+    10,
+    10,
+    10
+  ],
+  "position_vmax": 1,
+  "firmware_compiled_by_agent": false,
+  "position_requirement_met": false,
+  "comparisons": [
+    {
+      "tag": "continuousI_rebuilt_100_to10",
+      "target": 10,
+      "direction": -1,
+      "maximum_sampled_overshoot_arcsec": 3.8880000000062864,
+      "captured_1khz_peak_arcsec": 3.883838653564453,
+      "tail60": {
+        "error_arcsec": {
+          "n": 601,
+          "mean": 0.008026097657874896,
+          "std": 0.09124731317694111,
+          "rms": 0.09159962011725002,
+          "max_abs": 0.2918243408203125,
+          "peak_to_peak": 0.5793571472167969
+        },
+        "arrived": 601,
+        "samples": 601,
+        "duration_s": 60.0,
+        "passed": true
+      },
+      "arrival_dropouts": 1,
+      "cruise_1s_speed_error": {
+        "n": 8620,
+        "mean": 7.398259860788856e-05,
+        "rms": 0.003245382271857545,
+        "std": 0.0032445388987636537,
+        "minimum": -0.006299999999999972,
+        "maximum": 0.009610000000000007,
+        "peak_absolute": 0.009610000000000007
+      },
+      "speed_005_pass": false,
+      "position_2arcsec_pass": false
+    },
+    {
+      "tag": "continuousI_rebuilt_10_to100",
+      "target": 100,
+      "direction": 1,
+      "maximum_sampled_overshoot_arcsec": 5.399999999974625,
+      "captured_1khz_peak_arcsec": 5.385875701904297,
+      "tail60": {
+        "error_arcsec": {
+          "n": 601,
+          "mean": -0.06722927886912113,
+          "std": 0.08047821150640058,
+          "rms": 0.10486428593439714,
+          "max_abs": 0.2875328063964844,
+          "peak_to_peak": 0.5021095275878906
+        },
+        "arrived": 601,
+        "samples": 601,
+        "duration_s": 60.0,
+        "passed": true
+      },
+      "arrival_dropouts": 0,
+      "cruise_1s_speed_error": {
+        "n": 8610,
+        "mean": -9.260627177700246e-05,
+        "rms": 0.0033977904004088215,
+        "std": 0.003396528180883813,
+        "minimum": -0.009850000000000025,
+        "maximum": 0.007530000000000037,
+        "peak_absolute": 0.009850000000000025
+      },
+      "speed_005_pass": false,
+      "position_2arcsec_pass": false
+    }
+  ]
+}

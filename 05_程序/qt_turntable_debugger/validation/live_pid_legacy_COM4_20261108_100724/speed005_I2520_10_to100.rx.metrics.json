@@ -1,0 +1,34 @@
+{
+  "file": "speed005_I2520_10_to100.rx.bin",
+  "status": "completed",
+  "parser": {
+    "bad_checksum": 0,
+    "discarded": 0,
+    "remaining": 0
+  },
+  "target": 100.0,
+  "overshoot_arcsec": 1.1372566223144531,
+  "first_arrival_s": 92.10000000000001,
+  "reference_end_s": 90.8,
+  "trailing_arrived_s": 22.818,
+  "arrival_dropouts": 6,
+  "tail60": {
+    "error_arcsec": {
+      "n": 600,
+      "mean": 0.002853870391845703,
+      "std": 0.1557119130851683,
+      "rms": 0.15573806359672146,
+      "max_abs": 0.9870529174804688,
+      "peak_to_peak": 1.9698143005371094
+    },
+    "arrived": 580,
+    "samples": 600,
+    "duration_s": 59.918,
+    "passed": false
+  },
+  "max_DA": 0.48244231939315796,
+  "basic_100Hz_overshoot_arcsec": 1.3320000000135224,
+  "maximum_sampled_overshoot_arcsec": 1.3320000000135224,
+  "first_crossing_D0_s": 91.10000000000001,
+  "max_CH2_delta_deg": 0.002540000000010423
+}

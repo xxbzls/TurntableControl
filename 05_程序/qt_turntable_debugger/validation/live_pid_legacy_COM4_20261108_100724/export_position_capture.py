@@ -30,7 +30,12 @@ class PositionDownload(Download):
 def main():
     folder = Path(__file__).resolve().parent
     tag = sys.argv[1]
-    assert tag in ('position_I1080_100_to10_capture','holdfix_100_to10_capture')
+    assert tag in ('position_I1080_100_to10_capture','holdfix_100_to10_capture',
+                   'continuousI_100_to10_capture','continuousI_rebuilt_100_to10_capture',
+                   'continuousI_rebuilt_10_to100_capture','speed005_I1800_100_to10_capture',
+                   'speed005_I1980_100_to10_capture','speed005_I2160_100_to10_capture',
+                   'speed005_I2160_10_to100_capture','speed005_I2520_10_to100_capture',
+                   'speed005_I2520_100_to10_capture')
     if any((folder/(tag+s)).exists() for s in ('_download.rx.bin','_download.json','_1khz.csv')):
         raise RuntimeError('Refusing to overwrite an export')
     run = PositionDownload(folder,tag+'_download')
