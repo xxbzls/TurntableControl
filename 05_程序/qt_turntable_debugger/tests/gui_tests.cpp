@@ -17,6 +17,8 @@
 class GuiTests:public QObject {
     Q_OBJECT
 private slots:
+    void displayOneSecondWindowAnd100HzCurves();
+    void displayDoesNotSatisfyMotionFeedbackGate();
     void dashboardSingleTurnAnglesMatchNumeric_data();
     void dashboardSingleTurnAnglesMatchNumeric();
     void positionPlotDoesNotConnectWrapBoundary();
@@ -499,6 +501,26 @@ void GuiTests::pidStorageTimeoutAndSafety(){
 }
 
 
+void GuiTests::displayOneSecondWindowAnd100HzCurves(){
+    tt::DisplayAverage mean;
+    for(int i=1;i<=100;++i)mean.append(i*10,359.99+i*.0001,i);
+    QCOMPARE(mean.count(),100);QVERIFY(std::abs(mean.velocity()-50.5)<1e-9);
+    mean.append(1010,.0001,101);QCOMPARE(mean.count(),100);QVERIFY(std::abs(mean.velocity()-51.5)<1e-9);
+    QVERIFY(mean.position()>359.99||mean.position()<.01); // no false 180deg at wrap
+    DebugDashboard d;tt::DisplayData fast;fast.status[0]=fast.status[2]=0x20;
+    for(int i=0;i<100;++i){fast.tick=1000+i*10;fast.position[0]=20+i*.001;fast.velocity[0]=1;fast.position[2]=50;d.ingestDisplay(fast,1);}
+    d.refresh(1,true);QCOMPARE(d.m_axes[0].plots.size(),100);
+    QVERIFY(std::abs(d.m_axes[0].plots[1].time-d.m_axes[0].plots[0].time-.010)<1e-9);
+    QCOMPARE(d.m_axes[0].rows.size(),0); // smoothed display cannot generate raw precision statistics
+    QCOMPARE(d.findChild<QLabel *>("dashboardValue0")->text(),QString("20.049500"));
+    QCOMPARE(d.findChild<QLabel *>("dashboardValue1")->text(),QString("1.000000"));
+    d.setAxis(2);d.refresh(1,true);QCOMPARE(d.findChild<QLabel *>("dashboardValue0")->text(),QString("50.000000"));
+}
+void GuiTests::displayDoesNotSatisfyMotionFeedbackGate(){
+    MainWindow w;tt::DisplayData d;d.position[0]=20;d.status[0]=0x20;
+    w.ingestDisplay(d);QVERIFY(!w.m_haveFeedback);QCOMPARE(w.m_feedbackGeneration,quint64(0));
+    QVERIFY(w.m_queue.isEmpty());QCOMPARE(w.m_txBytes,quint64(0));
+}
 void GuiTests::dashboardSingleTurnAnglesMatchNumeric_data(){
     QTest::addColumn<int>("axis");QTest::addColumn<int>("direction");
     for(int axis:{0,2})for(int direction:{-1,1})QTest::newRow(qPrintable(QString("axis%1-direction%2").arg(axis).arg(direction)))<<axis<<direction;
@@ -513,7 +535,7 @@ void GuiTests::dashboardSingleTurnAnglesMatchNumeric(){
         d.referencePosition=single(unwrapped-.06376);dashboard.ingestTelemetry(t,i*.05);dashboard.ingestDebug(d,i*.05);dashboard.refresh(i*.05,true);
         const auto &p=dashboard.m_axes[axis].plots.last();const double measured=d.rawPosition[axis]*360./33554432.;
         QVERIFY(p.position[0]>=0&&p.position[0]<360);QCOMPARE(p.position[0],measured);
-        QVERIFY(std::abs(dashboard.findChild<QLabel *>("dashboardValue0")->text().toDouble()-p.position[0])<=.00000051);
+        QVERIFY(std::abs(dashboard.findChild<QLabel *>("dashboardValue0")->text().toDouble()-dashboard.m_axes[axis].numbers.position())<=.00000051);
         QCOMPARE(p.position[1],d.referencePosition);QCOMPARE(p.position[2],200.);
         QCOMPARE(p.error[0],tt::wrap180(d.referencePosition-measured));QCOMPARE(p.error[1],tt::wrap180(200-measured));
         wrapped=wrapped||p.breakPositionBefore[0];

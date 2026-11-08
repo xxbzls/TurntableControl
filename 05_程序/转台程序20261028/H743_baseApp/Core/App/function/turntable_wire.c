@@ -35,7 +35,7 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
             if(p->data[3]!=1||p->data[4]!=length||p->data[5]!=0){drop(p);continue;}
             if(id==0xc6||id==0xd3){e->axis=p->data[6];e->selector=p->data[7];for(i=0;i<3;++i)e->pid[i]=id==0xc6?(float)((double)TT_ReadBE32(p->data+8+i*4)/100.0):read_float(p->data+8+i*4);}
             else if(id==0xd1){e->axis=p->data[6];e->selector=p->data[7];e->value=read_float(p->data+8);if(!isfinite(e->value)){drop(p);continue;}}
-            else if(id==0xd2){e->enabled=p->data[6];e->rate=p->data[7];}
+            else if(id==0xd2){e->enabled=p->data[6];e->rate=p->data[7];e->selector=p->data[8];if((e->selector!=0u&&e->selector!=0xd7u)||p->data[9]||p->data[10]){drop(p);continue;}}
             else if(id==0xd4){e->axis=p->data[6];e->selector=p->data[7];}
             else if(id==0xd6){e->axis=p->data[6];e->selector=p->data[7];
                 e->storage_token=(uint32_t)p->data[8]|((uint32_t)p->data[9]<<8)|((uint32_t)p->data[10]<<16)|((uint32_t)p->data[11]<<24);
@@ -98,4 +98,12 @@ void TT_EncodeStorage(uint8_t out[TT_STORAGE_SIZE],const TT_StorageStatus *s){
     out[6]=s->axis;out[7]=s->result;put_le32(out+8,s->token);put_le32(out+12,s->generation);out[16]=s->saved_mask;out[17]=s->loaded_mask;out[18]=s->busy;out[19]=s->health;out[20]=s->slot;out[21]=s->operation;put_le16(out+22,1);
     for(i=0;i<6u;++i)put_float(out+24+i*4,s->pid[i]);
     put_le32(out+48,s->boot_generation);put_le32(out+52,s->hal_error);put_le32(out+56,s->revision);out[60]=s->bad_slots;out[63]=sum(out,2,63);
+}
+
+void TT_EncodeDisplay(uint8_t out[TT_DISPLAY_SIZE],const TT_Display *d){
+    memset(out,0,TT_DISPLAY_SIZE);out[0]=out[1]=0xa5;out[2]=0xd7;out[3]=1;
+    put_le16(out+4,TT_DISPLAY_SIZE);out[6]=5;put_le32(out+8,d->tick);
+    put_le32(out+12,d->position[0]);put_le32(out+16,d->position[1]);
+    put_float(out+20,d->velocity[0]);put_float(out+24,d->velocity[1]);
+    out[28]=d->status[0];out[29]=d->status[1];out[30]=d->sequence;out[31]=sum(out,2,31);
 }

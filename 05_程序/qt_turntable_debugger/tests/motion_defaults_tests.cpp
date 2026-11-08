@@ -928,6 +928,25 @@ private slots:
         VelCtrl_SetOutputHoldAxis(0,0);tickBoth();
         QVERIFY(std::abs(axisStatus(0).out_v-.003f)<.000001f);QVERIFY(std::abs(status().out_v-.046f)<.000001f);
     }
+    void cascadedCh0UsesTenMsAverageForVelocityPidAndFeedback(){
+        QVERIFY(!PosCtrl_DirectAxis(0));QCOMPARE(VEL_CTRL_CH0_AVERAGE_MS,10);
+        VelCtrl_Config_t cfg;VelCtrl_GetConfigAxis(0,&cfg);QCOMPARE(cfg.lpf_alpha,-10.f);
+        VelCtrl_SetPidAxis(0,.4f,0,0);VelCtrl_EnableAxis(0,1);
+        tickAxis(0);tickAxis(0);
+        for(int k=0;k<10;++k){axisEncoder(0).position+=10;tickAxis(0);}
+        const double unit=360000./VEL_CTRL_ENC_MODULO;
+        for(int k=1;k<=10;++k){
+            tickAxis(0);
+            const double expected=(10-k)*unit;
+            QVERIFY(std::abs(axisStatus(0).vel_dps-expected)<1e-7);
+            QVERIFY(std::abs(axisStatus(0).out_v+.4*expected)<1e-7);
+        }
+        // Feed a real position outer-loop command into that same speed PID.
+        PosCtrl_SetTargetPosAxis(0,1);PosCtrl_1msIsrAxis(0,1);tickAxis(0);
+        VelCtrl_Diagnostics_t d;VelCtrl_GetDiagnosticsAxis(0,&d);
+        QVERIFY(std::abs(d.p_term-.4f*(d.command_used-axisStatus(0).vel_dps))<1e-7);
+        VelCtrl_GetConfigAxis(2,&cfg);QCOMPARE(cfg.lpf_alpha,.5f);
+    }
     void axesMeasureTheirOwnEncoderAcrossWrap(){
         const uint32_t mask=VEL_CTRL_ENC_MODULO-1u;
         auxiliaryEncoders[0].position=mask-50u;encoder.position=20;tickBoth();

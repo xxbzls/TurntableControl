@@ -69,7 +69,7 @@ void PlotWidget::paintEvent(QPaintEvent *) {
             if(!started){path.moveTo(x,yPixel(lastY));started=true;}else path.lineTo(x,yPixel(lastY));};
         for(int i=first;i<last;++i){const auto &s=(*m_samples)[i];const double v=values(s)[a];
             if(m_field==Position&&s.breakPositionBefore[a]){flush();bucket=-1;started=false;}
-            if(!std::isfinite(v)){flush();bucket=-1;started=false;continue;}
+            if(!std::isfinite(v)){if(s.sparse)continue;flush();bucket=-1;started=false;continue;}
             const int b=int((s.time-begin)*plot.width()/span);
             if(b!=bucket){flush();bucket=b;minY=maxY=v;}else{minY=qMin(minY,v);maxY=qMax(maxY,v);}lastY=v;
         }

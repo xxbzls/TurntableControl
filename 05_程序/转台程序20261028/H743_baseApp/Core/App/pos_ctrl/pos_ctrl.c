@@ -26,6 +26,7 @@ typedef struct {
     double cmd_vel, cmd_acc;
     uint16_t hold_count;
     uint8_t hold_active;
+    uint8_t terminal_brake_active;
     uint16_t recovery_still_ms;
     double recovery_anchor_error;
     double recovery_filtered_error;
@@ -40,6 +41,10 @@ typedef struct {
     float hist[POS_CTRL_STAT_N];
     uint16_t hist_idx;
     uint32_t stops;
+    PosDirect_State direct;
+    float direct_entry_bias;
+    double direct_progress_anchor;
+    uint16_t direct_stall_ms;
 } PosCtrl_State_t;
 
 #define POS_CTRL_STATE_INITIALIZER { \
@@ -56,6 +61,46 @@ static PosCtrl_State_t *pos_state(uint8_t axis)
     if (axis == 0u) return &s_axes[0];
     if (axis == 2u) return &s_axes[1];
     return 0;
+}
+
+uint8_t PosCtrl_DirectAxis(uint8_t axis)
+{
+    return (POS_CTRL_CH0_DIRECT_ENABLE&&axis==0u)?1u:0u;
+}
+
+void PosCtrl_PrepareOutputAxis(uint8_t axis,uint8_t position_mode)
+{
+    PosCtrl_State_t *s=pos_state(axis);
+    if(s!=0&&PosCtrl_DirectAxis(axis)) {
+        VelCtrl_Status_t v;VelCtrl_Config_t c;
+        VelCtrl_GetStatusAxis(axis,&v);VelCtrl_GetConfigAxis(axis,&c);
+        if(position_mode&&!s->active_prev)s->direct_entry_bias=v.out_v;
+        /* Select ownership BEFORE velocity ISR: no stale PI DAC write on entry. */
+        VelCtrl_SetOutputHoldAxis(axis,(position_mode&&(v.enabled||c.enable_pending))?1u:0u);
+    }
+}
+
+int PosCtrl_SetDirectPidAxis(uint8_t axis,float kp,float ki,float kd)
+{
+    PosCtrl_State_t *s=pos_state(axis);VelCtrl_Status_t v;VelCtrl_Config_t c;
+    if(s==0||!PosCtrl_DirectAxis(axis))return -1;
+    VelCtrl_GetStatusAxis(axis,&v);VelCtrl_GetConfigAxis(axis,&c);
+    if(v.enabled||c.enable_pending)return -1;
+    return PosDirect_SetPid(&s->direct,kp,ki,kd);
+}
+
+void PosCtrl_GetDirectDiagnosticsAxis(uint8_t axis,PosDirect_State *state)
+{
+    PosCtrl_State_t *s=pos_state(axis);
+    if(state==0)return;
+    if(s!=0&&PosCtrl_DirectAxis(axis))*state=s->direct;
+    else memset(state,0,sizeof(*state));
+}
+
+void PosCtrl_ClearDirectFaultAxis(uint8_t axis)
+{
+    PosCtrl_State_t *s=pos_state(axis);
+    if(s!=0&&PosCtrl_DirectAxis(axis))s->direct.fault=0u;
 }
 
 static float wrap180(float e)
@@ -467,7 +512,7 @@ void PosCtrl_InitAxis(uint8_t axis)
     if (s == 0) return;
 
     s->target = 0.0f;
-    s->vmax = POS_CTRL_DEF_VMAX;
+    s->vmax = PosCtrl_DirectAxis(axis)?POS_DIRECT_DEF_VMAX_DPS:POS_CTRL_DEF_VMAX;
     s->acc = POS_CTRL_DEF_ACC;
     s->dec = POS_CTRL_DEF_DEC;
     s->jerk = POS_CTRL_DEF_JERK;
@@ -480,6 +525,7 @@ void PosCtrl_InitAxis(uint8_t axis)
     s->planned_dec = s->dec;
     s->planned_jerk = s->jerk;
     s->cmd_vel = s->cmd_acc = 0.0f;
+    s->terminal_brake_active = 0u;
     s->hold_active = 0u;
     s->hold_count = 0u;
     s->recovery_still_ms = 0u;
@@ -502,6 +548,9 @@ void PosCtrl_InitAxis(uint8_t axis)
     s->in_pos = 0u;
     s->hist_idx = 0u;
     s->stops = 0u;
+    PosDirect_Init(&s->direct);
+    s->direct_entry_bias=0.0f;
+    s->direct_progress_anchor=0.0;s->direct_stall_ms=0u;
     for (uint16_t i = 0u; i < POS_CTRL_STAT_N; ++i) {
         s->hist[i] = 0.0f;
     }
@@ -511,6 +560,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
 {
     PosCtrl_State_t * const s = pos_state(axis);
     if (s == 0) return;
+    s->terminal_brake_active = 0u;
 
     const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
     const float angle = enc_deg(e);
@@ -536,7 +586,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         s->hold_active = 0u;
         s->hold_count = 0u;
         VelCtrl_SetIntegratorHoldAxis(axis, 0u);
-        if (s->active_prev != 0u) {
+        if (s->active_prev != 0u && !PosCtrl_DirectAxis(axis)) {
             FPGA_IO_DAC_WriteIsr(axis, pos_volt_to_code(0.0f));
         }
         s->active_prev = 0u;
@@ -556,10 +606,15 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         s->out_v = 0.0f;
         s->still_cnt = 0u;
         s->in_pos = 0u;
+        if(PosCtrl_DirectAxis(axis))PosDirect_Reset(&s->direct,0.0f);
+        s->direct_stall_ms=0u;
         VelCtrl_SetOutputHoldAxis(axis, 0u);
         return;
     }
     if (s->active_prev == 0u) {
+        if(PosCtrl_DirectAxis(axis))PosDirect_Reset(&s->direct,s->direct_entry_bias);
+        s->direct_progress_anchor=(double)e->position*360.0/POS_CTRL_ENC_MODULO;
+        s->direct_stall_ms=0u;
         s->recovery_still_ms = 0u;
         s->recovery_anchor_error = precise_error;
         s->recovery_filtered_error = precise_error;
@@ -608,7 +663,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     }
     s->active_prev = 1u;
     pos_plan_step(s);
-    if (axis == 0u) {
+    if (axis == 0u && !PosCtrl_DirectAxis(axis)) {
         pos_ch0_hold(s, precise_error, avel);
         VelCtrl_SetIntegratorHoldAxis(axis, s->hold_active);
         pos_ch0_recovery(s, precise_error, avel);
@@ -634,7 +689,35 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     s->zone = 0u;
 #endif
 
-    if (s->zone == 0u) {
+    if (PosCtrl_DirectAxis(axis)) {
+        uint8_t fault=0u;
+        double track=s->ref_pos-(double)e->position*360.0/POS_CTRL_ENC_MODULO;
+        double progress=(double)e->position*360.0/POS_CTRL_ENC_MODULO-s->direct_progress_anchor;
+        if(progress>=180.0)progress-=360.0;else if(progress< -180.0)progress+=360.0;
+        if(track>=180.0)track-=360.0;
+        else if(track< -180.0)track+=360.0;
+        if(fabs(track)<=POS_DIRECT_STALL_ERROR_DEG||fabs(progress)>=POS_DIRECT_STALL_PROGRESS_DEG) {
+            s->direct_stall_ms=0u;s->direct_progress_anchor=(double)e->position*360.0/POS_CTRL_ENC_MODULO;
+        } else if(s->direct_stall_ms<POS_DIRECT_STALL_MS)++s->direct_stall_ms;
+        if(!vc.enabled||vc.watchdog||!e->online||(e->status&((1u<<4)|(1u<<9))))fault=3u;
+        else if(!isfinite(vc.vel_dps)||avel>POS_DIRECT_SPEED_TRIP_DPS)fault=2u;
+        else if(s->direct_stall_ms>=POS_DIRECT_STALL_MS)fault=4u;
+        else if(PosDirect_Step(&s->direct,track,(float)s->ref_vel-vc.vel_dps)!=0)fault=1u;
+        if(fault) {
+            VelCtrl_EnableAxis(axis,0u);
+            s->direct.ready=0u;s->direct.fault=fault;
+            s->direct.output=0.0f;s->out_v=0.0f;s->in_pos=0u;
+            FPGA_IO_DAC_WriteIsr(axis,pos_volt_to_code(0.0f));
+            return;
+        }
+        /* Reference trajectory feeds position PID directly. No second velocity
+         * ramp, braking envelope, microstep, I-hold or bias-recovery stage. */
+        s->cmd_vel=s->ref_vel;s->cmd_acc=s->ref_acc;
+        VelCtrl_SetTargetFastAxis(axis,(float)s->ref_vel);
+        s->out_v=s->direct.output;
+        VelCtrl_PublishExternalOutputAxis(axis,s->out_v);
+        FPGA_IO_DAC_WriteIsr(axis,pos_volt_to_code(s->out_v));
+    } else if (s->zone == 0u) {
         /* 行程段必须交还DAC给速度内环。此函数运行在VelCtrl_1msIsr之后，
          * 状态对下一拍生效；若仍保持hold=1，速度环不会写DAC，位置无法动。 */
         VelCtrl_SetOutputHoldAxis(axis, 0u);
@@ -660,8 +743,36 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
             /* Hold only freezes I growth. Keep position stiffness and velocity
              * damping active inside the hold band instead of overriding P to zero. */
             s->cmd_vel = pos_ch0_command(s, w, precise_error, vc.vel_dps, vmax, acc, dec, jerk);
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE
+            if ((!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE) &&
+                s->phase_idx >= s->phase_count &&
+                fabs(precise_error) <= POS_CTRL_CH0_RECOVERY_MAX_ERROR &&
+                avel <= POS_CTRL_MICRO_V_ENTER &&
+                fabs(s->cmd_vel) <= POS_CTRL_MICRO_V_ENTER &&
+                fabsf(w) <= POS_CTRL_MICRO_V_ENTER) {
+                double selected;
+                if (PosTerminal_Select(precise_error, vc.vel_dps, s->cmd_vel, w,
+                        vmax, POS_CTRL_CH0_SETTLE_TOL,
+                        (double)VEL_CTRL_CH0_AVERAGE_MS * POS_DT,
+                        360.0 / POS_CTRL_ENC_MODULO, &selected)) {
+                    /* Feedback braking may be faster than the reference jerk.
+                     * Rebase the command shaper to the command actually sent,
+                     * so it cannot release an old forward command next cycle.
+                     * cmd_acc is the nominal shaper state, not a measurement
+                     * of motor acceleration or the applied command difference. */
+                    s->cmd_vel = selected;
+                    s->cmd_acc = 0.0;
+                    s->terminal_brake_active = 1u;
+                    s->hold_active = 0u;
+                    s->hold_count = 0u;
+                    /* Keep learned I/load bias; permit normal I unwinding. */
+                    VelCtrl_SetIntegratorHoldAxis(axis, 0u);
+                }
+            }
+#endif
         } else s->cmd_vel = pos_command_step(s->cmd_vel, &s->cmd_acc, w, vmax, acc, dec, jerk);
         VelCtrl_SetTargetFastAxis(axis, s->cmd_vel);
+        VelCtrl_MarkTerminalBrakeAxis(axis, s->terminal_brake_active);
         s->out_v = vc.out_v; /* 本拍速度环已按上一拍指令写DAC，发布真实内环输出 */
     } else {
         /* ---- 微步段：旁路内环，直接电压 ---- */
@@ -780,7 +891,8 @@ int PosCtrl_SetVMaxAxis(uint8_t axis, float dps)
     PosCtrl_State_t * const s = pos_state(axis);
     if (s == 0) return -1;
 
-    if (!isfinite(dps) || dps < POS_CTRL_MOTION_MIN || dps > POS_CTRL_W_LIMIT)
+    if (!isfinite(dps) || dps < POS_CTRL_MOTION_MIN || dps > POS_CTRL_W_LIMIT ||
+        (PosCtrl_DirectAxis(axis)&&dps>POS_DIRECT_PLAN_VMAX_DPS))
         return -1;
     s->vmax = dps;
     return 0;
@@ -791,7 +903,8 @@ int PosCtrl_SetAccAxis(uint8_t axis, float dps2)
     PosCtrl_State_t * const s = pos_state(axis);
     if (s == 0) return -1;
 
-    if (!isfinite(dps2) || dps2 < POS_CTRL_MOTION_MIN || dps2 > POS_CTRL_ACCEL_LIMIT)
+    if (!isfinite(dps2) || dps2 < POS_CTRL_MOTION_MIN || dps2 > POS_CTRL_ACCEL_LIMIT ||
+        (PosCtrl_DirectAxis(axis)&&dps2>10.0f))
         return -1;
     s->acc = dps2;
     return 0;
@@ -802,7 +915,8 @@ int PosCtrl_SetDecAxis(uint8_t axis, float dps2)
     PosCtrl_State_t * const s = pos_state(axis);
     if (s == 0) return -1;
 
-    if (!isfinite(dps2) || dps2 < POS_CTRL_MOTION_MIN || dps2 > POS_CTRL_ACCEL_LIMIT)
+    if (!isfinite(dps2) || dps2 < POS_CTRL_MOTION_MIN || dps2 > POS_CTRL_ACCEL_LIMIT ||
+        (PosCtrl_DirectAxis(axis)&&dps2>10.0f))
         return -1;
     s->dec = dps2;
     return 0;
@@ -813,7 +927,8 @@ int PosCtrl_SetJerkAxis(uint8_t axis, float dps3)
     PosCtrl_State_t * const s = pos_state(axis);
     if (s == 0) return -1;
 
-    if (!isfinite(dps3) || dps3 < POS_CTRL_MOTION_MIN || dps3 > POS_CTRL_JERK_LIMIT)
+    if (!isfinite(dps3) || dps3 < POS_CTRL_MOTION_MIN || dps3 > POS_CTRL_JERK_LIMIT ||
+        (PosCtrl_DirectAxis(axis)&&dps3>10.0f))
         return -1;
     s->jerk = dps3;
     return 0;
@@ -832,7 +947,7 @@ void PosCtrl_GetStatusAxis(uint8_t axis, PosCtrl_Status_t *st)
     float angle = enc_deg(e);
 
     st->active = s->active_prev;
-    st->zone = s->hold_active ? 2u : s->zone;
+    st->zone = PosCtrl_DirectAxis(axis)?3u:s->hold_active ? 2u : s->zone;
     st->in_position = s->in_pos;
     st->target = s->target;
     st->err = wrap180(s->target - angle);
@@ -844,6 +959,11 @@ void PosCtrl_GetStatusAxis(uint8_t axis, PosCtrl_Status_t *st)
     st->ref_pos = s->ref_pos_pub;
     st->ref_vel = s->ref_vel_pub;
     st->profile_busy = (s->phase_idx < s->phase_count) ? 1u : 0u;
+    st->ref_acc=(float)s->ref_acc;
+    st->direct_fault=PosCtrl_DirectAxis(axis)?s->direct.fault:0u;
+    st->terminal_brake_enabled=(POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && axis==0u &&
+        !PosCtrl_DirectAxis(axis) && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE))?1u:0u;
+    st->terminal_brake_active=s->terminal_brake_active;
 }
 
 void PosCtrl_GetPosStatAxis(uint8_t axis, PosCtrl_PosStat_t *st)

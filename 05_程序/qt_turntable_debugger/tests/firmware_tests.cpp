@@ -3,6 +3,7 @@
 #include <cstring>
 extern "C" {
 #include "turntable_wire.h"
+#include "display_average.h"
 #include "turntable_binary_app.h"
 #include "firmware_test_shim.h"
 #include "pid_flash_mock.h"
@@ -67,6 +68,8 @@ int VelCtrl_SetPid(float p,float i,float d){return VelCtrl_SetPidAxis(2,p,i,d);}
 class FirmwareTests:public QObject {
     Q_OBJECT
 private slots:
+    void displayFrameRoundtripAndChecksums();
+    void displayAverageIsWrapSafeAndOutputOnly();
     void init(){PIDFlashMock_Reset();rx.clear();tx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;Binary_Init();}
     void pidStorageOnlineSaveAndBootLoad();
     void pidStorageGuardsAndFailedSave();
@@ -446,6 +449,27 @@ void FirmwareTests::pidStorageWireValidation(){
     for(int offset:{6,7,16,17,18,19,20,21,22,60,61,62}){auto bad=frame;bad[offset]=char(0xfe);bad[63]=char(tt::sum(bad,2,63));tt::Parser p;QCOMPARE(p.feed(bad+frame).size(),1);}
     auto bad=frame;bad.replace(24,4,QByteArray::fromHex("0000c07f"));bad[63]=char(tt::sum(bad,2,63));tt::Parser p;QCOMPARE(p.feed(bad+frame).size(),1);
     request[16]=1;request[19]=char(tt::sum(request,2,19));TT_ParserInit(&device);count=0;for(char b:request)count+=TT_Feed(&device,quint8(b),&event);QCOMPARE(count,0);
+}
+
+void FirmwareTests::displayFrameRoundtripAndChecksums(){
+    TT_Display d={};d.tick=123456;d.position[0]=2000000000u;d.position[1]=3599999900u;
+    d.velocity[0]=3.25f;d.velocity[1]=-.125f;d.status[0]=0x70;d.status[1]=0x29;d.sequence=255;
+    uint8_t bytes[TT_DISPLAY_SIZE];TT_EncodeDisplay(bytes,&d);
+    const QByteArray frame(reinterpret_cast<const char *>(bytes),sizeof(bytes));
+    for(int n=0;n<=frame.size();++n){tt::Parser p;auto packets=p.feed(frame.left(n));packets+=p.feed(frame.mid(n));
+        QCOMPARE(packets.size(),1);QCOMPARE(packets[0].kind,tt::Packet::Display);
+        QCOMPARE(packets[0].display.position[0],200.);QVERIFY(qAbs(packets[0].display.position[2]-359.99999)<1e-9);
+        QCOMPARE(packets[0].display.velocity[0],3.25);QCOMPARE(packets[0].display.tick,quint32(123456));}
+    auto bad=frame;bad[20]=char(quint8(bad[20])^1);tt::Parser p;
+    QCOMPARE(p.feed(bad+frame).size(),1);QVERIFY(p.stats().badChecksums>0);
+}
+void FirmwareTests::displayAverageIsWrapSafeAndOutputOnly(){
+    TT_DisplayAverage f={};const uint32_t modulo=1u<<25;
+    for(int k=0;k<10;++k)TT_DisplayAverageUpdate(&f,(modulo-5+uint32_t(k))&(modulo-1),uint16_t(k),float(k),1);
+    QVERIFY(TT_DisplayAverageAngle(&f)>3599999000u);QCOMPARE(f.speed_sum/10,4.5);
+    const auto angle=TT_DisplayAverageAngle(&f);
+    TT_DisplayAverageUpdate(&f,123,9,100,1);QCOMPARE(TT_DisplayAverageAngle(&f),angle);
+    TT_DisplayAverageUpdate(&f,modulo/4,12,2,1);QCOMPARE(f.count,uint8_t(1));QCOMPARE(TT_DisplayAverageAngle(&f),uint32_t(900000000));
 }
 
 QTEST_GUILESS_MAIN(FirmwareTests)

@@ -6,9 +6,11 @@
  * 下一个 FPGA 刷新边界生效。无 Axis 后缀的旧接口固定操作 CH2。
  * 主循环接口（SetTarget/SetPid/Enable）与中断并发：被写变量均为对齐的
  * float/uint8 单写，Cortex-M7 天然原子；SetPid 三个参数非同时生效
- * （最坏1拍内混用新旧值），对调参无影响，特此说明不做加锁。
+ * （CH2沿用旧实现）；CH0新PID核心通过临界区一起提交三项参数。
  *============================================================================*/
 #include "vel_ctrl.h"
+#include "pid_core.h"
+#include "../pos_ctrl/pos_direct.h"
 #include "gpio.h"
 #include "../fpga_io/fpga_io.h"
 #include <math.h>
@@ -23,8 +25,10 @@ typedef struct {
     double ramp_velocity,ramp_acceleration;
     uint8_t shape;
     uint8_t fast_target; /* Diagnostic marker only; no control-state change. */
+    uint8_t terminal_brake_command;
     VelCtrl_Diagnostics_t diag;
     float i, err_last, out_v;
+    TT_PIDMemory pid_memory;
     uint8_t enabled, en_pending, watchdog;
     float i_limit;
     uint8_t output_hold;
@@ -34,6 +38,11 @@ typedef struct {
     uint32_t last_pos;
     uint8_t vel_first;
     float vel_filt;
+    /* At most VEL_CTRL_CH0_AVERAGE_MS segments cover the selected window.
+     * Counts stay in double precision until conversion to degrees/second. */
+    double average_counts[VEL_CTRL_CH0_AVERAGE_MS], average_sum;
+    uint16_t average_ms[VEL_CTRL_CH0_AVERAGE_MS], average_elapsed;
+    uint8_t average_head, average_count;
     uint16_t wd_seq_now, freeze_ms;
 } VelCtrl_State_t;
 
@@ -86,9 +95,11 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     s->integrator_hold = 0u;
     s->bias_recovery_direction = 0;
     s->err_last = 0.0f;
+    TT_PIDReset(&s->pid_memory);
     s->target_ramp = 0.0f;
     s->fast_target = 0u;
     s->ramp_velocity = s->ramp_acceleration = 0.0;
+    s->terminal_brake_command = 0u;
     memset(&s->diag,0,sizeof(s->diag));
     s->out_v = 0.0f;
     vel_write_enable(axis, 0u);
@@ -103,6 +114,9 @@ void VelCtrl_InitAxis(uint8_t axis)
     s->watchdog = 0u;
     s->vel_first = 1u;
     s->vel_filt = 0.0f;
+    s->average_head = s->average_count = 0u;
+    s->average_elapsed = 0u;
+    s->average_sum = 0.0;
     s->freeze_ms = 0u;
     s->wd_seq_now = 0u;
     s->target_set = 0.0f;
@@ -118,8 +132,51 @@ void VelCtrl_InitAxis(uint8_t axis)
     FPGA_IO_DAC_Set(axis, vel_volt_to_code(0.0f));
 }
 
-/* 两轴均用25位模差分（天然处理过零）+ sample_seq差折算 + 一阶低通。 */
-static void vel_measure(VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
+/* A finite, time-weighted window; the control interval remains 1ms.
+ * For regular 1ms samples this averages VEL_CTRL_CH0_AVERAGE_MS raw velocities.
+ * A skipped sample contributes its measured displacement and sequence duration.
+ * If the window boundary crosses that interval, assume uniform motion within
+ * that interval only; no missing intermediate encoder values are known. */
+static float vel_average_window(VelCtrl_State_t *s, int32_t counts, uint16_t ms)
+{
+    uint8_t slot;
+    if (s->average_count == VEL_CTRL_CH0_AVERAGE_MS) {
+        slot = s->average_head;
+        s->average_sum -= s->average_counts[slot];
+        s->average_elapsed -= s->average_ms[slot];
+        s->average_head = (uint8_t)((slot + 1u) % VEL_CTRL_CH0_AVERAGE_MS);
+        s->average_count--;
+    }
+    slot = (uint8_t)((s->average_head + s->average_count) % VEL_CTRL_CH0_AVERAGE_MS);
+    s->average_counts[slot] = (double)counts;
+    s->average_ms[slot] = ms;
+    s->average_sum += (double)counts;
+    s->average_elapsed += ms;
+    s->average_count++;
+    while (s->average_elapsed > VEL_CTRL_CH0_AVERAGE_MS) {
+        const uint16_t excess = (uint16_t)(s->average_elapsed - VEL_CTRL_CH0_AVERAGE_MS);
+        slot = s->average_head;
+        if (s->average_ms[slot] <= excess) {
+            s->average_sum -= s->average_counts[slot];
+            s->average_elapsed -= s->average_ms[slot];
+            s->average_head = (uint8_t)((slot + 1u) % VEL_CTRL_CH0_AVERAGE_MS);
+            s->average_count--;
+        } else {
+            const double removed = s->average_counts[slot] * (double)excess / (double)s->average_ms[slot];
+            s->average_counts[slot] -= removed;
+            s->average_ms[slot] -= excess;
+            s->average_sum -= removed;
+            s->average_elapsed -= excess;
+        }
+    }
+    /* Startup uses the actual elapsed span; do not zero-pad the history. */
+    return (float)(s->average_sum * (360000.0 / (double)VEL_CTRL_ENC_MODULO) /
+                   (double)s->average_elapsed);
+}
+
+/* 两轴25位模差分处理过零，沿用sample_seq每计数1ms的时间基准。
+ * CH0用工程指定窗口滑动平均，CH2保留原IIR；无新样本不重复入窗。 */
+static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
 {
     uint16_t dseq = (uint16_t)(e->sample_seq - s->last_seq);
     s->diag.sample_delta=dseq<=20u?dseq:0u; /* Rejected gaps are not new speed computations. */
@@ -130,6 +187,7 @@ static void vel_measure(VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
         s->last_seq = e->sample_seq;
         s->last_pos = e->position;
         s->vel_filt = 0.0f;
+        s->diag.raw_velocity = 0.0f;
         return;
     }
     if (dseq == 0u) {
@@ -145,7 +203,14 @@ static void vel_measure(VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
         }
         v = (float)d * (360.0f / (float)VEL_CTRL_ENC_MODULO) * (1000.0f / (float)dseq);
         s->diag.raw_velocity=v;
-        s->vel_filt += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_filt);
+        if (axis == 0u && VEL_CTRL_CH0_AVERAGE_ENABLE) s->vel_filt = vel_average_window(s, d, dseq);
+        else s->vel_filt += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_filt);
+    } else if (axis == 0u) {
+        /* A rejected gap must not carry old motion into a rebuilt window. */
+        s->average_head = s->average_count = 0u;
+        s->average_elapsed = 0u;
+        s->average_sum = 0.0;
+        s->vel_filt = s->diag.raw_velocity = 0.0f;
     }
     /* dseq>20：停采/重配置后的无效时间基准，仅重建基准不出速度 */
     s->last_seq = e->sample_seq;
@@ -210,6 +275,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
     float u = 0.0f;
     s->diag.bias_recovery = 0u;
+    s->diag.terminal_brake = 0u;
 
     if (FPGA_IO_Ready() == 0u) {
         vel_stop_internal(axis, s);
@@ -231,7 +297,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     }
 
     /* 测速（使能与否都测，供STATUS与STREAM观测） */
-    vel_measure(s, e);
+    vel_measure(axis, s, e);
 
     /* 使能时序：0V已写，等2拍（≥2个FPGA刷新边界）再置对应轴使能。 */
     if (s->en_pending != 0u) {
@@ -242,7 +308,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         }
     }
 
-    if (s->output_hold != 0u) {
+    if (s->output_hold != 0u && (!POS_CTRL_CH0_DIRECT_ENABLE || axis != 0u || s->enabled != 0u)) {
         /* 位置直出模式：内环输出路径整体屏蔽（不积分不写DAC）。
          * 对应轴DAC每拍仅由pos_ctrl一个写者——消除双写竞态（1ms刷新边界
          * 偶尔落在两写之间时，陈旧/饱和的内环输出会泄漏到真实输出） */
@@ -252,6 +318,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=s->diag.command_used=0;
         s->i = 0.0f;
         s->err_last = 0.0f;
+        TT_PIDReset(&s->pid_memory);
         s->out_v = 0.0f;
         return;
     }
@@ -279,6 +346,21 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             (s->target_ramp-s->diag.command_used)*1000.f:
             s->shape?(float)s->ramp_acceleration:(s->target_ramp-previous_command)*1000.f;
         s->diag.command_used=s->target_ramp;
+        s->diag.terminal_brake=(s->fast_target && s->terminal_brake_command)?1u:0u;
+        if(axis==0u && VEL_CTRL_CH0_PID_CORE){
+            TT_PIDResult result;
+            if(TT_PIDStep(&s->pid_memory,&s->i,&s->err_last,s->kp,s->ki,s->kd,
+                .001f,s->target_ramp,s->vel_filt,s->out_v,s->i_limit,
+                VEL_CTRL_OUT_V_LIMIT,s->integrator_hold,s->bias_recovery_direction,
+                VEL_CTRL_CH0_BIAS_RECOVERY_VPS,&result)!=0){
+                vel_stop_internal(axis,s);s->watchdog=1u;s->pid_memory.fault=1u;
+                u=0.f; /* Latch the existing stop/fault path; never write NaN to DAC. */
+            }else{
+                s->diag.p_term=result.p;s->diag.i_candidate=result.i_candidate;
+                s->diag.d_term=result.d;s->diag.unclamped=result.unclamped;
+                s->diag.bias_recovery=result.recovered;u=result.output;
+            }
+        }else
         /* PID（1ms）：P+I(clamping抗饱和)+D */
         {
             float err = s->target_ramp - s->vel_filt;
@@ -326,6 +408,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=s->diag.command_used=0;
         s->i = 0.0f;
         s->err_last = 0.0f;
+        TT_PIDReset(&s->pid_memory);
     }
 
     s->out_v = (s->enabled != 0u) ? u : 0.0f;
@@ -354,6 +437,21 @@ void VelCtrl_SetOutputHoldAxis(uint8_t axis, uint8_t hold)
     if (hold != 0u) s->fast_target = 0u;
 }
 
+void VelCtrl_PublishExternalOutputAxis(uint8_t axis,float volts)
+{
+    VelCtrl_State_t * const s=vel_state(axis);
+    if(s!=0&&s->enabled&&s->output_hold&&isfinite(volts))s->out_v=volts;
+}
+
+void VelCtrl_SeedIntegratorAxis(uint8_t axis,float volts)
+{
+    VelCtrl_State_t * const s=vel_state(axis);
+    if(s!=0&&isfinite(volts)) {
+        s->i=fminf(s->i_limit,fmaxf(-s->i_limit,volts));
+        s->err_last=0.0f;TT_PIDReset(&s->pid_memory);
+    }
+}
+
 int VelCtrl_SetTargetAxis(uint8_t axis, float dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
@@ -361,6 +459,7 @@ int VelCtrl_SetTargetAxis(uint8_t axis, float dps)
 
     s->fast_target = 0u;
     s->integrator_hold = 0u; /* Explicit rate command must not inherit position I hold. */
+    s->terminal_brake_command = 0u;
     s->bias_recovery_direction = 0;
 
     if (dps > VEL_CTRL_TARGET_LIMIT)  dps = VEL_CTRL_TARGET_LIMIT;
@@ -373,16 +472,23 @@ void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return;
+    s->terminal_brake_command = 0u;
 
-    /* 位置环每拍调用：目标无斜坡直达（轨迹自身含加速度限制）。
-     * pos_ctrl已完成规划及最终指令加减速限幅，同时设set与ramp，
-     * 避免内部VEL模式斜坡对位置运动指令产生附加滞后。 */
+    /* 位置环每拍调用：目标无额外VEL模式斜坡，避免重复滞后。
+     * pos_ctrl的主参考受运动参数约束；末端反馈制动候选允许更快纠偏。
+     * 实际指令变化率由diag.command_acceleration按消费值差分记录。 */
     if (dps > VEL_CTRL_TARGET_LIMIT)  dps = VEL_CTRL_TARGET_LIMIT;
     if (dps < -VEL_CTRL_TARGET_LIMIT) dps = -VEL_CTRL_TARGET_LIMIT;
     s->target_set = dps;
     s->target_ramp = dps;
     s->ramp_velocity=dps;s->ramp_acceleration=0;
     s->fast_target = (s->enabled != 0u && s->output_hold == 0u) ? 1u : 0u;
+}
+
+void VelCtrl_MarkTerminalBrakeAxis(uint8_t axis,uint8_t active)
+{
+    VelCtrl_State_t * const s=vel_state(axis);
+    if (s!=0) s->terminal_brake_command=(axis==0u && s->fast_target && active)?1u:0u;
 }
 
 int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2)
@@ -405,6 +511,7 @@ void VelCtrl_ResetIntegratorAxis(uint8_t axis)
     s->i = 0.0f;
     s->integrator_hold = 0u;
     s->err_last = 0.0f;
+    TT_PIDReset(&s->pid_memory);
 }
 
 void VelCtrl_SetILimitAxis(uint8_t axis, float lim_v)
@@ -421,6 +528,17 @@ int VelCtrl_SetPidAxis(uint8_t axis, float kp, float ki, float kd)
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return -1;
 
+    if(axis==0u && VEL_CTRL_CH0_PID_CORE){
+        if(!isfinite(kp)||!isfinite(ki)||!isfinite(kd)||kp<0||ki<0||kd<0)return -1;
+#if !defined(TT_HOST_TEST)
+        const uint32_t mask=__get_PRIMASK();__disable_irq();
+#endif
+        s->kp=kp;s->ki=ki;s->kd=kd;
+#if !defined(TT_HOST_TEST)
+        __set_PRIMASK(mask);
+#endif
+        return 0;
+    }
     if (kp < 0.0f || ki < 0.0f || kd < 0.0f) {
         return -1;
     }
@@ -535,7 +653,7 @@ void VelCtrl_GetStatus(VelCtrl_Status_t *st)
 void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg){
     VelCtrl_State_t *s=vel_state(axis);if(!cfg)return;memset(cfg,0,sizeof(*cfg));if(!s)return;
     cfg->kp=s->kp;cfg->ki=s->ki;cfg->kd=s->kd;cfg->acceleration=s->target_acceleration;
-    cfg->jerk=s->jerk;cfg->lpf_alpha=VEL_CTRL_VEL_LPF_ALPHA;cfg->i_limit=s->i_limit;cfg->shape=s->shape;cfg->enable_pending=s->en_pending;
+    cfg->jerk=s->jerk;cfg->lpf_alpha=(axis==0u && VEL_CTRL_CH0_AVERAGE_ENABLE)?VEL_CTRL_AVERAGE_MARKER:VEL_CTRL_VEL_LPF_ALPHA;cfg->i_limit=s->i_limit;cfg->shape=s->shape;cfg->enable_pending=s->en_pending;
 }
 void VelCtrl_GetDiagnosticsAxis(uint8_t axis,VelCtrl_Diagnostics_t *diag){
     VelCtrl_State_t *s=vel_state(axis);if(!diag)return;memset(diag,0,sizeof(*diag));if(s)*diag=s->diag;

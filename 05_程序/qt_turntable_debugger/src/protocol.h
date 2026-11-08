@@ -24,6 +24,12 @@ struct DebugData {
     quint8 zone=0,busy=0,inPosition=0,watchdog=0,enabled=0,lastError=0,rejectedLowByte=0;
     quint16 encoderStatus=0,encoderErrors=0,sampleSequence=0;
 };
+struct DisplayData {
+    quint32 tick=0;
+    quint8 sequence=0;
+    std::array<double,3> position{{0,0,0}},velocity{{0,0,0}};
+    std::array<quint8,3> status{{0,0,0}};
+};
 struct Telemetry {
     std::array<double,3> position{{0,0,0}};
     std::array<double,3> velocity{{0,0,0}};
@@ -64,19 +70,20 @@ struct CaptureChunk {
     QVector<CaptureSample> samples;
 };
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display } kind = Text;
     ActualParameters actual;
     PidStorageStatus storage;
     CaptureChunk capture;
     Telemetry telemetry;
     DebugData debug;
+    DisplayData display;
     QByteArray raw;
     QString text;
     quint8 parameterId = 0;
 };
 struct ParseStats {
     quint64 bytes = 0, frames = 0, badChecksums = 0, discarded = 0;
-    quint64 parameterFrames = 0, debugFrames=0, textLines = 0, counterGaps = 0, counterResets = 0;
+    quint64 parameterFrames = 0, debugFrames=0, displayFrames=0, textLines = 0, counterGaps = 0, counterResets = 0;
 };
 class Parser {
 public:
@@ -102,6 +109,7 @@ QByteArray legacyNumberCommand(const QString &name, double value, QString *error
 QByteArray legacyPid(bool positionLoop, double p, double i, double d, QString *error);
 QByteArray buildPid(int axis,bool positionLoop,double p,double i,double d,QString *error);
 QByteArray buildFinePid(int axis,bool positionLoop,double p,double i,double d,QString *error);
+QByteArray buildDirectPositionPid(double p,double i,double d,QString *error);
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error);
 QByteArray buildDebugSwitch(bool enabled,int rate);
 QByteArray buildParameterQuery(int axis);

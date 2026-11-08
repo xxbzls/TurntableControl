@@ -8,6 +8,7 @@
 #include <QVBoxLayout>
 #include <QGroupBox>
 #include <cmath>
+#include <algorithm>
 
 namespace {
 const QString dash=QStringLiteral("—");
@@ -33,7 +34,7 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
     m_errorChoice=new QComboBox;m_errorChoice->setObjectName("positionErrorChoice");m_errorChoice->addItems({QStringLiteral("看规划跟踪误差"),QStringLiteral("看最终位置残差")});taskRow->addWidget(m_errorChoice);
     m_guide=new QLabel;m_guide->setWordWrap(true);m_guide->setStyleSheet("color:#47617a");layout->addWidget(m_guide);
     auto *cards=new QHBoxLayout;layout->addLayout(cards);
-    const QStringList names={QStringLiteral("实际角度 / °"),QStringLiteral("实时速度 / °/s"),QStringLiteral("最终位置残差 / °"),QStringLiteral("DA电压指令 / V")};
+    const QStringList names={QStringLiteral("角度（1秒平均）/ °"),QStringLiteral("速度（1秒平均）/ °/s"),QStringLiteral("最终位置残差 / °"),QStringLiteral("DA电压指令 / V")};
     for(int i=0;i<4;++i){auto *card=new QFrame;card->setStyleSheet("QFrame{background:#edf3f9;border-radius:5px;}");auto *box=new QVBoxLayout(card);box->setContentsMargins(10,5,10,5);box->setSpacing(1);
         auto *label=new QLabel(names[i]);label->setStyleSheet("color:#52677c;border:0");box->addWidget(label);
         m_values[i]=new QLabel(dash);m_values[i]->setObjectName(QString("dashboardValue%1").arg(i));m_values[i]->setStyleSheet("font-size:20px;font-weight:600;color:#173b61;border:0");m_values[i]->setTextInteractionFlags(Qt::TextSelectableByMouse);box->addWidget(m_values[i]);cards->addWidget(card,1);}
@@ -69,14 +70,14 @@ void DebugDashboard::updateTask(){
     const bool velocity=m_task->currentIndex()==1;m_errorChoice->setVisible(!velocity);
     m_primary->setField(velocity?PlotWidget::Velocity:PlotWidget::Position);
     m_primary->setTitle(velocity?QStringLiteral("速度给定与实际速度 / °/s"):QStringLiteral("参考位置与实际位置 / °（单圈角度）"));
-    m_primary->setSeriesNames(velocity?QStringList{QStringLiteral("速度给定"),QStringLiteral("实时速度"),QStringLiteral("规划速度")}:QStringList{QStringLiteral("实际位置"),QStringLiteral("参考位置"),QStringLiteral("最终目标")});
+    m_primary->setSeriesNames(velocity?QStringList{QStringLiteral("速度给定"),QStringLiteral("速度显示均值"),QStringLiteral("规划速度")}:QStringList{QStringLiteral("位置显示均值"),QStringLiteral("参考位置"),QStringLiteral("最终目标")});
     m_primary->setAxisVisible(2,!velocity);
     const int errorSeries=velocity?2:m_errorChoice->currentIndex();
     for(int i=0;i<3;++i)m_error->setAxisVisible(i,i==errorSeries);
     m_error->setTitle(velocity?QStringLiteral("速度误差：给定－实时 / °/s"):(errorSeries==0?QStringLiteral("规划跟踪误差：参考－实际 / °"):QStringLiteral("最终位置残差：目标－实际 / °")));
     m_error->setSeriesNames({QStringLiteral("规划跟踪误差"),QStringLiteral("最终位置残差"),QStringLiteral("速度误差")});
-    m_guide->setText(velocity?QStringLiteral("先看速度是否跟上给定，再看恒速误差与波动，最后看DA是否持续顶限或周期摆动。实时速度取D0，不用1秒平均速度判断瞬时稳定性。"):
-        QStringLiteral("运动中看参考与实际是否重合、是否超调；停稳后看最终残差与到位状态。曲线与数值均为单圈角度，跨0°/360°断线显示；跟踪误差和最终残差可单独切换。"));
+    m_guide->setText(velocity?QStringLiteral("先看速度是否跟上给定，再看恒速误差与波动，最后看DA是否持续顶限或周期摆动。位置/速度显示曲线用D7的10ms均值、100Hz采样；上方数字为1秒平均。误差与稳态统计仍取原始D0，不用显示均值判定控制精度。"):
+        QStringLiteral("运动中看参考与实际是否重合、是否超调；停稳后看最终残差与到位状态。位置显示曲线为10ms均值，上方角度为1秒平均；均为单圈角度，跨零断线。跟踪/最终误差仍用原始D0数据。"));
     m_statistics->setHorizontalHeaderLabels({velocity?QStringLiteral("平均速度误差 °/s"):QStringLiteral("到位后平均残差 °"),velocity?QStringLiteral("标准差 °/s"):QStringLiteral("标准差 °"),velocity?QStringLiteral("RMS误差 °/s"):QStringLiteral("RMS残差 °"),velocity?QStringLiteral("最大绝对误差 °/s"):QStringLiteral("最大绝对残差 °"),velocity?QStringLiteral("峰峰值 °/s"):QStringLiteral("峰峰值 °")});
 }
 void DebugDashboard::ingestTelemetry(const tt::Telemetry &data,double hostTime){
@@ -92,53 +93,89 @@ void DebugDashboard::ingestParameters(const tt::ActualParameters &data,double ho
 }
 void DebugDashboard::ingestDebug(const tt::DebugData &data,double hostTime){
     if(data.axis!=0&&data.axis!=2)return;auto &axis=m_axes[data.axis];
-    if(axis.haveTick){
-        const quint32 delta=data.tick-axis.previousTick;
-        if(delta==0)return;
-        if(delta>200){axis.rows.clear();axis.plots.clear();axis.elapsedMs=0;}else axis.elapsedMs+=delta;
-    }
-    axis.haveTick=true;axis.previousTick=data.tick;
+    if(axis.haveTick&&data.tick==axis.previousTick)return;
+    const qint64 ms=axis.clock.map(data.tick);
+    if(axis.clock.reset){axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.lastDisplay=-1;}
+    axis.haveTick=true;axis.previousTick=data.tick;axis.elapsedMs=quint64(qMax(qint64(0),ms));
     Row row;row.data=data;row.ms=axis.elapsedMs;row.mode=axis.lastStatus>=0&&hostTime-axis.lastStatus<=.5&&!(axis.status&128)?(axis.status&15):-1;
     axis.rows.append(row);if(axis.rows.size()>2000)axis.rows.remove(0,500);axis.lastDebug=hostTime;
     const double angle=data.rawPosition[data.axis]*360./33554432.;
-    // Curves and the numeric angle use the same single-turn coordinates. Keep
-    // the original encoder angle; never add accumulated revolutions for display.
+    const bool fast=axis.lastDisplay>=0&&hostTime-axis.lastDisplay<=.5;
+    if(!fast)axis.numbers.append(ms,angle,data.velocity[data.axis]);
+    // D0 remains raw for errors/statistics. D7 replaces only displayed actuals.
     auto singleTurn=[](double value){value=std::fmod(value,360.);return value<0?value+360.:value;};
-    PlotSample p;p.time=axis.elapsedMs*.001;p.position={{singleTurn(angle),singleTurn(data.referencePosition),singleTurn(data.target)}};
-    if(!axis.plots.isEmpty())for(int i=0;i<3;++i)
-        p.breakPositionBefore[i]=std::abs(p.position[i]-axis.plots.last().position[i])>180.;
+    PlotSample p;p.time=ms*.001;p.position={{singleTurn(angle),singleTurn(data.referencePosition),singleTurn(data.target)}};
+    for(int i=0;i<3;++i)for(int k=axis.plots.size()-1;k>=0;--k)if(std::isfinite(axis.plots[k].position[i])){
+        p.breakPositionBefore[i]=std::abs(p.position[i]-axis.plots[k].position[i])>180.;break;
+    }
     p.velocity={{data.command,data.velocity[data.axis],data.referenceVelocity}};
     p.error={{tt::wrap180(data.referencePosition-angle),tt::wrap180(data.target-angle),data.command-data.velocity[data.axis]}};p.auxiliary={{data.output,NAN,NAN}};
-    axis.plots.append(p);if(axis.plots.size()>65000)axis.plots.remove(0,5000);
+    if(fast){p.sparse=true;p.position[0]=NAN;p.velocity[1]=NAN;}
+    appendPlot(axis,p);
+}
+void DebugDashboard::appendPlot(Axis &axis,const PlotSample &p){
+    auto where=std::upper_bound(axis.plots.begin(),axis.plots.end(),p.time,
+        [](double t,const PlotSample &v){return t<v.time;});
+    axis.plots.insert(int(where-axis.plots.begin()),p);
+    if(axis.plots.size()>65000)axis.plots.remove(0,5000);
+}
+void DebugDashboard::ingestDisplay(const tt::DisplayData &data,double hostTime){
+    for(int a:{0,2}){
+        auto &axis=m_axes[a];const qint64 ms=axis.clock.map(data.tick);
+        if(axis.clock.reset){axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.haveTick=false;}
+        if(axis.lastDisplay<0||hostTime-axis.lastDisplay>.5)axis.numbers.clear();
+        axis.lastDisplay=hostTime;axis.numbers.append(ms,data.position[a],data.velocity[a]);
+        axis.status=data.status[a];axis.lastStatus=hostTime;
+        PlotSample p;p.time=ms*.001;p.sparse=true;
+        p.position.fill(NAN);p.velocity.fill(NAN);p.error.fill(NAN);p.auxiliary.fill(NAN);
+        p.position[0]=data.position[a];p.velocity[1]=data.velocity[a];
+        for(int k=axis.plots.size()-1;k>=0;--k)if(std::isfinite(axis.plots[k].position[0])){
+            p.breakPositionBefore[0]=std::abs(p.position[0]-axis.plots[k].position[0])>180.;break;
+        }
+        appendPlot(axis,p);
+    }
 }
 void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
     const auto &axis=m_axes[m_axis];const bool live=connected&&axis.lastDebug>=0&&hostTime-axis.lastDebug<=.5;
+    const bool displayLive=connected&&axis.lastDisplay>=0&&hostTime-axis.lastDisplay<=.5;
     const bool statusLive=connected&&axis.lastStatus>=0&&hostTime-axis.lastStatus<=.5;
     if(axis.plots.isEmpty()){for(auto *value:m_values)value->setText(dash);m_liveStatus->setText(QStringLiteral("等待当前轴实时反馈；若普通反馈正常，请在参数页开启实时反馈。"));}
     else{
-        const auto &p=axis.plots.last();double angle=std::fmod(p.position[0],360.);if(angle<0)angle+=360.;m_values[0]->setText(number(angle));m_values[1]->setText(number(p.velocity[1]));
-        const bool positionMode=axis.lastStatus>=0&&hostTime-axis.lastStatus<=.5&&(axis.status&15)==0;
-        m_values[2]->setText(positionMode?number(p.error[1]):dash);m_values[3]->setText(number(p.auxiliary[0]));
-        if(!live)m_liveStatus->setText(QStringLiteral("实时反馈超时或连接已断开：数值为历史记录，统计暂停。"));
-        else if(!axis.rows.isEmpty()){const auto &d=axis.rows.last().data;
+        m_values[0]->setText(number(axis.numbers.position()));m_values[1]->setText(number(axis.numbers.velocity()));
+        const bool positionMode=statusLive&&(axis.status&15)==0;
+        const bool debugFresh=live&&!axis.rows.isEmpty();
+        const auto *d=debugFresh?&axis.rows.last().data:nullptr;
+        m_values[2]->setText(positionMode&&d?number(tt::wrap180(d->target-d->rawPosition[m_axis]*360./33554432.)):dash);
+        m_values[3]->setText(d?number(d->output):dash);
+        if(!live&&!displayLive)m_liveStatus->setText(QStringLiteral("实时反馈超时或连接已断开：数值为历史记录，统计暂停。"));
+        else if(live&&!axis.rows.isEmpty()){const auto &d=axis.rows.last().data;
             m_liveStatus->setText(QStringLiteral("%1 · %2 · %3 · 看门狗 %4 · 编码器错误计数 %5 · 最近拒绝码 %6")
                 .arg(axis.lastStatus>=0&&hostTime-axis.lastStatus<=.5?tt::statusText(axis.status):QStringLiteral("基本状态待回传"))
                 .arg(d.busy?QStringLiteral("轨迹规划中"):QStringLiteral("规划已结束"))
-                .arg(d.zone==2?QStringLiteral("串级保持（积分冻结）"):d.zone==1?QStringLiteral("末端微步"):d.zone==0?QStringLiteral("串级纠偏"):QStringLiteral("未知控制阶段%1").arg(d.zone)).arg(d.watchdog).arg(d.encoderErrors).arg(d.lastError));}
+                .arg(d.zone==3?QStringLiteral("位置直驱候选（仅位置模式生效）"):d.zone==2?QStringLiteral("串级保持（积分冻结）"):d.zone==1?QStringLiteral("末端微步"):d.zone==0?QStringLiteral("串级纠偏"):QStringLiteral("未知控制阶段%1").arg(d.zone)).arg(d.watchdog).arg(d.encoderErrors).arg(d.lastError));}
     }
     const bool alarm=live&&((statusLive&&(axis.status&128))||(!axis.rows.isEmpty()&&(axis.rows.last().data.watchdog||axis.rows.last().data.lastError)));
+    if(displayLive&&!live)m_liveStatus->setText(tt::statusText(axis.status)+QStringLiteral(" · D0深调未启用或已超时；原始误差统计暂停"));
+    if(displayLive)m_liveStatus->setText(m_liveStatus->text()+QStringLiteral(" · 位置/速度曲线100Hz（10ms显示均值），数字1秒平均"));
+    else if(live)m_liveStatus->setText(m_liveStatus->text()+QStringLiteral(" · 未收到D7：曲线使用D0实际采样率，无补点"));
     if(simulated)m_liveStatus->setText(QStringLiteral("离线模拟 · ")+m_liveStatus->text());
     m_liveStatus->setStyleSheet(!live||!statusLive?"color:#a45b1b":alarm?"color:#b54728":"color:#176b50");
-    for(auto *value:m_values)value->setStyleSheet(live?"font-size:20px;font-weight:600;color:#173b61;border:0":"font-size:20px;font-weight:600;color:#8794a3;border:0");
+    for(auto *value:m_values)value->setStyleSheet((live||displayLive)?"font-size:20px;font-weight:600;color:#173b61;border:0":"font-size:20px;font-weight:600;color:#8794a3;border:0");
     const bool actual=axis.lastParameters>=0,actualLive=connected&&actual&&hostTime-axis.lastParameters<=2;
     m_parameterStatus->setText(!actual?QStringLiteral("等待主板实际参数，输入框不代表生效值"):
         QStringLiteral("%1 · 参数版本 %2").arg(actualLive?(simulated?QStringLiteral("模拟回读"):QStringLiteral("实际回读有效")):QStringLiteral("历史回读 / 已超时")).arg(axis.parameters.revision));
     m_parameterStatus->setStyleSheet(actualLive?"color:#176b50":"color:#a45b1b");
     const int offsets[2][7]={{0,1,2,-1,6,-1,7},{3,4,5,9,10,11,12}};
-    for(int r=0;r<2;++r)for(int c=0;c<7;++c){const int k=offsets[r][c];QString text=actual&&k>=0?number(axis.parameters.value[k],c<3?6:3):dash;if(r==1&&c==1&&actual){m_parameters->item(r,c)->setToolTip(QStringLiteral("回读I=%1；当前固件不参与位置环计算").arg(text));text=QStringLiteral("预留");}m_parameters->item(r,c)->setText(text);}
-    m_parameterNote->setText(actual?QStringLiteral("速度斜坡：%1；测速LPF α=%2；积分限幅=%3 V。位置I预留；—表示此项未回读，非0。")
-        .arg(axis.parameters.shape?QStringLiteral("S曲线"):QStringLiteral("直线")).arg(number(axis.parameters.value[8],3)).arg(number(axis.parameters.value[13],3)):
+    const bool direct=!axis.rows.isEmpty()&&axis.rows.last().data.zone==3;
+    m_parameters->verticalHeaderItem(1)->setText(direct?QStringLiteral("位置直驱"):QStringLiteral("位置环"));
+    for(int r=0;r<2;++r)for(int c=0;c<7;++c){const int k=offsets[r][c];QString text=actual&&k>=0?number(axis.parameters.value[k],c<3?6:3):dash;if(r==1&&c==1&&actual){m_parameters->item(r,c)->setToolTip(direct?QStringLiteral("直驱位置积分，单位V/(°·s)，参与计算"):QStringLiteral("回读I=%1；当前固件不参与位置环计算").arg(text));if(!direct)text=QStringLiteral("预留");}m_parameters->item(r,c)->setText(text);}
+    const QString measurement=m_axis==0&&axis.parameters.value[8]<=0.f?
+        QStringLiteral("%1ms滑动平均，每1ms更新，控制与实时显示同源").arg(axis.parameters.value[8]<0.f?-axis.parameters.value[8]:10.f):
+        QStringLiteral("一阶低通 α=%1").arg(number(axis.parameters.value[8],3));
+    m_parameterNote->setText(actual?QStringLiteral("速度斜坡：%1；测速：%2；积分限幅=%3 V。位置I预留；—表示此项未回读，非0。")
+        .arg(axis.parameters.shape?QStringLiteral("S曲线"):QStringLiteral("直线")).arg(measurement).arg(number(axis.parameters.value[13],3)):
         QStringLiteral("只显示设备回读；位置轨迹算法版本不由速度斜坡字段判断。"));
+    if(direct)m_parameterNote->setText(QStringLiteral("CH0直驱：P[V/°]、I[V/(°·s)]、D[V/(°/s)]；测速：%1。输出/位置积分试验限幅±1V；不加载/保存旧位置Flash PID。").arg(measurement));
     updateStatistics(axis,live,statusLive);for(auto *plot:{m_primary,m_error,m_dac})plot->update();
 }
 void DebugDashboard::updateStatistics(const Axis &axis,bool live,bool statusLive){
@@ -173,4 +210,4 @@ void DebugDashboard::updateStatistics(const Axis &axis,bool live,bool statusLive
 void DebugDashboard::setWindow(double seconds){for(auto *plot:{m_primary,m_error,m_dac})plot->setWindow(seconds);}
 void DebugDashboard::setPaused(bool paused){for(auto *plot:{m_primary,m_error,m_dac})plot->setPaused(paused);}
 void DebugDashboard::follow(){for(auto *plot:{m_primary,m_error,m_dac})plot->setFollow(true);}
-void DebugDashboard::clearSelected(){m_axes[m_axis].rows.clear();m_axes[m_axis].plots.clear();m_axes[m_axis].haveTick=false;m_axes[m_axis].elapsedMs=0;for(auto *plot:{m_primary,m_error,m_dac})plot->update();}
+void DebugDashboard::clearSelected(){m_axes[m_axis].rows.clear();m_axes[m_axis].plots.clear();m_axes[m_axis].haveTick=false;m_axes[m_axis].elapsedMs=0;m_axes[m_axis].clock={};m_axes[m_axis].numbers.clear();m_axes[m_axis].lastDisplay=-1;for(auto *plot:{m_primary,m_error,m_dac})plot->update();}

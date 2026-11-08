@@ -4,6 +4,8 @@
 **/release/
 **/debug/
 **/MDK-ARM/H743_baseApp/
+**/MDK-ARM/H743_CH0_direct_position/
+**/MDK-ARM/H743_velocity_feedback/
 *.o
 *.obj
 *.axf

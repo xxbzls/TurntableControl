@@ -1,0 +1,34 @@
+{
+  "file": "position_I1080_100_to10.rx.bin",
+  "status": "completed",
+  "parser": {
+    "bad_checksum": 0,
+    "discarded": 0,
+    "remaining": 0
+  },
+  "target": 10.0,
+  "overshoot_arcsec": 2.9954910278320312,
+  "first_arrival_s": 91.10000000000001,
+  "reference_end_s": 90.8,
+  "trailing_arrived_s": 69.8,
+  "arrival_dropouts": 1,
+  "tail60": {
+    "error_arcsec": {
+      "n": 601,
+      "mean": -0.04827083644771735,
+      "std": 0.10314667985103251,
+      "rms": 0.11388288376948344,
+      "max_abs": 0.3261566162109375,
+      "peak_to_peak": 0.5407333374023438
+    },
+    "arrived": 601,
+    "samples": 601,
+    "duration_s": 60.0,
+    "passed": true
+  },
+  "max_DA": 0.5418381094932556,
+  "basic_100Hz_overshoot_arcsec": 3.2760000000166656,
+  "maximum_sampled_overshoot_arcsec": 3.2760000000166656,
+  "first_crossing_D0_s": 91.10000000000001,
+  "max_CH2_delta_deg": 0.0008100000000013097
+}

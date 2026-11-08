@@ -1,0 +1,6 @@
+{
+  "frames": 6008,
+  "observed_max_error_arcsec": 0.3959999999977981,
+  "not_in_position_frames": 0,
+  "host_tick_association": "preceding D0 tick, up to100ms timing skew"
+}

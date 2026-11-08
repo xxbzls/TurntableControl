@@ -1,0 +1,41 @@
+{
+  "date": "2026-11-08",
+  "control_hz": 1000,
+  "position_feedback": "raw encoder",
+  "velocity_feedback": "1ms modular difference with alpha=0.5 IIR",
+  "velocity_pid_runtime": [
+    0.4,
+    10.8,
+    0
+  ],
+  "position_pid_runtime": [
+    8,
+    0,
+    0
+  ],
+  "trajectory_vmax_dps": 1,
+  "position_acc_dec_jerk": [
+    10,
+    10,
+    10
+  ],
+  "speed_test_dps": [
+    1,
+    -1
+  ],
+  "speed_window_seconds": 1,
+  "speed_test_seconds_each": 30,
+  "speed_max_window_error_dps": [
+    0.0089,
+    0.00797
+  ],
+  "speed_scope": "received rolling 1s windows, no claim for other speeds",
+  "position_100_to_10_max_excursion_arcsec": 3.276,
+  "initial_landing_capture_peak_arcsec": 0.3304481506347656,
+  "position_tail60_basic_max_error_arcsec": 0.396,
+  "position_max_excursion_limit_arcsec": 2,
+  "position_limit_passed": false,
+  "agent_built_firmware_or_Qt": false,
+  "agent_wrote_Flash": false,
+  "source_stage": "before hold-gate fixes; rollback baseline"
+}

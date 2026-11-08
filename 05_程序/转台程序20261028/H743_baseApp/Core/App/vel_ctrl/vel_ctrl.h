@@ -10,7 +10,7 @@
  *       DAC0/编码器CH0/PC12；DAC2/编码器CH2/PC10；两轴EnDat均为25位。
  *       无Axis后缀接口固定操作CH2；CH0须先确认接线才能使能。
  * 结构：目标斜坡 → PID（Kp/Ki/Kd，clamping抗饱和）→ DAC → 驱动器 → 电机
- *       ← 对应轴编码器测速（25位模差分+一阶低通）
+ *       ← 对应轴编码器测速（CH0为工程指定窗口滑动平均，CH2为一阶低通）
  * 节拍：1ms，FPGA_IO_1msIsrService() 之后依次调用两轴1msIsrAxis。
  *
  * 设计原则：只有一个PID，没有模式状态机/前馈/摩擦补偿。
@@ -33,6 +33,18 @@
 #define VEL_CTRL_ENC_BITS          25u        /* CH0/CH2 EnDat 25位 */
 #define VEL_CTRL_ENC_MODULO        (1u << VEL_CTRL_ENC_BITS)
 #define VEL_CTRL_VEL_LPF_ALPHA     0.5f       /* 测速一阶低通系数 */
+/* Cascaded projects use 10ms; the direct-position trial explicitly selects
+ * 100ms in its target defines. Control still runs every 1ms in both cases. */
+#ifndef VEL_CTRL_CH0_AVERAGE_ENABLE
+#define VEL_CTRL_CH0_AVERAGE_ENABLE 1u /* Old experiment targets opt in by default. */
+#endif
+#ifndef VEL_CTRL_CH0_AVERAGE_MS
+#define VEL_CTRL_CH0_AVERAGE_MS    10u
+#endif
+#if VEL_CTRL_CH0_AVERAGE_MS < 1u || VEL_CTRL_CH0_AVERAGE_MS > 255u
+#error VEL_CTRL_CH0_AVERAGE_MS_must_be_between_1_and_255
+#endif
+#define VEL_CTRL_AVERAGE_MARKER    (-(float)VEL_CTRL_CH0_AVERAGE_MS) /* D4原alpha字段：负值绝对值为滑动窗口ms */
 #define VEL_CTRL_OUT_V_LIMIT       5.0f       /* 输出电压限幅（V） */
 #define VEL_CTRL_TARGET_LIMIT      2000.0f    /* 目标速度限幅（°/s） */
 #define VEL_CTRL_DEF_ACC_DPS2      10.0f      /* 默认速度模式加速度（°/s²）；1ms指令增量0.01°/s */
@@ -50,7 +62,7 @@ typedef struct {
     uint8_t watchdog;               /* 1=曾因编码器冻结触发看门狗停机 */
     float   target_set;             /* 用户设定目标（°/s） */
     float   target_ramp;            /* 斜坡后的当前目标（°/s） */
-    float   vel_dps;                /* 滤波后实际速度（°/s） */
+    float   vel_dps;                /* 控制/实时显示同源：CH0为窗口平均，CH2为IIR（°/s） */
     float   out_v;                  /* 当前输出电压（V） */
 } VelCtrl_Status_t;
 
@@ -91,6 +103,7 @@ void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st);
 #define VEL_CTRL_DEF_JERK_DPS3 10.0f
 /* Shape=0 legacy linear; shape=1 jerk limited. CH0 defaults 1, CH2 defaults 0. */
 typedef struct {
+    /* lpf_alpha<0 reports averaging window ms; 0 is legacy 10ms; >0 is IIR alpha. */
     float kp,ki,kd,acceleration,jerk,lpf_alpha,i_limit;
     uint8_t shape,enable_pending;
 } VelCtrl_Config_t;
@@ -98,10 +111,16 @@ typedef struct {
     float raw_velocity,p_term,i_candidate,d_term,unclamped,command_acceleration;
     uint16_t sample_delta; /* Seq delta used in this speed calculation; 0 if no update. */
     uint8_t bias_recovery; /* 1 only when the bounded extra unwind was applied. */
+    uint8_t terminal_brake; /* Marker of the command consumed THIS PID cycle. */
     float command_used; /* Velocity command actually consumed by this PID cycle. */
 } VelCtrl_Diagnostics_t;
 void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg);
 void VelCtrl_GetDiagnosticsAxis(uint8_t axis,VelCtrl_Diagnostics_t *diag);
+/* Publish the position writer's DA for feedback, without a second DAC write. */
+void VelCtrl_PublishExternalOutputAxis(uint8_t axis,float volts);
+void VelCtrl_SeedIntegratorAxis(uint8_t axis,float volts);
+/* ISR-only diagnostic marker; it does not reset I or write a DAC. */
+void VelCtrl_MarkTerminalBrakeAxis(uint8_t axis,uint8_t active);
 int VelCtrl_SetJerkAxis(uint8_t axis,float jerk);
 int VelCtrl_SetShapeAxis(uint8_t axis,uint8_t shape);
 

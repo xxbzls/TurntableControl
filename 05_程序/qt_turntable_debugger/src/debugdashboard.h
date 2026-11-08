@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.h"
 #include "plotwidget.h"
+#include "displayaverage.h"
 #include <QWidget>
 #include <array>
 
@@ -18,6 +19,7 @@ public:
     void setAxis(int axis);
     void setTask(int task);
     void ingestTelemetry(const tt::Telemetry &data,double hostTime);
+    void ingestDisplay(const tt::DisplayData &data,double hostTime);
     void ingestDebug(const tt::DebugData &data,double hostTime);
     void ingestParameters(const tt::ActualParameters &data,double hostTime);
     void refresh(double hostTime,bool connected,bool simulated=false);
@@ -39,9 +41,13 @@ private:
         quint32 previousTick=0;
         quint64 elapsedMs=0;
         bool haveTick=false;
+        tt::DisplayClock clock;
+        tt::DisplayAverage numbers;
+        double lastDisplay=-1;
         int task=0;
     };
     void updateTask();
+    void appendPlot(Axis &axis,const PlotSample &sample);
     void updateStatistics(const Axis &axis,bool live,bool statusLive);
     std::array<Axis,3> m_axes;
     int m_axis=0;

@@ -78,6 +78,10 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 const quint16 length=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
                 if((version==1&&length==72)||(version==2&&length==88)||(version==3&&length==89))size=int(length);
             }
+            if(type==0xd7){
+                if(m_buffer.size()<6)break;
+                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==32)size=32;
+            }
             if(type==0xd4||type==0xd5||type==0xd6){
                 if(m_buffer.size()<6)break;
                 const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
@@ -86,11 +90,19 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             if(size==0) { discard(1); continue; }
             if(m_buffer.size()<size) break;
             const QByteArray raw=m_buffer.left(size);
-            if(sum(raw,(type==0xd0||type==0xd4||type==0xd5||type==0xd6)?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
+            if(sum(raw,(type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7)?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
             // 数据反馈第4字节为保留0，拒绝碰巧校验相等的未知帧。
-            if(type!=0xba && type!=0xd0 && type!=0xd4 && type!=0xd5 && type!=0xd6 && raw.at(3)!=0) { discard(1); continue; }
+            if(type!=0xba && type!=0xd0 && type!=0xd4 && type!=0xd5 && type!=0xd6 && type!=0xd7 && raw.at(3)!=0) { discard(1); continue; }
             Packet p; p.raw=raw;
-            if(type==0xd4||type==0xd5||type==0xd6){
+            if(type==0xd7){
+                auto u32=[&](int o){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+o));};
+                auto f32=[&](int o){quint32 u=u32(o);float f;std::memcpy(&f,&u,4);return double(f);};
+                auto &d=p.display;d.tick=u32(8);d.sequence=quint8(raw[30]);
+                d.position[0]=u32(12)*1.e-7;d.position[2]=u32(16)*1.e-7;
+                d.velocity[0]=f32(20);d.velocity[2]=f32(24);d.status[0]=quint8(raw[28]);d.status[2]=quint8(raw[29]);
+                if(quint8(raw[6])!=5||raw[7]!=0||d.position[0]>=360||d.position[2]>=360||!std::isfinite(d.velocity[0])||!std::isfinite(d.velocity[2])){discard(1);continue;}
+                p.kind=Packet::Display;++m_stats.displayFrames;
+            }else if(type==0xd4||type==0xd5||type==0xd6){
                 auto u32=[&](int o){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+o));};
                 auto u16=[&](int o){return qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+o));};
                 auto f32=[&](int o){quint32 u=u32(o);float f;std::memcpy(&f,&u,4);return double(f);};
@@ -278,13 +290,18 @@ QByteArray buildFinePid(int axis,bool pos,double p,double i,double d,QString *er
     if(error)error->clear();QByteArray b(24,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd3);b[3]=1;b[4]=24;b[6]=char(axis);b[7]=pos?1:2;
     const double v[3]={p,i,d};for(int n=0;n<3;++n){float f=float(v[n]);quint32 u;std::memcpy(&u,&f,4);qToLittleEndian<quint32>(u,reinterpret_cast<uchar *>(b.data()+8+n*4));}b[23]=char(sum(b,2,23));return b;
 }
+QByteArray buildDirectPositionPid(double p,double i,double d,QString *error){
+    if(p<=0){if(error)*error=QStringLiteral("位置直驱P必须大于0，单位V/°");return {};}
+    QByteArray b=buildFinePid(1,true,p,i,d,error);
+    if(!b.isEmpty()){b[7]=3;b[23]=char(sum(b,2,23));}return b;
+}
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error){
     if(error)error->clear();double high=parameter==1?2000:((parameter==4||parameter==6)?10000000:100000);
     if(axis<1||axis>3||parameter<1||parameter>7||!std::isfinite(value)||(parameter==7?(value!=0&&value!=1):(value<.001||value>high))){if(error)*error=QStringLiteral("D1运动参数越界");return {};}
     QByteArray b(24,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd1);b[3]=1;b[4]=24;b[6]=char(axis);b[7]=char(parameter);
     float f=float(value);quint32 u;std::memcpy(&u,&f,4);qToLittleEndian<quint32>(u,reinterpret_cast<uchar *>(b.data()+8));b[23]=char(sum(b,2,23));return b;
 }
-QByteArray buildDebugSwitch(bool enabled,int rate){if(rate<1||rate>30)return {};QByteArray b(12,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd2);b[3]=1;b[4]=12;b[6]=enabled?1:0;b[7]=char(rate);b[11]=char(sum(b,2,11));return b;}
+QByteArray buildDebugSwitch(bool enabled,int rate){if(rate<1||rate>30)return {};QByteArray b(12,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd2);b[3]=1;b[4]=12;b[6]=enabled?1:0;b[7]=char(rate);b[8]=char(0xd7);b[11]=char(sum(b,2,11));return b;}
 QByteArray demoFeedback(Profile p,const Telemetry &t) {
     if(p==Profile::Document) {
         QByteArray b(44,0);b[0]=char(0xa5);b[1]=char(0xa5);b[2]=char(t.source);

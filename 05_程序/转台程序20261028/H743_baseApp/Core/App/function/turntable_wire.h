@@ -52,7 +52,11 @@ typedef struct {
 typedef struct {
     uint32_t tick,raw_position;
     uint16_t sample_seq,flags;
-    /* command,raw_velocity,filtered_velocity,P,I_candidate,D,unclamped,output,command_acceleration,target_set */
+    /* Normal: command,raw_velocity,filtered_velocity,P,I_candidate,D,unclamped,
+     * output,command_acceleration,target_set.
+     * flags bit7 direct-position: reference_velocity,raw_velocity,filtered_velocity,
+     * positionP,accepted_positionI,velocity_error_D,unclamped,DA,reference_acc,
+     * reference_position_deg. Frame length unchanged; host must check bit7. */
     float value[10];
 } TT_CaptureSample;
 typedef char TT_CaptureSampleSizeCheck[sizeof(TT_CaptureSample)==TT_CAPTURE_RECORD_SIZE?1:-1];
@@ -71,6 +75,14 @@ void TT_ParserInit(TT_Parser *p);
 /* 每字节增量处理；返回1表示产生一条经校验的事件；0表示尚无完整事件。 */
 int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *event);
 void TT_EncodeFeedback(uint8_t out[TT_FEEDBACK_SIZE],const TT_Feedback *data);
+#define TT_DISPLAY_SIZE 32u
+/* D7 display-only frame: both controlled axes, 100Hz, 10ms means. */
+typedef struct {
+    uint32_t tick,position[2]; /* Position units: 1e-7 degree, [0,360). */
+    float velocity[2];
+    uint8_t status[2],sequence;
+} TT_Display;
+void TT_EncodeDisplay(uint8_t out[TT_DISPLAY_SIZE],const TT_Display *data);
 void TT_EncodeDebug(uint8_t out[TT_DEBUG_SIZE],const TT_Debug *data);
 void TT_EncodeDebugAxis(uint8_t out[TT_DEBUG_AXIS_SIZE],const TT_Debug *data,uint8_t axis);
 uint32_t TT_ReadBE32(const uint8_t *p);

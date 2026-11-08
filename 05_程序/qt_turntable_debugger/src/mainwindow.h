@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.h"
 #include "plotwidget.h"
+#include "displayaverage.h"
 #include <QMainWindow>
 #include <QSerialPort>
 #include <QElapsedTimer>
@@ -47,6 +48,7 @@ private:
     void disconnectSerial();
     void receive(const QByteArray &bytes);
     void ingest(const tt::Telemetry &t);
+    void ingestDisplay(const tt::DisplayData &data);
     void updateUi();
     void log(const QString &message);
     bool send(const QByteArray &bytes, const QString &description, bool priority=false);
@@ -64,6 +66,7 @@ private:
     void setContractControlsEnabled(bool enabled);
     tt::ControlContract activeContract() const;
     bool motionReady(int axis, QString *why) const;
+    bool directPositionCandidate(int axis) const;
     void sendBinaryAction(quint8 opcode,double p1,double p2,const QString &description,bool allAxes=false);
     void recordToggle();
     void stopRecording();
@@ -95,6 +98,12 @@ private:
     tt::CaptureChunk m_exportMetadata;
     QElapsedTimer m_clock;
     QVector<PlotSample> m_samples;
+    std::array<tt::DisplayAverage,3> m_displayNumbers;
+    tt::DisplayClock m_displayClock;
+    double m_lastDisplay=-1,m_displayBaseHost=0;
+    quint32 m_lastDisplayTick=0;
+    quint64 m_displayGaps=0;
+    bool m_numbersFromDisplay=false;
     struct PidValues { double p=.001,i=.02,d=0; };
     struct AxisState {
         double position=0,velocity=10,acc=10,velocityAcc=10,dec=10,jerk=10,vmax=10;
@@ -124,7 +133,7 @@ private:
     quint64 m_lastFrameCount=0,m_txBytes=0;
     double m_lastRateTime=0,m_frameRate=0;
     std::array<double,3> m_localTargets;
-    QFile m_csv,m_raw,m_debugCsv;
+    QFile m_csv,m_raw,m_debugCsv,m_displayCsv;
     struct Pending { QByteArray bytes; QString description; };
     QQueue<Pending> m_queue;
     Pending m_pending;

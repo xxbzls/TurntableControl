@@ -81,6 +81,7 @@ void Function_1msIsr(void)
         uint8_t axis;
         for (axis = 0u; axis <= 2u; axis += 2u) {
             VelCtrl_Status_t vc;
+            PosCtrl_PrepareOutputAxis(axis,(Binary_VelocityMode(axis)==0u)?1u:0u);
             VelCtrl_1msIsrAxis(axis);
             VelCtrl_GetStatusAxis(axis, &vc);
             PosCtrl_1msIsrAxis(axis, (Binary_VelocityMode(axis) == 0u && vc.enabled) ? 1u : 0u);

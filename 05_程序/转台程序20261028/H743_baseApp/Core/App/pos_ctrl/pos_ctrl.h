@@ -2,6 +2,8 @@
 #define __POS_CTRL_H__
 
 #include <stdint.h>
+#include "pos_direct.h"
+#include "pos_terminal.h"
 
 /*=============================================================================
  * 位置闭环：运动规划 -> 位置跟踪修正 -> 速度PID -> 对应轴DAC。
@@ -20,6 +22,11 @@
  * CH0规划结束后，内半角秒稳定50ms可冻结速度积分增量，保留原积分偏置和P/D/DAC；
  * 误差到0.75角秒或运动恢复即退出该保持，到位判据仍独立按1角秒/50ms计算。
  * CH2保留微步逻辑；POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
+ * CH0末端制动候选由POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE选择：仅参考结束、
+ * 误差<=原末端恢复带0.01°，实际/给定速度均<=原低速门限0.1°/s时，
+ * 已有位置反馈要求的更强制动可绕过第二次jerk整形；主参考仍为S曲线。
+ * 该纠偏速度不再保证全程满足规划jerk；它不会额外增加PID增益、清除I
+ * 或切换DAC写者。需要制动时解除I冻结，给定整形状态同步到实际发送值。
  *=============================================================================*/
 
 /* ---- 可配置常量 ---- */
@@ -87,7 +94,7 @@
 
 typedef struct {
     uint8_t active;                 /* 位置模式且使能 */
-    uint8_t zone;                   /* 0=串级纠偏 1=微步 2=串级保持(I冻结，DAC仍由内环驱动) */
+    uint8_t zone;                   /* 0串级 1微步 2积分保持 3位置直驱候选配置 */
     uint8_t in_position;            /* 到位标志：CH0≤1角秒、CH2≤0.0001°，持续50ms */
     float   target;                 /* 位置目标（°，=用户PSEL设定，恒定） */
     float   err;                    /* 当前误差（°，最短路径） */
@@ -99,6 +106,10 @@ typedef struct {
     float   ref_pos;                /* 规划位置（°，[0,360)） */
     float   ref_vel;                /* 规划速度（°/s，有符号） */
     uint8_t profile_busy;           /* 1=规划运动未结束；0不等同于实际到位 */
+    float ref_acc;                 /* 规划加速度，直驱D5采样使用 */
+    uint8_t direct_fault;           /* 直驱试验保护触发，显式重新使能清除 */
+    uint8_t terminal_brake_enabled; /* CH0串级末端反馈制动候选编译开关 */
+    uint8_t terminal_brake_active;  /* 本拍选择的制动指令；下一拍速度PID使用 */
 } PosCtrl_Status_t;
 
 typedef struct {
@@ -143,5 +154,13 @@ void PosCtrl_GetPosStatAxis(uint8_t axis, PosCtrl_PosStat_t *st);
 void PosCtrl_ResetPosStatAxis(uint8_t axis);
 
 void PosCtrl_GetPidAxis(uint8_t axis,float pid[3]);
+
+/* Experimental CH0 direct-position target only. Protocol selector3 uses V-based
+ * independent gains; selector1 and the existing Flash bank remain legacy units. */
+uint8_t PosCtrl_DirectAxis(uint8_t axis);
+void PosCtrl_PrepareOutputAxis(uint8_t axis,uint8_t position_mode);
+int PosCtrl_SetDirectPidAxis(uint8_t axis,float kp,float ki,float kd);
+void PosCtrl_GetDirectDiagnosticsAxis(uint8_t axis,PosDirect_State *state);
+void PosCtrl_ClearDirectFaultAxis(uint8_t axis);
 
 #endif /* __POS_CTRL_H__ */
