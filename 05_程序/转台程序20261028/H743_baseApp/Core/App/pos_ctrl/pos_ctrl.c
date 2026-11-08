@@ -476,10 +476,16 @@ static void pos_ch0_recovery(PosCtrl_State_t *s, double error, float speed)
         fabs(s->recovery_filtered_error) <= POS_CTRL_CH0_RECOVERY_ENTER ||
         fabs(error) > POS_CTRL_CH0_RECOVERY_MAX_ERROR ||
         speed > 0.05f || fabs(s->cmd_vel) > 0.1 || fabs(s->cmd_acc) > 0.1 ||
-        fabs(s->recovery_filtered_error - s->recovery_anchor_error) >= POS_CTRL_CH0_RECOVERY_PROGRESS) {
+        PosRecovery_Progressed(s->recovery_anchor_error, s->recovery_filtered_error,
+                              POS_CTRL_CH0_RECOVERY_PROGRESS)) {
         s->recovery_still_ms = 0u;
         s->recovery_anchor_error = s->recovery_filtered_error;
     } else {
+        /* Follow motion away without resetting the elapsed timer. Returning
+         * towards the target can then cancel recovery from the latest extreme,
+         * rather than having to regain an older, better position first. */
+        if (fabs(s->recovery_filtered_error) > fabs(s->recovery_anchor_error))
+            s->recovery_anchor_error = s->recovery_filtered_error;
         if (s->recovery_still_ms < POS_CTRL_CH0_RECOVERY_MS) ++s->recovery_still_ms;
         if (s->recovery_still_ms >= POS_CTRL_CH0_RECOVERY_MS) direction = error > 0.0 ? 1 : -1;
     }
@@ -753,7 +759,8 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
                 double selected;
                 if (PosTerminal_Select(precise_error, vc.vel_dps, s->cmd_vel, w,
                         vmax, POS_CTRL_CH0_SETTLE_TOL,
-                        (double)VEL_CTRL_CH0_AVERAGE_MS * POS_DT,
+                        PosTerminal_FeedbackSpanSeconds(VEL_CTRL_CH0_AVERAGE_ENABLE,
+                                                        VEL_CTRL_CH0_AVERAGE_MS),
                         360.0 / POS_CTRL_ENC_MODULO, &selected)) {
                     /* Feedback braking may be faster than the reference jerk.
                      * Rebase the command shaper to the command actually sent,

@@ -66,6 +66,31 @@ private slots:
         QCOMPARE(select(.1/3600,.001,.0001,0,out),0);QCOMPARE(out,.0001);
         QCOMPARE(select(.5/3600,.01,.002,0,out),0);QCOMPARE(out,.002);
     }
+    void terminalGateFollowsTheSelectedVelocityMeasurement(){
+        QCOMPARE(PosTerminal_FeedbackSpanSeconds(0,10),.001);
+        QCOMPARE(PosTerminal_FeedbackSpanSeconds(1,10),.010);
+        QCOMPARE(PosTerminal_FeedbackSpanSeconds(1,100),.100);
+        double out=0;
+        const double tolerance=1./3600,count=360./33554432.;
+        QCOMPARE(PosTerminal_Select(.5*tolerance,.04,0,0,1,tolerance,
+                 PosTerminal_FeedbackSpanSeconds(0,10),count,&out),0);
+        QCOMPARE(PosTerminal_Select(.5*tolerance,.04,0,0,1,tolerance,
+                 PosTerminal_FeedbackSpanSeconds(1,10),count,&out),1);
+    }
+    void movingAwayDoesNotCountAsTerminalRecoveryProgress(){
+        const double count=360./33554432.;
+        QVERIFY(!PosRecovery_Progressed(.001,.001+3*count,2*count));
+        QVERIFY(!PosRecovery_Progressed(-.001,-.001-3*count,2*count));
+        QVERIFY(PosRecovery_Progressed(.001,.001-3*count,2*count));
+        QVERIFY(PosRecovery_Progressed(-.001,-.001+3*count,2*count));
+        const double awayAnchor=.001+6*count;
+        QVERIFY(PosRecovery_Progressed(awayAnchor,awayAnchor-3*count,2*count));
+        QVERIFY(!PosRecovery_Progressed(.001,.001-count,2*count));
+        QVERIFY(PosRecovery_Progressed(.001,-count,2*count));
+        QVERIFY(PosRecovery_Progressed(-.001,count,2*count));
+        QVERIFY(PosRecovery_Progressed(0,count,2*count));
+        QVERIFY(PosRecovery_Progressed(std::numeric_limits<double>::quiet_NaN(),count,2*count));
+    }
     void alreadyZeroCommandStillReleasesFrozenIWhenSpeedIsTooHigh(){
         double out=1;
         QCOMPARE(select(0,.04,0,0,out),1);QCOMPARE(out,0.);

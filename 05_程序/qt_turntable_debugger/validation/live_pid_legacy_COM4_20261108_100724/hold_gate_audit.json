@@ -1,0 +1,10 @@
+{
+  "recorded_terminal_brake_samples": 195,
+  "previous_sample_inside_1arcsec": 22,
+  "old_10ms_motion_gate_passes": 22,
+  "correct_1ms_motion_gate_passes": 0,
+  "all_sample_seq_steps_one": true,
+  "keil_defines": [
+    "USE_HAL_DRIVER,STM32H743xx,VEL_CTRL_CH0_AVERAGE_MS=10,VEL_CTRL_CH0_AVERAGE_ENABLE=0,POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE=1,VEL_CTRL_CH0_PID_CORE=0"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "date": "2026-11-08",
+  "status": "user_reports_built_and_flashed_accuracy_retest_pending",
+  "main_project": "05_\u7a0b\u5e8f/\u8f6c\u53f0\u7a0b\u5e8f20261028/H743_baseApp/MDK-ARM/H743_baseApp.uvprojx",
+  "tested_rollback_commit": "19bedec",
+  "changes": [
+    "Terminal feedback gate uses active measurement span instead of disabled moving-average length",
+    "Recovery timer resets only on progress towards goal; moving away updates anchor without clearing elapsed time"
+  ],
+  "regressions_added": true,
+  "agent_compiled_firmware_or_Qt": false,
+  "C_Cpp_regressions_executed": false,
+  "position_maximum_overshoot_requirement_not_yet_met": true
+}
