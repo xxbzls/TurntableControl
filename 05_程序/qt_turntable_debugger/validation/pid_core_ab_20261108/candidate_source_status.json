@@ -1,6 +1,6 @@
 {
   "date": "2026-11-08",
-  "status": "user_reports_built_and_flashed_accuracy_retest_pending",
+  "status": "continuous_PI_hold_comparison_pending_user_Keil_build_flash",
   "main_project": "05_\u7a0b\u5e8f/\u8f6c\u53f0\u7a0b\u5e8f20261028/H743_baseApp/MDK-ARM/H743_baseApp.uvprojx",
   "tested_rollback_commit": "19bedec",
   "changes": [
@@ -10,5 +10,10 @@
   "regressions_added": true,
   "agent_compiled_firmware_or_Qt": false,
   "C_Cpp_regressions_executed": false,
-  "position_maximum_overshoot_requirement_not_yet_met": true
+  "position_maximum_overshoot_requirement_not_yet_met": true,
+  "tested_previous_candidate": "bc6798a",
+  "previous_candidate_retest_metrics": "05_\u7a0b\u5e8f\\qt_turntable_debugger\\validation\\live_pid_legacy_COM4_20261108_100724\\holdfix_retest_status.json",
+  "next_main_target_define": "POS_CTRL_CH0_HOLD_ENABLE=0",
+  "previous_candidate_retest_max_1khz_excursion_arcsec": 3.9610862731933594,
+  "previous_candidate_cruise_1s_speed_error_dps": 0.00956
 }

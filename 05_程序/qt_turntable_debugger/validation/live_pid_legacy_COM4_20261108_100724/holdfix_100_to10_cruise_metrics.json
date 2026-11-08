@@ -1,0 +1,22 @@
+{
+  "source_commit": "bc6798a",
+  "target_speed_dps": -1,
+  "window_seconds": 1,
+  "first_device_tick": 689074,
+  "last_device_tick": 775274,
+  "window_error_dps": {
+    "n": 8630,
+    "mean": 8.686442641946686e-05,
+    "rms": 0.0032770708312315224,
+    "std": 0.0032759193830635205,
+    "minimum": -0.00653999999999999,
+    "maximum": 0.009560000000000013,
+    "peak_absolute": 0.009560000000000013
+  },
+  "all_received_windows_within_001": true,
+  "runtime_speed_PID": [
+    0.4,
+    10.8,
+    0
+  ]
+}

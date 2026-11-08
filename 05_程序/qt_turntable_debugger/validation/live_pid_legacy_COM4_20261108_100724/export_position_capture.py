@@ -16,7 +16,8 @@ class PositionDownload(Download):
             assert data[11:29]==bytes(18)
             target, speed = struct.unpack_from('>ii',data,3)
             if data[2]==0x61:
-                assert target in (1000000,10000000) and speed==100000
+                assert getattr(self,'restore_target',None) is not None
+                assert target==round(self.restore_target*100000) and speed==100000
             else:
                 assert target==speed==0
             self.port.write(data)
@@ -29,7 +30,7 @@ class PositionDownload(Download):
 def main():
     folder = Path(__file__).resolve().parent
     tag = sys.argv[1]
-    assert tag in ('position_I1080_100_to10_capture',)
+    assert tag in ('position_I1080_100_to10_capture','holdfix_100_to10_capture')
     if any((folder/(tag+s)).exists() for s in ('_download.rx.bin','_download.json','_1khz.csv')):
         raise RuntimeError('Refusing to overwrite an export')
     run = PositionDownload(folder,tag+'_download')
@@ -105,16 +106,22 @@ def main():
                 if not (run.d[0]['enabled'] and run.d[2]['enabled']):
                     raise RuntimeError('Enable restoration not confirmed')
                 remaining = (initial['target']-run.d[0]['angle']+180)%360-180
-                if abs(remaining)>.1:
-                    raise RuntimeError('Post-export drift exceeds bounded target restoration')
+                # Keep the existing return bound. If releasing the drives has
+                # displaced CH0 farther, restore enable at its current angle
+                # rather than requesting a return outside that bound.
+                run.restore_target = (initial['target'] if abs(remaining)<=.1
+                                      else round(run.d[0]['angle'],5))
+                result['restore_target']=run.restore_target
+                result['original_position_target_restored']=abs(remaining)<=.1
                 run.initial = dict(angle0=run.d[0]['angle'],angle2=run.basic['angle2'],enabled2=True)
                 run.ignore_ch2_position = True
                 run.displacement_bound = .15
                 run.armed = True
-                run.send(control(0x61,initial['target'],1),'Restore CH0 original position target at 1deg/s limit')
+                run.send(control(0x61,run.restore_target,1),
+                         'Restore CH0 bounded position hold; no CH2 motion')
                 run.pump(5,True)
                 result['restored'] = bool(run.d[0]['enabled'] and run.d[2]['enabled'] and
-                    (run.basic['status0']&15)==0 and abs(run.d[0]['target']-initial['target'])<1e-5)
+                    (run.basic['status0']&15)==0 and abs(run.d[0]['target']-run.restore_target)<1e-5)
             except Exception as error:
                 result['restore_error'] = repr(error)
                 try:
@@ -133,7 +140,8 @@ def main():
                 writer.writerows(records)
         (folder/(tag+'_download.json')).write_text(json.dumps(result,indent=2),encoding='utf-8')
         print('RESULT',json.dumps({key:result.get(key) for key in
-              ['status','record_count','restored','error','restore_error','stop_error']}),flush=True)
+              ['status','record_count','restored','restore_target','original_position_target_restored',
+               'error','restore_error','stop_error']}),flush=True)
     return result.get('status')=='downloaded' and result.get('restored')
 
 

@@ -1,0 +1,28 @@
+{
+  "date": "2026-11-08",
+  "tested_commit": "bc6798a",
+  "test": "CH0 100-to-10 deg at1deg/s",
+  "runtime_speed_PID": [
+    0.4,
+    10.8,
+    0
+  ],
+  "runtime_position_PID": [
+    8,
+    0,
+    0
+  ],
+  "position_acc_dec_jerk": [
+    10,
+    10,
+    10
+  ],
+  "max_basic_excursion_arcsec": 3.924,
+  "max_capture_excursion_arcsec": 3.9610862731933594,
+  "speed_cruise_1second_window_peak_error_dps": 0.00956,
+  "arrival_dropouts": 1,
+  "tail60_passed": false,
+  "late_excursion_after_first_arrival_seconds": 32.2,
+  "next_comparison": "POS_CTRL_CH0_HOLD_ENABLE=0; existing PI continuous; all other main target defines unchanged",
+  "next_comparison_not_built_by_agent": true
+}

@@ -311,7 +311,8 @@ class TuningRun(Run):
                 self.send(control(0x61,target,1),'CH0 absolute position target')
                 self.motion_time=time.monotonic()
                 if self.capture_position_requested:
-                    self.position_capture = PositionCapture(
+                    capture_factory = getattr(self, 'position_capture_factory', PositionCapture)
+                    self.position_capture = capture_factory(
                         target, self.initial['angle0'], self.d[0]['target'], self.d[0]['tick'])
                 motion_duration=abs(self.motion_delta)+duration if action=='position_scan' else duration
                 self.pump(motion_duration,True)

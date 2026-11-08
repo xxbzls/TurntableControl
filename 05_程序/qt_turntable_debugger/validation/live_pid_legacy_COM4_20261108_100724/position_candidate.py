@@ -49,6 +49,7 @@ def main():
     ap.add_argument('--target',type=float,choices=[10,100])
     ap.add_argument('--tag')
     ap.add_argument('--capture',action='store_true')
+    ap.add_argument('--capture-late-hold',action='store_true')
     ap.add_argument('--hold-seconds',type=int,choices=[60,90,120],default=90)
     args = ap.parse_args()
     folder = Path(__file__).resolve().parent
@@ -59,6 +60,10 @@ def main():
     run = TuningRun(folder,args.tag)
     run.ignore_ch2_position = True
     run.capture_position_requested = args.capture
+    if args.capture_late_hold:
+        from late_hold_capture import LateHoldCapture
+        run.capture_position_requested = True
+        run.position_capture_factory = LateHoldCapture
     return run.execute_tuning('position_scan',.4,15,ki=args.ki,
                               target=args.target,jerk=10,duration=args.hold_seconds)
 

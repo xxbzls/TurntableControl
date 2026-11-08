@@ -457,6 +457,8 @@ static void pos_ch0_hold(PosCtrl_State_t *s, double error, float speed)
         } else s->hold_count = 0u;
     }
 #else
+    (void)error;
+    (void)speed;
     s->hold_active = 0u;
     s->hold_count = 0u;
 #endif
