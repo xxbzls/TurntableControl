@@ -1,0 +1,34 @@
+{
+  "file": "holdon_I2520_10_to100.rx.bin",
+  "status": "completed",
+  "parser": {
+    "bad_checksum": 0,
+    "discarded": 42,
+    "remaining": 0
+  },
+  "target": 100.0,
+  "overshoot_arcsec": 0.4420280456542969,
+  "first_arrival_s": 90.9,
+  "reference_end_s": 90.7,
+  "trailing_arrived_s": 89.10000000000001,
+  "arrival_dropouts": 0,
+  "tail60": {
+    "error_arcsec": {
+      "n": 601,
+      "mean": -0.2325211904211568,
+      "std": 0.06573444145891777,
+      "rms": 0.24163427072496926,
+      "max_abs": 0.4420280456542969,
+      "peak_to_peak": 0.4248619079589844
+    },
+    "arrived": 601,
+    "samples": 601,
+    "duration_s": 60.0,
+    "passed": true
+  },
+  "max_DA": 0.45343658328056335,
+  "basic_100Hz_overshoot_arcsec": 0.4319999999324864,
+  "maximum_sampled_overshoot_arcsec": 0.4420280456542969,
+  "first_crossing_D0_s": 92.5,
+  "max_CH2_delta_deg": 0.0028300000000172076
+}

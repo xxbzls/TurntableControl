@@ -25,6 +25,7 @@ typedef struct {
     float planned_target, planned_vmax, planned_acc, planned_dec, planned_jerk;
     double cmd_vel, cmd_acc;
     uint16_t hold_count;
+    uint32_t hold_warmup_ms;
     uint8_t hold_active;
     uint8_t terminal_brake_active;
     uint16_t recovery_still_ms;
@@ -449,7 +450,18 @@ static void pos_ch0_hold(PosCtrl_State_t *s, double error, float speed)
         speed > POS_CTRL_MICRO_V_ENTER) {
         s->hold_active = 0u;
         s->hold_count = 0u;
+        s->hold_warmup_ms = 0u;
     } else if (!s->hold_active) {
+        /* Keep continuous PI while the travel bias adapts to stationary load.
+         * This eligibility timer does not delay the reference or arrival flag.
+         * Saturate it; small feedback-brake overrides must not restart it. */
+#if POS_CTRL_CH0_HOLD_WARMUP_MS > 0u
+        if (s->hold_warmup_ms < POS_CTRL_CH0_HOLD_WARMUP_MS) {
+            ++s->hold_warmup_ms;
+            s->hold_count = 0u;
+            return;
+        }
+#endif
         if (fabs(error) <= POS_CTRL_CH0_HOLD_ENTER && speed <= POS_CTRL_CH0_HOLD_V_ENTER &&
             fabs(s->cmd_vel) <= 0.005 && fabs(s->cmd_acc) <= 0.1) {
             if (s->hold_count < POS_CTRL_CH0_HOLD_MS) ++s->hold_count;
@@ -461,6 +473,7 @@ static void pos_ch0_hold(PosCtrl_State_t *s, double error, float speed)
     (void)speed;
     s->hold_active = 0u;
     s->hold_count = 0u;
+    s->hold_warmup_ms = 0u;
 #endif
 }
 
@@ -536,6 +549,7 @@ void PosCtrl_InitAxis(uint8_t axis)
     s->terminal_brake_active = 0u;
     s->hold_active = 0u;
     s->hold_count = 0u;
+    s->hold_warmup_ms = 0u;
     s->recovery_still_ms = 0u;
     s->recovery_anchor_error = 0.0;
     s->recovery_filtered_error = 0.0;
@@ -593,6 +607,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         VelCtrl_SetBiasRecoveryAxis(axis, 0);
         s->hold_active = 0u;
         s->hold_count = 0u;
+        s->hold_warmup_ms = 0u;
         VelCtrl_SetIntegratorHoldAxis(axis, 0u);
         if (s->active_prev != 0u && !PosCtrl_DirectAxis(axis)) {
             FPGA_IO_DAC_WriteIsr(axis, pos_volt_to_code(0.0f));
@@ -629,6 +644,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         VelCtrl_SetBiasRecoveryAxis(axis, 0);
         s->hold_active = 0u;
         s->hold_count = 0u;
+        s->hold_warmup_ms = 0u;
         VelCtrl_SetIntegratorHoldAxis(axis, 0u);
         s->ref_pos = angle;
         s->ref_vel = vc.vel_dps;
@@ -653,6 +669,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         VelCtrl_SetBiasRecoveryAxis(axis, 0);
         s->hold_active = 0u;
         s->hold_count = 0u;
+        s->hold_warmup_ms = 0u;
         VelCtrl_SetIntegratorHoldAxis(axis, 0u);
         if (target != s->planned_target) {
             /* 目标只在ISR改规划，保持规划位置/速度连续；单圈最短路径。 */

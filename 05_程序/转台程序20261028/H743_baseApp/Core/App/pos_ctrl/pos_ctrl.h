@@ -19,7 +19,8 @@
  * PSEL更新目标；PVMAX/PACC/PDEC只更新运动参数，不改变闭环模式。
  * 运动中更改目标/参数会从当前规划位置、速度重新规划，不突然反转。
  * CH0默认全程串级，包括最终定位/保持，不切入清积分的直接电压微步。
- * CH0规划结束后，内半角秒稳定50ms可冻结速度积分增量，保留原积分偏置和P/D/DAC；
+ * CH0规划结束后，先在原退出带内连续闭环适应HOLD_WARMUP_MS，
+ * 再于内半角秒稳定50ms后冻结速度积分增量，保留原积分偏置和P/D/DAC；
  * 误差到0.75角秒或运动恢复即退出该保持，到位判据仍独立按1角秒/50ms计算。
  * CH2保留微步逻辑；POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
  * CH0末端制动候选由POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE选择：仅参考结束、
@@ -82,6 +83,9 @@
 #define POS_CTRL_CH0_HOLD_EXIT      (0.75 * POS_CTRL_CH0_SETTLE_TOL)
 #define POS_CTRL_CH0_HOLD_MS        50u
 #define POS_CTRL_CH0_HOLD_V_ENTER   0.05f
+#ifndef POS_CTRL_CH0_HOLD_WARMUP_MS
+#define POS_CTRL_CH0_HOLD_WARMUP_MS 0u /* Main Keil comparison selects 8000ms; 0 preserves immediate holding. */
+#endif
 #ifndef POS_CTRL_CH0_BIAS_RECOVERY_ENABLE
 #define POS_CTRL_CH0_BIAS_RECOVERY_ENABLE 1u
 #endif

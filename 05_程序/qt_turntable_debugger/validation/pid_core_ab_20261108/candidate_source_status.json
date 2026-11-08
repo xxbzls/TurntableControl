@@ -1,6 +1,6 @@
 {
   "date": "2026-11-08",
-  "status": "hold_enabled_I2520_comparison_pending_user_Keil_build_flash",
+  "status": "hold_warmup_8000_candidate_pending_user_Keil_build_flash",
   "main_project": "05_程序/转台程序20261028/H743_baseApp/MDK-ARM/H743_baseApp.uvprojx",
   "tested_rollback_commit": "19bedec",
   "changes": [
@@ -10,10 +10,10 @@
   "regressions_added": true,
   "agent_compiled_firmware_or_Qt": false,
   "C_Cpp_regressions_executed": false,
-  "position_maximum_overshoot_requirement_not_yet_met": false,
+  "position_maximum_overshoot_requirement_not_yet_met": true,
   "tested_previous_candidate": "bc6798a",
   "previous_candidate_retest_metrics": "05_程序\\qt_turntable_debugger\\validation\\live_pid_legacy_COM4_20261108_100724\\holdfix_retest_status.json",
-  "next_main_target_define": "POS_CTRL_CH0_HOLD_ENABLE=1",
+  "next_main_target_define": "POS_CTRL_CH0_HOLD_ENABLE=1,POS_CTRL_CH0_HOLD_WARMUP_MS=8000",
   "previous_candidate_retest_max_1khz_excursion_arcsec": 3.9610862731933594,
   "previous_candidate_cruise_1s_speed_error_dps": 0.00956,
   "tested_source_commit": "da0c1ca46fd8de30d630e0a5eb772115aedde434",
@@ -46,11 +46,19 @@
   ],
   "speed_005_passed_for_tested_scope": true,
   "position_all_requirements_met": false,
-  "next_plan": "User reopens original Keil project, confirms Define=1, Rebuilds and flashes. Read actual boot parameters; restore CH0 velocity PID .4/25.2/0 and position8/0/0 in RAM before identical positive/reverse position comparison. Verify runtime hold zone2 is observed. Keep raw100Hz error and same +/-1arcsec criterion.",
+  "next_plan": "User Rebuilds original Keil project with warmup8000. Read actual boot PID, restore tested .4/25.2/0 and position8/0/0. Verify first zone2 occurs at least7.9s after sampled reference end, then compare identical100<->10deg runs. No agent compilation or Flash save.",
   "tested_hold_disabled_commit": "ba3c74f9bd6ef494c74cc282c37e7637ec3ca1d5",
   "source_main_hold_enable": 1,
-  "runtime_main_hold_enable": 0,
-  "candidate_only_control_change": "Main Keil target HOLD_ENABLE 0 -> 1; PID, trajectory, thresholds and I recovery rate unchanged.",
+  "runtime_main_hold_enable": 1,
+  "candidate_only_control_change": "CH0 near-target low-speed eligibility timer before I freeze; reset on planning, leaving original exit band, or mode/target change. Retain PID, trajectory, tolerance and current I.",
   "candidate_compiled": false,
-  "candidate_flashed": false
+  "candidate_flashed": false,
+  "tested_hold_enabled_commit": "19a5ba174b107518360eb48bcd391fe377b6dd66",
+  "source_main_hold_warmup_ms": 8000,
+  "runtime_main_hold_warmup_ms": 0,
+  "tested_hold_enabled_position_peaks_arcsec": {
+    "positive": 0.4420280456542969,
+    "negative": 2.1071434020996094
+  },
+  "hold_warmup_basis": "OFF I25.2 reverse residual last exceeded0.5arcsec at5.6s after reference end. Immediate hold kept I=-0.5138V and later departed at27.7s after arrival; measured1kHz peak2.107arcsec."
 }

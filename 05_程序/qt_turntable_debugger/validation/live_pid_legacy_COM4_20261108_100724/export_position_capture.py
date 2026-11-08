@@ -35,7 +35,9 @@ def main():
                    'continuousI_rebuilt_10_to100_capture','speed005_I1800_100_to10_capture',
                    'speed005_I1980_100_to10_capture','speed005_I2160_100_to10_capture',
                    'speed005_I2160_10_to100_capture','speed005_I2520_10_to100_capture',
-                   'speed005_I2520_100_to10_capture')
+                   'speed005_I2520_100_to10_capture','holdon_I2520_10_to100_capture',
+                   'holdon_I2520_100_to10_capture','warmhold_I2520_10_to100_capture',
+                   'warmhold_I2520_100_to10_capture')
     if any((folder/(tag+s)).exists() for s in ('_download.rx.bin','_download.json','_1khz.csv')):
         raise RuntimeError('Refusing to overwrite an export')
     run = PositionDownload(folder,tag+'_download')

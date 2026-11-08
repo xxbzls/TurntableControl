@@ -12,6 +12,8 @@ class LateHoldCapture(PositionCapture):
         super().__init__(*args)
         self.arrived_once=False
         self.crossed_once=False
+        self.arrival_tick=None
+        self.arrival_basic_time=None
 
     def trigger(self,run,reason,now,delay=.8):
         # Keep the ring rolling through a normal first landing. Freeze on a
@@ -39,6 +41,8 @@ class LateHoldCapture(PositionCapture):
             arrived=d['in_position'] or (basic_valid and not d['busy'] and basic['status0']&64)
             if arrived and not self.arrived_once:
                 self.arrived_once=True
+                self.arrival_tick=d['tick']
+                self.arrival_basic_time=basic_time
                 run.event('late_hold_observer_first_arrival',capture_id=self.capture_id)
             if any(-self.direction*e>0 for _,e in observations):
                 self.crossed_once=True
@@ -47,7 +51,13 @@ class LateHoldCapture(PositionCapture):
                     reason=None
                     if self.crossed_once and -self.direction*e>2/3600:
                         reason='excursion_above_2arcsec'
-                    elif self.arrived_once and abs(e)>1/3600:
+                    elif (self.arrived_once and abs(e)>1/3600 and
+                          # A basic arrival must not turn an older cached D0
+                          # approach sample into a false post-arrival dropout.
+                          ((source=='D0' and (self.arrival_tick is None or
+                            0<((d['tick']-self.arrival_tick)&0xffffffff)<0x80000000)) or
+                           (source=='basic' and (self.arrival_basic_time is None or
+                            basic_time>self.arrival_basic_time)))):
                         reason='arrival_departure_above_1arcsec'
                     if reason:
                         run.event('late_hold_error_observed',source=source,error_arcsec=e*3600)
