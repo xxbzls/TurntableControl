@@ -53,7 +53,7 @@ class Download(Run):
 
 def main():
     folder=Path(__file__).resolve().parent
-    tag=sys.argv[1]; assert tag in ('positive_stop','negative_stop','P040_steady','zero_noise','P048_I044_steady','P048_I096_steady','P064_I066_steady','frozen_I_diagnostic','P100_I066_steady','P040_I120_negative_steady','P040_I180_negative_steady','P040_I260_negative_steady','P040_I260_repeat_negative_steady','P040_I400_negative_steady','P040_I600_negative_steady','P040_I900_negative_steady','P040_I1080_negative_steady','P040_I1800_negative_steady','P040_I1980_repeat_negative_steady','P040_I2160_repeat_negative_steady','P040_I2520_fullstroke_negative_steady')
+    tag=sys.argv[1]; assert tag in ('positive_stop','negative_stop','P040_steady','zero_noise','P048_I044_steady','P048_I096_steady','P064_I066_steady','frozen_I_diagnostic','P100_I066_steady','P040_I120_negative_steady','P040_I180_negative_steady','P040_I260_negative_steady','P040_I260_repeat_negative_steady','P040_I400_negative_steady','P040_I600_negative_steady','P040_I900_negative_steady','P040_I1080_negative_steady','P040_I1800_negative_steady','P040_I1980_repeat_negative_steady','P040_I2160_repeat_negative_steady','P040_I2520_fullstroke_negative_steady','I2520_rate_positive_zero_hold45','I2520_rate_negative_zero_hold45','friction_id_rate002_positive_zero45','friction_id_rate002_negative_zero45','iarea_rate002_positive_zero45','iarea_rate002_negative_zero45','iarea_P040_I2520_negative_steady','bandrelease_zero_quiet')
     if any((folder/(tag+s)).exists() for s in ('_download.rx.bin','_download.json','_1khz.csv')):
         raise RuntimeError('Refusing to overwrite a frozen export')
     r=Download(folder,tag+'_download'); result={}; disabled=False; initial=None; records=[]

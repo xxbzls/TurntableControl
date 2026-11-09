@@ -10,6 +10,8 @@
  *============================================================================*/
 #include "vel_ctrl.h"
 #include "pid_core.h"
+#include "vel_integral.h"
+#include "vel_integral_feedback.h"
 #include "../pos_ctrl/pos_direct.h"
 #include "gpio.h"
 #include "../fpga_io/fpga_io.h"
@@ -33,6 +35,10 @@ typedef struct {
     float i_limit;
     uint8_t output_hold;
     uint8_t integrator_hold; /* Keep learned load bias; P/D and DAC remain active. */
+    uint8_t terminal_release_request;
+    float integral_deadband; /* CH0 terminal I-setpoint width, deg/s. */
+    TT_IntegralFeedback integral_feedback;
+    float integral_feedback_ki;
     int8_t bias_recovery_direction;
     uint16_t last_seq;
     uint32_t last_pos;
@@ -92,7 +98,10 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     s->enabled = 0u;
     s->en_pending = 0u;
     s->i = 0.0f;
+    TT_IntegralFeedbackReset(&s->integral_feedback);
     s->integrator_hold = 0u;
+    s->integral_deadband = 0.0f;
+    s->terminal_release_request = 0u;
     s->bias_recovery_direction = 0;
     s->err_last = 0.0f;
     TT_PIDReset(&s->pid_memory);
@@ -276,6 +285,11 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     float u = 0.0f;
     s->diag.bias_recovery = 0u;
     s->diag.terminal_brake = 0u;
+    s->diag.terminal_integral = 0u;
+    s->diag.terminal_unwind = 0u;
+    s->diag.terminal_release = 0u;
+    s->diag.displacement_integral = 0u;
+    s->diag.displacement_reconciled = 0u;
 
     if (FPGA_IO_Ready() == 0u) {
         vel_stop_internal(axis, s);
@@ -320,6 +334,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         s->err_last = 0.0f;
         TT_PIDReset(&s->pid_memory);
         s->out_v = 0.0f;
+        TT_IntegralFeedbackReset(&s->integral_feedback);
         return;
     }
 
@@ -366,38 +381,87 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             float err = s->target_ramp - s->vel_filt;
             float p = s->kp * err;
             float d = s->kd * (err - s->err_last) * 1000.0f;
-            float i_new = s->integrator_hold ? s->i : s->i + s->ki * err * 0.001f;
+            const float i_command = (axis == 0u && s->fast_target &&
+                s->target_ramp * s->i > 0.0f) ?
+                TT_IntegralCommand(s->target_ramp, s->integral_deadband) : s->target_ramp;
+            /* Only a correction reinforcing existing I loses its small DC drive.
+             * Keep -measured_velocity in I so residual motion can unwind travel
+             * torque. Opposing position correction keeps its full I action.
+             * This is NOT a dead zone on the encoder or total output. */
+            float i_new = s->integrator_hold ? s->i :
+                s->i + s->ki * (i_command - s->vel_filt) * 0.001f;
             float sat;
+            uint8_t reset_feedback=0u;
+#if VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE
+            if(axis==0u) {
+                /* Do not reconcile a prediction made under a different Ki.
+                 * Observe online Ki changes here, with ISR-owned prediction state. */
+                if(s->ki!=s->integral_feedback_ki) {
+                    TT_IntegralFeedbackReset(&s->integral_feedback);
+                    s->integral_feedback_ki=s->ki;
+                }
+                if(s->integrator_hold)TT_IntegralFeedbackReset(&s->integral_feedback);
+                else {
+                    /* Use the SAME private snapshot already consumed by
+                     * vel_measure(), not a second asynchronous encoder read. */
+                    const double area=TT_IntegralFeedbackStep(&s->integral_feedback,
+                        s->last_pos,s->last_seq,s->vel_filt,VEL_CTRL_VEL_LPF_ALPHA);
+                    s->diag.displacement_integral=1u;
+                    s->diag.displacement_reconciled=s->integral_feedback.corrected;
+                    if(s->integral_feedback.corrected) {
+                        i_new=(float)((double)s->i+(double)s->ki*
+                            ((double)i_command*0.001-area));
+                    }
+                }
+            }
+#endif
+            const int band_release = (axis == 0u && s->fast_target) ?
+                TT_IntegralBandReleaseDirection(s->target_ramp, s->i,
+                    s->integral_deadband, s->terminal_release_request) : 0;
+            const int recovery_direction = band_release ? band_release :
+                (axis == 0u && s->fast_target) ?
+                TT_IntegralRecoveryDirection(s->target_ramp, s->i,
+                    s->integral_deadband, s->bias_recovery_direction) : s->bias_recovery_direction;
+
+            s->diag.terminal_integral = (axis == 0u && s->fast_target &&
+                                         s->integral_deadband > 0.0f) ? 1u : 0u;
 
             /* A stalled terminal correction can inherit the opposite travel
              * bias. Unwind that bias gradually, never add reinforcing bias,
              * never clear the supporting integral on arrival. The position
-             * loop withdraws this hint as soon as encoder progress resumes. */
+             * loop withdraws the stalled hint as encoder progress resumes.
+             * The terminal deadband candidate may start the same bounded
+             * unwind earlier, when a tiny command already opposes travel I.
+             * The opt-in inner-band candidate also unloads aligned travel I.
+             * Apply ONE rate only; never stack stalled/early/band recovery. */
             if (axis == 0u && !s->integrator_hold &&
-                (float)s->bias_recovery_direction * s->i < 0.0f) {
-                i_new += (float)s->bias_recovery_direction *
+                (float)recovery_direction * s->i < 0.0f) {
+                i_new += (float)recovery_direction *
                          VEL_CTRL_CH0_BIAS_RECOVERY_VPS * 0.001f;
-                if (i_new * s->i < 0.0f) i_new = 0.0f;
+                if (i_new * s->i < 0.0f) {i_new = 0.0f;reset_feedback=1u;}
                 s->diag.bias_recovery = 1u;
+                s->diag.terminal_release = band_release ? 1u : 0u;
+                s->diag.terminal_unwind = (!band_release && s->bias_recovery_direction == 0) ? 1u : 0u;
             }
 
             s->err_last = err;
             /* 条件积分限幅（位置终段收紧用）：限住积分储能在摩擦死区
              * 里的充放电，消除换向拖尾极限环 */
-            if (i_new > s->i_limit)       i_new = s->i_limit;
-            else if (i_new < -s->i_limit) i_new = -s->i_limit;
+            if (i_new > s->i_limit)       {i_new = s->i_limit;reset_feedback=1u;}
+            else if (i_new < -s->i_limit) {i_new = -s->i_limit;reset_feedback=1u;}
 
             u = p + i_new + d;
             s->diag.p_term=p;s->diag.i_candidate=i_new;s->diag.d_term=d;s->diag.unclamped=u;
             sat = u;
             if (sat > VEL_CTRL_OUT_V_LIMIT) {
                 sat = VEL_CTRL_OUT_V_LIMIT;
-                if (i_new > s->i) i_new = s->i;   /* 输出饱和且误差同号→冻结积分 */
+                if (i_new > s->i) {i_new = s->i;reset_feedback=1u;} /* 输出饱和且误差同号→冻结积分 */
             } else if (sat < -VEL_CTRL_OUT_V_LIMIT) {
                 sat = -VEL_CTRL_OUT_V_LIMIT;
-                if (i_new < s->i) i_new = s->i;
+                if (i_new < s->i) {i_new = s->i;reset_feedback=1u;}
             }
             s->i = i_new;
+            if(reset_feedback)TT_IntegralFeedbackReset(&s->integral_feedback);
             u = sat;
         }
     } else {
@@ -407,6 +471,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         s->ramp_velocity=s->ramp_acceleration=0;
         s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=s->diag.command_used=0;
         s->i = 0.0f;
+        TT_IntegralFeedbackReset(&s->integral_feedback);
         s->err_last = 0.0f;
         TT_PIDReset(&s->pid_memory);
     }
@@ -419,6 +484,26 @@ void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s != 0) s->integrator_hold = hold ? 1u : 0u;
+}
+
+void VelCtrl_SetIntegralDeadbandAxis(uint8_t axis, float width_dps)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s != 0 && axis == 0u) {
+        s->terminal_release_request = 0u;
+        s->integral_deadband = (!VEL_CTRL_CH0_PID_CORE && s->fast_target &&
+            isfinite(width_dps) && width_dps > 0.0f) ?
+            fminf(width_dps, VEL_CTRL_TARGET_LIMIT) : 0.0f;
+    }
+}
+
+void VelCtrl_SetTerminalReleaseAxis(uint8_t axis, uint8_t request)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s != 0 && axis == 0u)
+        s->terminal_release_request = (VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE &&
+            !VEL_CTRL_CH0_PID_CORE && s->fast_target &&
+            s->integral_deadband > 0.0f && request) ? 1u : 0u;
 }
 
 void VelCtrl_SetBiasRecoveryAxis(uint8_t axis, int8_t direction)
@@ -449,6 +534,7 @@ void VelCtrl_SeedIntegratorAxis(uint8_t axis,float volts)
     if(s!=0&&isfinite(volts)) {
         s->i=fminf(s->i_limit,fmaxf(-s->i_limit,volts));
         s->err_last=0.0f;TT_PIDReset(&s->pid_memory);
+        TT_IntegralFeedbackReset(&s->integral_feedback);
     }
 }
 
@@ -459,6 +545,8 @@ int VelCtrl_SetTargetAxis(uint8_t axis, float dps)
 
     s->fast_target = 0u;
     s->integrator_hold = 0u; /* Explicit rate command must not inherit position I hold. */
+    s->integral_deadband = 0.0f;
+    s->terminal_release_request = 0u;
     s->terminal_brake_command = 0u;
     s->bias_recovery_direction = 0;
 
@@ -473,6 +561,8 @@ void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return;
     s->terminal_brake_command = 0u;
+    s->integral_deadband = 0.0f;
+    s->terminal_release_request = 0u; /* Position writer must opt in for each command. */
 
     /* 位置环每拍调用：目标无额外VEL模式斜坡，避免重复滞后。
      * pos_ctrl的主参考受运动参数约束；末端反馈制动候选允许更快纠偏。
@@ -509,7 +599,10 @@ void VelCtrl_ResetIntegratorAxis(uint8_t axis)
     /* 位置环旁路速度环期间每拍调用：积分与D记忆保持清零，
      * 防止旁路期间隐秘积甩、切回速度环时残量甩出。 */
     s->i = 0.0f;
+    TT_IntegralFeedbackReset(&s->integral_feedback);
     s->integrator_hold = 0u;
+    s->integral_deadband = 0.0f;
+    s->terminal_release_request = 0u;
     s->err_last = 0.0f;
     TT_PIDReset(&s->pid_memory);
 }

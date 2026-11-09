@@ -11,7 +11,9 @@ folder=Path(__file__).resolve().parent
 tag=sys.argv[1] if len(sys.argv)>1 else 'holdfix_restore_enables'
 if tag not in ('holdfix_restore_enables','continuousI_restore_enables',
                'continuousI_rebuild_restore_enables','holdon_I2520_restore_enables',
-               'warmhold_I2520_restore_enables'):
+               'warmhold_I2520_restore_enables','ideadband_I2520_restore_enables',
+               'iunwind_I2520_restore_enables','iarea_I2520_restore_enables',
+               'bandrelease_I2520_restore_enables','bandrelease_I2520_restore_enables_checked'):
     raise RuntimeError('Unknown restore phase')
 if (folder/(tag+'.rx.bin')).exists():
     raise RuntimeError('Refusing to overwrite restore data')
@@ -25,7 +27,8 @@ try:
     run.require()
     if run.d[0]['enabled'] or run.basic['status2']&32 or abs(run.d[0]['velocity'])>.1:
         raise RuntimeError('Expected both axes disabled and CH0 quiet after flash')
-    for key,value in dict(velocity_kp=.4,velocity_ki=10.8,velocity_kd=0,position_kp=8,
+    expected_ki=25.2 if tag=='bandrelease_I2520_restore_enables_checked' else 10.8
+    for key,value in dict(velocity_kp=.4,velocity_ki=expected_ki,velocity_kd=0,position_kp=8,
                           position_kd=0,position_acc=10,position_dec=10,position_jerk=10,lpf=.5,shape=1).items():
         if abs(run.p[0][key]-value)>1e-5:
             raise RuntimeError('Unexpected boot parameter '+key)

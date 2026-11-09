@@ -11,7 +11,7 @@ from verify_I1080 import debug_rate
 
 
 class SpeedComparison(TuningRun):
-    def execute(self, ki, seconds=30):
+    def execute(self, ki, seconds=30, baseline_ki=10.8, test_speed=1):
         result, ident = {}, None
         self.ignore_ch2_position = True
         self.port = Port()
@@ -23,7 +23,7 @@ class SpeedComparison(TuningRun):
             if not (d['enabled'] and self.basic['status2'] & 32 and
                     abs(d['velocity']) < .1 and abs(d['command']) < .01):
                 raise RuntimeError('Quiet CH0 and both enabled required')
-            for key, value in dict(velocity_kp=.4, velocity_ki=10.8, velocity_kd=0,
+            for key, value in dict(velocity_kp=.4, velocity_ki=baseline_ki, velocity_kd=0,
                                    position_kp=8, position_kd=0, lpf=.5, shape=1,
                                    velocity_acc=10, velocity_jerk=10).items():
                 if abs(self.p[0][key] - value) > 1e-5:
@@ -31,10 +31,11 @@ class SpeedComparison(TuningRun):
             result['initial'] = copy.deepcopy(dict(debug=self.d, parameters=self.p, basic=self.basic))
             result['acceptance'] = dict(one_second_speed_error_dps=.005,
                                         steady_seconds_per_direction=seconds)
+            result['test_speed']=test_speed
             self.initial = dict(angle0=d['angle'], angle2=self.basic['angle2'], enabled2=True)
-            # At 1deg/s allow the planned measurement travel, 5s settling,
-            # and bounded acceleration/deceleration travel; speed/DA unchanged.
-            self.displacement_bound = seconds + 10
+            # Planned measurement travel plus 5s settling and bounded ramp
+            # travel; retain the original speed and DA protection thresholds.
+            self.displacement_bound = (seconds+5)*test_speed+4
             self.armed = True
             self.send(debug_rate(30), 'D0 30Hz per axis; guards unchanged')
             self.pump(.5, True)
@@ -59,8 +60,9 @@ class SpeedComparison(TuningRun):
                     raise RuntimeError('Capture arm not confirmed')
                 self.event('capture_armed', capture_id=ident, direction=direction, stage=stage)
                 stem = stage + '_' + label
-                self.event(stem + '_command', speed=direction)
-                self.send(control(0x69, direction, 10), 'CH0 ' + stem + ' 1deg/s acc10')
+                self.event(stem + '_command', speed=direction*test_speed)
+                self.send(control(0x69, direction*test_speed, 10),
+                          'CH0 ' + stem + ' '+str(test_speed)+'deg/s acc10')
                 self.pump(5, True)
                 self.event(stem + '_measurement_start')
                 self.pump(seconds, True)
@@ -86,11 +88,11 @@ class SpeedComparison(TuningRun):
             try:
                 self.send(debug_rate(10), 'Restore D0 10Hz per axis')
                 if changed:
-                    self.send(fine_pid(2, (.4, 10.8, 0)), 'Restore verified CH0 PID; no Flash or enable changes')
+                    self.send(fine_pid(2, (.4, baseline_ki, 0)), 'Restore verified CH0 PID; no Flash or enable changes')
                 self.send(query(), 'Final actual parameter readback')
                 self.pump(.8)
                 result['baseline_PID_restored'] = all(abs(self.p[0][key] - value) < 1e-5
-                    for key, value in [('velocity_kp', .4), ('velocity_ki', 10.8), ('velocity_kd', 0)])
+                    for key, value in [('velocity_kp', .4), ('velocity_ki', baseline_ki), ('velocity_kd', 0)])
             except Exception as error:
                 result['restore_error'] = repr(error)
             result.update(debug=self.d, parameters=self.p, basic=self.basic, events=self.events, tx=self.tx)
@@ -107,5 +109,8 @@ if __name__ == '__main__':
     ap.add_argument('--ki', type=float, choices=[10.8, 12.6, 14.4, 16.2, 18.0, 19.8, 21.6, 25.2], required=True)
     ap.add_argument('--seconds', type=int, choices=[30,90], default=30)
     ap.add_argument('--tag', required=True)
+    ap.add_argument('--baseline-ki',type=float,choices=[10.8,25.2],default=10.8)
+    ap.add_argument('--test-speed',type=float,choices=[.1,1],default=1)
     args = ap.parse_args()
-    sys.exit(0 if SpeedComparison(Path(__file__).resolve().parent, args.tag).execute(args.ki,args.seconds) else 1)
+    sys.exit(0 if SpeedComparison(Path(__file__).resolve().parent, args.tag).execute(
+        args.ki,args.seconds,args.baseline_ki,args.test_speed) else 1)

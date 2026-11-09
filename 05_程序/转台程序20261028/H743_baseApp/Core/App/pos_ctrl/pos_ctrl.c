@@ -72,6 +72,7 @@ uint8_t PosCtrl_DirectAxis(uint8_t axis)
 void PosCtrl_PrepareOutputAxis(uint8_t axis,uint8_t position_mode)
 {
     PosCtrl_State_t *s=pos_state(axis);
+    if (!position_mode) VelCtrl_SetIntegralDeadbandAxis(axis, 0.0f);
     if(s!=0&&PosCtrl_DirectAxis(axis)) {
         VelCtrl_Status_t v;VelCtrl_Config_t c;
         VelCtrl_GetStatusAxis(axis,&v);VelCtrl_GetConfigAxis(axis,&c);
@@ -445,7 +446,7 @@ static double pos_ch0_command(PosCtrl_State_t *s, double requested, double error
 
 static void pos_ch0_hold(PosCtrl_State_t *s, double error, float speed)
 {
-#if POS_CTRL_CH0_HOLD_ENABLE && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE)
+#if POS_CTRL_CH0_HOLD_ENABLE && !POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE)
     if (s->phase_idx < s->phase_count || fabs(error) >= POS_CTRL_CH0_HOLD_EXIT ||
         speed > POS_CTRL_MICRO_V_ENTER) {
         s->hold_active = 0u;
@@ -600,6 +601,9 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     float avel;
 
     VelCtrl_GetStatusAxis(axis, &vc);
+    /* Clear the next-cycle request on every path, including disable, direct
+     * output, a new trajectory, and CH2. Only the terminal cascade below opts in. */
+    VelCtrl_SetIntegralDeadbandAxis(axis, 0.0f);
     avel = (vc.vel_dps >= 0.0f) ? vc.vel_dps : -vc.vel_dps;
     /* 失活：清终段状态（DAC输出归vel_ctrl——其停机路径已归零） */
     if (active == 0u) {
@@ -799,6 +803,21 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         } else s->cmd_vel = pos_command_step(s->cmd_vel, &s->cmd_acc, w, vmax, acc, dec, jerk);
         VelCtrl_SetTargetFastAxis(axis, s->cmd_vel);
         VelCtrl_MarkTerminalBrakeAxis(axis, s->terminal_brake_active);
+#if POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE
+        if (axis == 0u && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE) &&
+            s->phase_idx >= s->phase_count &&
+            fabs(precise_error) <= POS_CTRL_CH0_RECOVERY_MAX_ERROR &&
+            fabs(s->cmd_vel) <= POS_CTRL_MICRO_V_ENTER) {
+            VelCtrl_SetIntegralDeadbandAxis(axis,
+                (float)((double)s->kp * POS_CTRL_CH0_HOLD_ENTER));
+            /* No arrival timer or hard I reset. Explicitly gate by raw encoder
+             * error, completed reference and existing low-speed bounds.
+             * Outside the half-arcsecond band normal position correction wins. */
+            VelCtrl_SetTerminalReleaseAxis(axis,
+                (fabs(precise_error) <= POS_CTRL_CH0_HOLD_ENTER &&
+                 avel <= POS_CTRL_MICRO_V_ENTER) ? 1u : 0u);
+        }
+#endif
         s->out_v = vc.out_v; /* 本拍速度环已按上一拍指令写DAC，发布真实内环输出 */
     } else {
         /* ---- 微步段：旁路内环，直接电压 ---- */

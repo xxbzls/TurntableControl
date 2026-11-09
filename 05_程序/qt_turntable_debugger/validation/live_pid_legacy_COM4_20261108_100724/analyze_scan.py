@@ -48,7 +48,8 @@ def timed_basic(data):
             tick = struct.unpack_from('<I',b,6)[0]
         if typ in (0,1) and tick is not None:
             result.append(dict(tick=tick,velocity=struct.unpack_from('>i',b,19)[0]/1e5,
-                               angle=struct.unpack_from('>i',b,7)[0]/1e5,status=b[4]))
+                               angle=struct.unpack_from('>i',b,7)[0]/1e5,status=b[4],
+                               output=struct.unpack_from('>i',b,31)[0]/1e5))
     return result
 
 
@@ -69,6 +70,7 @@ def main():
     basic = timed_basic(raw.read_bytes())
     events = outcome['events']
     speed_limit = outcome.get('acceptance', {}).get('one_second_speed_error_dps', .01)
+    test_speed=outcome.get('test_speed',1)
     result = dict(status=outcome['status'], parser=parser, segments=[], incomplete_segments=[],
                   one_second_speed_error_limit_dps=speed_limit)
     for event in events:
@@ -81,6 +83,7 @@ def main():
             continue
         part = [r for r in rows if event['device_tick'] <= r['tick'] <= end['device_tick']]
         direction = 1 if stem.endswith('_positive') else -1
+        target_speed=direction*test_speed
         stage = next(e for e in reversed(events[:events.index(event)]) if e['name']=='stage_start')
         window_errors, durations = [], []
         window_rows = [r for r in rows
@@ -91,16 +94,16 @@ def main():
                 j += 1
             dt = (row['tick']-window_rows[j]['tick'])*.001
             if dt >= 1 and event['device_tick']+100 <= row['tick'] <= end['device_tick']-100:
-                window_errors.append(wrap(row['angle']-window_rows[j]['angle'])/dt-direction)
+                window_errors.append(wrap(row['angle']-window_rows[j]['angle'])/dt-target_speed)
                 durations.append(dt)
         duration = (part[-1]['tick']-part[0]['tick'])*.001
         # A 100ms edge exclusion covers D0/basic serialization skew; no filter
         # is applied to the 1s velocity values used for acceptance.
-        measured = [r['velocity']-direction for r in basic
+        measured = [r['velocity']-target_speed for r in basic
                     if event['device_tick']+100 <= r['tick'] <= end['device_tick']-100]
-        result['segments'].append(dict(stage=stage['stage'], p=stage['p'], ki=stage.get('ki',.66),
+        result['segments'].append(dict(stage=stage['stage'], p=stage['p'], ki=stage.get('ki',.66),target_speed_dps=target_speed,
             direction=direction, duration_s=duration,
-            sampled_realtime_error=stats([r['velocity']-direction for r in part]),
+            sampled_realtime_error=stats([r['velocity']-target_speed for r in part]),
             net_speed=wrap(part[-1]['angle']-part[0]['angle'])/duration,
             max_abs_da=max(abs(r['output']) for r in part),
             firmware_1s_error=stats(measured),

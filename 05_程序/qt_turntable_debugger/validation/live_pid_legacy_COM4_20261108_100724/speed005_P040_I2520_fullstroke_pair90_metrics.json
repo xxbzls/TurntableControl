@@ -10,6 +10,7 @@
       "stage": "P040_I2520",
       "p": 0.4,
       "ki": 25.2,
+      "target_speed_dps": 1,
       "direction": 1,
       "duration_s": 90.04,
       "sampled_realtime_error": {
@@ -53,6 +54,7 @@
       "stage": "P040_I2520",
       "p": 0.4,
       "ki": 25.2,
+      "target_speed_dps": -1,
       "direction": -1,
       "duration_s": 90.0,
       "sampled_realtime_error": {

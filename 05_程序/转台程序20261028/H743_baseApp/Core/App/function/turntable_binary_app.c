@@ -170,10 +170,23 @@ static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
          * With bit7=1, bits8..11 retain the separate direct-fault meaning. */
         if(pos.terminal_brake_enabled)r->flags|=512u;
         if(d.terminal_brake)r->flags|=256u;
+        /* bit11, only when bit7=0: consumed terminal I-setpoint dead zone.
+         * Fixed record size and all existing values retain their meanings. */
+        if(d.terminal_integral)r->flags|=2048u;
+        /* bit12: early unwind consumed, using the existing bounded rate. */
+        if(d.terminal_unwind)r->flags|=4096u;
+        /* bit15: band-internal I release consumed, not measured motor current. */
+        if(d.terminal_release)r->flags|=32768u;
     }
     /* D5 bit10 identifies the CH0 PID core only outside direct-position mode.
      * With bit7 set, bits8..11 remain the direct-mode fault code. */
     if(VEL_CTRL_CH0_PID_CORE && a==0u && !(r->flags&128u))r->flags|=1024u;
+    /* Outside direct mode: bit13=I displacement mode, bit14=reconciled this tick.
+     * Both bits also apply to rate-mode records; wire size remains unchanged. */
+    if(a==0u && !(r->flags&128u)) {
+        if(d.displacement_integral)r->flags|=8192u;
+        if(d.displacement_reconciled)r->flags|=16384u;
+    }
     capture.head=(uint16_t)((capture.head+1u)%TT_CAPTURE_CAPACITY);if(capture.count<TT_CAPTURE_CAPACITY)++capture.count;++capture.serial;
     if(vc[a].enabled)capture.seen_enabled=1;
     if((capture.seen_enabled&&!vc[a].enabled)||vc[a].watchdog||!FPGA_IO_Ready()||(capture.seen_rate_command&&!axis_state[a].velocity_mode)){capture.state=3;}

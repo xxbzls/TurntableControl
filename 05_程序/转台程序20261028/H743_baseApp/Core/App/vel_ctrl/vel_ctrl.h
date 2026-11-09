@@ -45,6 +45,19 @@
 #error VEL_CTRL_CH0_AVERAGE_MS_must_be_between_1_and_255
 #endif
 #define VEL_CTRL_AVERAGE_MARKER    (-(float)VEL_CTRL_CH0_AVERAGE_MS) /* D4原alpha字段：负值绝对值为滑动窗口ms */
+#ifndef VEL_CTRL_CH0_PID_CORE
+#define VEL_CTRL_CH0_PID_CORE 0u
+#endif
+#ifndef VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE
+#define VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE 0u
+#endif
+#ifndef VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE
+#define VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE 0u
+#endif
+/* Correct I only for the selected legacy-IIR experiment. CH2, moving-average
+ * projects and the alternate PID core keep their existing control path. */
+#define VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE \
+    (VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE && !VEL_CTRL_CH0_AVERAGE_ENABLE && !VEL_CTRL_CH0_PID_CORE)
 #define VEL_CTRL_OUT_V_LIMIT       5.0f       /* 输出电压限幅（V） */
 #define VEL_CTRL_TARGET_LIMIT      2000.0f    /* 目标速度限幅（°/s） */
 #define VEL_CTRL_DEF_ACC_DPS2      10.0f      /* 默认速度模式加速度（°/s²）；1ms指令增量0.01°/s */
@@ -89,6 +102,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis);
 void VelCtrl_SetOutputHoldAxis(uint8_t axis, uint8_t hold);
 /* ISR-only position hold: freeze I without clearing bias, disabling DAC or P/D. */
 void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold);
+/* ISR-only, CH0 legacy PI terminal candidate. Width is in deg/s, not volts.
+ * Zero restores normal I; no integral state or output is reset by this API. */
+void VelCtrl_SetIntegralDeadbandAxis(uint8_t axis, float width_dps);
+/* ISR-only candidate: release I slowly inside the existing half-arcsecond band.
+ * Position writer must request it anew after each terminal command. */
+void VelCtrl_SetTerminalReleaseAxis(uint8_t axis, uint8_t request);
 /* ISR-only CH0 terminal stall hint: -1/0/+1 position correction direction. */
 void VelCtrl_SetBiasRecoveryAxis(uint8_t axis, int8_t direction);
 int VelCtrl_SetTargetAxis(uint8_t axis, float dps);
@@ -112,6 +131,11 @@ typedef struct {
     uint16_t sample_delta; /* Seq delta used in this speed calculation; 0 if no update. */
     uint8_t bias_recovery; /* 1 only when the bounded extra unwind was applied. */
     uint8_t terminal_brake; /* Marker of the command consumed THIS PID cycle. */
+    uint8_t terminal_integral; /* I-command dead zone consumed THIS PID cycle. */
+    uint8_t terminal_release; /* Band-internal bounded I release consumed. */
+    uint8_t terminal_unwind; /* Early opposing-command unwind consumed this cycle. */
+    uint8_t displacement_integral; /* I timebase correction mode consumed. */
+    uint8_t displacement_reconciled; /* Fresh sample reconciled a repeat/skip. */
     float command_used; /* Velocity command actually consumed by this PID cycle. */
 } VelCtrl_Diagnostics_t;
 void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg);

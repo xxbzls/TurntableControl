@@ -19,9 +19,13 @@
  * PSEL更新目标；PVMAX/PACC/PDEC只更新运动参数，不改变闭环模式。
  * 运动中更改目标/参数会从当前规划位置、速度重新规划，不突然反转。
  * CH0默认全程串级，包括最终定位/保持，不切入清积分的直接电压微步。
- * CH0规划结束后，先在原退出带内连续闭环适应HOLD_WARMUP_MS，
- * 再于内半角秒稳定50ms后冻结速度积分增量，保留原积分偏置和P/D/DAC；
- * 误差到0.75角秒或运动恢复即退出该保持，到位判据仍独立按1角秒/50ms计算。
+ * CH0末端积分候选由TERMINAL_I_DEADBAND_ENABLE选择（仅旧速度PI核心）：
+ * 规划结束、误差在原0.01度恢复区、给定<=0.1度/秒时，同向增强I的给定采用死区，
+ * 宽度=位置Kp乘原半角秒内带；完整位置P及I的实际速度反馈保持有效。
+ * 反向纠偏及测速积分仍有效。不冻结或清零I，到位仍按1角秒/50ms计算。
+ * 微小末端指令已反向而I仍保留行程方向时，提前沿用原0.02V/s有界退回；
+ * 不等到误差退出内带并判定停滞后才开始，不增加速率，不翻转积分符号。
+ * 候选关闭时保留旧HOLD冻结方式及HOLD_WARMUP_MS对照开关。
  * CH2保留微步逻辑；POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
  * CH0末端制动候选由POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE选择：仅参考结束、
  * 误差<=原末端恢复带0.01°，实际/给定速度均<=原低速门限0.1°/s时，
@@ -79,12 +83,24 @@
 #ifndef POS_CTRL_CH0_HOLD_ENABLE
 #define POS_CTRL_CH0_HOLD_ENABLE    1u /* Inner I freeze with retained output, not DAC bypass. */
 #endif
+/* Candidate selected explicitly by the main Keil target. Legacy core only;
+ * overrides whole-I freezing with an I-setpoint dead zone after reference end.
+ * Width is the EXISTING half-arcsecond hold band mapped through position Kp.
+ * Arrival tolerance, full position P, velocity feedback and I state are kept. */
+#ifndef POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE
+#define POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE 0u
+#endif
+#ifndef VEL_CTRL_CH0_PID_CORE
+#define VEL_CTRL_CH0_PID_CORE 0u
+#endif
+#define POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE \
+    (POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE && !VEL_CTRL_CH0_PID_CORE)
 #define POS_CTRL_CH0_HOLD_ENTER     (0.5 * POS_CTRL_CH0_SETTLE_TOL)
 #define POS_CTRL_CH0_HOLD_EXIT      (0.75 * POS_CTRL_CH0_SETTLE_TOL)
 #define POS_CTRL_CH0_HOLD_MS        50u
 #define POS_CTRL_CH0_HOLD_V_ENTER   0.05f
 #ifndef POS_CTRL_CH0_HOLD_WARMUP_MS
-#define POS_CTRL_CH0_HOLD_WARMUP_MS 0u /* Main Keil comparison selects 8000ms; 0 preserves immediate holding. */
+#define POS_CTRL_CH0_HOLD_WARMUP_MS 0u /* Previous 8000ms trial failed; retain only for explicit comparisons. */
 #endif
 #ifndef POS_CTRL_CH0_BIAS_RECOVERY_ENABLE
 #define POS_CTRL_CH0_BIAS_RECOVERY_ENABLE 1u
