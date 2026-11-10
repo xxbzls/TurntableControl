@@ -5,6 +5,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -22,6 +23,7 @@ private slots:
     void dashboardSingleTurnAnglesMatchNumeric_data();
     void dashboardSingleTurnAnglesMatchNumeric();
     void positionPlotDoesNotConnectWrapBoundary();
+    void positionPlotFollowsAfterClickOrExpiredHistory();
     void pidStorageCapabilityAndAxisIsolation();
     void pidStorageTimeoutAndSafety();
     void dashboardSeparatesMotionAndTuning();
@@ -553,6 +555,37 @@ void GuiTests::positionPlotDoesNotConnectWrapBoundary(){
         const int x=112+(800-133)/2,y=29+(300-29-26)/2;
         for(int dy=-5;dy<=5;++dy)for(int dx=-5;dx<=5;++dx){const QColor c(image.pixel(x+dx,y+dy));if(c.red()<130&&c.green()>180&&c.blue()>210)++count;}return count;};
     QVERIFY(crossings()>0);samples[2].breakPositionBefore[0]=true;QCOMPARE(crossings(),0);
+}
+
+void GuiTests::positionPlotFollowsAfterClickOrExpiredHistory(){
+    QVector<PlotSample> samples(2);
+    samples[1].time=1;
+    samples[1].position[0]=1;
+    PlotWidget plot(PlotWidget::Position);
+    plot.resize(800,300);
+    plot.setSamples(&samples);
+    plot.setWindow(1);
+    plot.setAxisVisible(1,false);
+    plot.setAxisVisible(2,false);
+    auto hasCurve=[&]{
+        QImage image(plot.size(),QImage::Format_RGB32);
+        plot.render(&image);
+        int curvePixels=0;
+        for(int y=30;y<274;++y)for(int x=113;x<778;++x)
+            if(image.pixel(x,y)==qRgb(76,201,240))++curvePixels;
+        return curvePixels>30;
+    };
+    QVERIFY(hasCurve());
+    QTest::mouseClick(&plot,Qt::LeftButton,Qt::NoModifier,QPoint(400,150));
+    for(auto &sample:samples)sample.time+=.5;
+    QVERIFY(hasCurve());
+
+    QTest::mousePress(&plot,Qt::LeftButton,Qt::NoModifier,QPoint(400,150));
+    QMouseEvent drag(QEvent::MouseMove,QPointF(500,150),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(&plot,&drag);
+    QTest::mouseRelease(&plot,Qt::LeftButton,Qt::NoModifier,QPoint(500,150));
+    for(auto &sample:samples)sample.time+=20;
+    QVERIFY(hasCurve());
 }
 
 QTEST_MAIN(GuiTests)

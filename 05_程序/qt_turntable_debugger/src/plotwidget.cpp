@@ -1,4 +1,5 @@
 #include "plotwidget.h"
+#include <QApplication>
 #include <QPainter>
 #include <QPainterPath>
 #include <QMouseEvent>
@@ -33,7 +34,17 @@ void PlotWidget::paintEvent(QPaintEvent *) {
         }
     }
     if(!m_samples || m_samples->isEmpty()) {p.drawText(plot,Qt::AlignCenter,QStringLiteral("等待有效反馈 · 未收到的数据不显示为0"));return;}
-    if(m_follow && !m_paused)m_end=m_samples->last().time;
+    const double oldest=m_samples->first().time, latest=m_samples->last().time;
+    if(!m_paused){
+        // A retained history view can expire as the buffer advances or the clock resets.
+        if(m_end<oldest||m_end>latest)m_follow=true;
+        if(m_follow)m_end=latest;
+    }
+    if(!m_follow||m_paused){
+        p.setPen(QColor("#94a9c4"));
+        p.drawText(QRectF(12,4,width()-24,20),Qt::AlignRight|Qt::AlignVCenter,
+            m_paused?QStringLiteral("绘图已暂停 · 跟随最新可恢复"):QStringLiteral("历史视图 · 跟随最新可恢复"));
+    }
     const double end=m_relativeTime?qMax(.1,m_end):m_end;
     const double span=m_relativeTime?qMin(m_window,end):m_window,begin=end-span;
     int first=0,last=m_samples->size();
@@ -46,7 +57,10 @@ void PlotWidget::paintEvent(QPaintEvent *) {
     for(int i=first;i<last;++i)for(int a=0;a<3;++a)if(m_visible[a]){
         const double y=values((*m_samples)[i])[a];if(std::isfinite(y)){ymin=qMin(ymin,y);ymax=qMax(ymax,y);}
     }
-    if(!std::isfinite(ymin)){p.drawText(plot,Qt::AlignCenter,QStringLiteral("当前通道没有有效数据"));return;}
+    if(!std::isfinite(ymin)){
+        p.drawText(plot,Qt::AlignCenter,first==last?QStringLiteral("当前时间窗无数据，点击“跟随最新”恢复"):
+            QStringLiteral("当前通道没有有效数据"));return;
+    }
     const double margin=qMax((ymax-ymin)*.1,m_field==Error?.00001:.0001);
     ymin-=margin;ymax+=margin;
     const int precision=qBound(m_field==Error?6:4,int(std::ceil(-std::log10((ymax-ymin)/4)))+1,8);
@@ -77,6 +91,19 @@ void PlotWidget::paintEvent(QPaintEvent *) {
     }
 }
 void PlotWidget::wheelEvent(QWheelEvent *e){m_window=qBound(.1,m_window*(e->angleDelta().y()>0?.8:1.25),600.0);update();e->accept();}
-void PlotWidget::mousePressEvent(QMouseEvent *e){if(e->button()==Qt::LeftButton){m_dragging=true;m_dragPosition=e->pos();m_follow=false;}}
-void PlotWidget::mouseMoveEvent(QMouseEvent *e){if(m_dragging){m_end-=(e->pos().x()-m_dragPosition.x())*m_window/qMax(1,width()-133);m_dragPosition=e->pos();update();}}
+void PlotWidget::mousePressEvent(QMouseEvent *e){
+    if(e->button()==Qt::LeftButton){m_dragPosition=e->pos();m_dragging=false;}
+}
+void PlotWidget::mouseMoveEvent(QMouseEvent *e){
+    if(!(e->buttons()&Qt::LeftButton)||!m_samples||m_samples->isEmpty())return;
+    const int dx=e->pos().x()-m_dragPosition.x();
+    if(!m_dragging&&std::abs(dx)<QApplication::startDragDistance())return;
+    m_dragging=true;
+    m_follow=false;
+    const double latest=m_samples->last().time;
+    const double earliestEnd=qMin(latest,m_samples->first().time+m_window);
+    m_end=qBound(earliestEnd,m_end-dx*m_window/qMax(1,width()-133),latest);
+    m_dragPosition=e->pos();
+    update();
+}
 void PlotWidget::mouseReleaseEvent(QMouseEvent *){m_dragging=false;}

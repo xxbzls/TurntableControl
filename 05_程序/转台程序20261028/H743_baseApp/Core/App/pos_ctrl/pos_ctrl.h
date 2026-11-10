@@ -95,6 +95,14 @@
 #endif
 #define POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE \
     (POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE && !VEL_CTRL_CH0_PID_CORE)
+/* 0 retains the unbounded release behavior when the velocity-side switch is on.
+ * A finite window is armed by a nonempty position plan and runs after plan end. */
+#ifndef POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS
+#define POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS 0u
+#endif
+#if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 65535u
+#error POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS exceeds uint16_t
+#endif
 #define POS_CTRL_CH0_HOLD_ENTER     (0.5 * POS_CTRL_CH0_SETTLE_TOL)
 #define POS_CTRL_CH0_HOLD_EXIT      (0.75 * POS_CTRL_CH0_SETTLE_TOL)
 #define POS_CTRL_CH0_HOLD_MS        50u

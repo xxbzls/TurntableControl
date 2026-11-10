@@ -9,6 +9,54 @@
 #define POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE 0u
 #endif
 
+#ifndef POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
+#define POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE 0u
+#endif
+
+/* CH0, PI=.35/25.2/0, jerk=10: 2026-11-09 D5 rate-to-zero at
+ * +/-0.05 and +/-0.10 deg/s. Largest excess over integrated command
+ * was equivalent to 2.17ms forward and 7.75ms reverse. These rounded
+ * allowances supplement the nominal stop model, not the PID feedback.
+ * The 20ms encoder check exceeded 0.00698 deg/s in none of the last
+ * 500ms of these records; use 0.008 deg/s to confirm ongoing travel. */
+#define POS_TERMINAL_CONFIRM_MS 20u
+#define POS_TERMINAL_MIN_TRAVEL_SPEED 0.008
+#define POS_TERMINAL_FORWARD_ALLOWANCE_S 0.003
+#define POS_TERMINAL_REVERSE_ALLOWANCE_S 0.008
+
+static inline double PosTerminal_BrakingAllowanceSeconds(double velocity)
+{
+    return velocity > 0.0 ? POS_TERMINAL_FORWARD_ALLOWANCE_S :
+                            POS_TERMINAL_REVERSE_ALLOWANCE_S;
+}
+
+/* The tolerance boundary in the current direction is error*direction+tol.
+ * Only pass through existing position feedback that asks for stronger
+ * braking. Bound added reverse authority by the confirmed approach speed. */
+static inline int PosTerminal_SelectProjected(double error, double measured,
+                                              double confirmed, double governed,
+                                              double requested, double tolerance,
+                                              double stopping_distance,
+                                              double *selected)
+{
+    if (selected == 0) return 0;
+    *selected = governed;
+    if (!isfinite(error) || !isfinite(measured) || !isfinite(confirmed) ||
+        !isfinite(governed) || !isfinite(requested) || !isfinite(tolerance) ||
+        !isfinite(stopping_distance) || tolerance <= 0.0 || stopping_distance <= 0.0)
+        return 0;
+    const double speed = fabs(confirmed);
+    const double direction = confirmed > 0.0 ? 1.0 : -1.0;
+    if (speed < POS_TERMINAL_MIN_TRAVEL_SPEED || direction * measured <= 0.0 ||
+        stopping_distance <= tolerance + direction * error ||
+        direction * requested >= speed)
+        return 0;
+    if (direction * requested < -speed) requested = -confirmed;
+    if (direction * (requested - governed) > 0.0) return 0;
+    *selected = requested;
+    return 1;
+}
+
 /* The raw-difference/IIR path receives a new 1ms velocity observation. A
  * dormant moving-average length must not keep the terminal noise gate at 10ms
  * after that moving average has been disabled in the Keil target. */

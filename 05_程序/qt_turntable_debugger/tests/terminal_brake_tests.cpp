@@ -195,6 +195,34 @@ private slots:
         QCOMPARE(PosTerminal_Select(.5*tolerance,.04,0,0,1,tolerance,
                  PosTerminal_FeedbackSpanSeconds(1,10),count,&out),1);
     }
+    void confirmedTravelCanTriggerInsideArrivalBand(){
+        const double tolerance=1./3600;
+        double out=0;
+        QCOMPARE(PosTerminal_SelectProjected(-.6*tolerance,.029,.012,.001,-.3,
+                 tolerance,.8*tolerance,&out),1);
+        QCOMPARE(out,-.012);
+        QCOMPARE(PosTerminal_SelectProjected(.6*tolerance,-.029,-.012,-.001,.3,
+                 tolerance,.8*tolerance,&out),1);
+        QCOMPARE(out,.012);
+        QVERIFY(PosTerminal_BrakingAllowanceSeconds(-.05)>
+                PosTerminal_BrakingAllowanceSeconds(.05));
+    }
+    void projectedBrakeRequiresMotionRiskAndStrongerExistingCorrection(){
+        const double tolerance=1./3600;
+        double out=0;
+        QCOMPARE(PosTerminal_SelectProjected(0,.029,.007,.001,-.3,
+                 tolerance,2*tolerance,&out),0);
+        QCOMPARE(PosTerminal_SelectProjected(0,-.029,.012,.001,-.3,
+                 tolerance,2*tolerance,&out),0);
+        QCOMPARE(PosTerminal_SelectProjected(.8*tolerance,.029,.012,.001,-.3,
+                 tolerance,1.7*tolerance,&out),0);
+        QCOMPARE(PosTerminal_SelectProjected(0,.029,.012,-.03,-.3,
+                 tolerance,2*tolerance,&out),0);
+        QCOMPARE(out,-.03);
+        QCOMPARE(PosTerminal_SelectProjected(0,.029,.012,.001,.02,
+                 tolerance,2*tolerance,&out),0);
+        QCOMPARE(out,.001);
+    }
     void movingAwayDoesNotCountAsTerminalRecoveryProgress(){
         const double count=360./33554432.;
         QVERIFY(!PosRecovery_Progressed(.001,.001+3*count,2*count));

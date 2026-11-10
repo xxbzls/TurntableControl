@@ -12,6 +12,7 @@
 #include "pid_core.h"
 #include "vel_integral.h"
 #include "vel_integral_feedback.h"
+#include "vel_ch0_angle_ff.h"
 #include "../pos_ctrl/pos_direct.h"
 #include "gpio.h"
 #include "../fpga_io/fpga_io.h"
@@ -451,6 +452,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             else if (i_new < -s->i_limit) {i_new = -s->i_limit;reset_feedback=1u;}
 
             u = p + i_new + d;
+#if VEL_CTRL_CH0_ANGLE_FF_ENABLE
+            if (axis == 0u && e->online && !(e->status & ((1u << 4) | (1u << 9)))) {
+                const float angle = (float)s->last_pos * (360.0f / (float)VEL_CTRL_ENC_MODULO);
+                u += TT_Ch0AngleFeedforward(angle, s->target_ramp, s->vel_filt);
+            }
+#endif
             s->diag.p_term=p;s->diag.i_candidate=i_new;s->diag.d_term=d;s->diag.unclamped=u;
             sat = u;
             if (sat > VEL_CTRL_OUT_V_LIMIT) {
