@@ -813,7 +813,9 @@ void MainWindow::refreshRateTest(){
     const auto &s=m_axes[m_selectedAxis];const auto &d=s.actual;
     const bool direct=directPositionCandidate(m_selectedAxis);
     const bool fresh=(m_demo||m_serial.isOpen())&&s.lastActual>=0&&m_clock.nsecsElapsed()/1e9-s.lastActual<=2;
-    const QString measurement=m_selectedAxis==0&&d.value[8]<=0.f?
+    const QString measurement=d.value[8]>1.f?
+        QStringLiteral("PLL，带宽参数 %1 rad/s").arg(d.value[8]):
+        m_selectedAxis==0&&d.value[8]<=0.f?
         QStringLiteral("%1ms滑动平均，每1ms更新，控制与实时显示同源").arg(d.value[8]<0.f?-d.value[8]:10.f):
         QStringLiteral("一阶低通 α=%1").arg(display(d.value[8]));
     if(s.lastActual<0)m_actualValues->setText(axisNames[m_selectedAxis]+QStringLiteral(" · 尚未收到D4实际参数，请使用配套固件。"));

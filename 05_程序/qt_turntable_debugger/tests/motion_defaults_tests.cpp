@@ -5,6 +5,7 @@
 #include <limits>
 #include <vector>
 #include <algorithm>
+using std::isfinite; // C firmware headers use the unqualified C math name.
 extern "C" {
 #include "gpio.h"
 #include "fpga_io.h"
@@ -928,6 +929,42 @@ private slots:
         VelCtrl_SetOutputHoldAxis(0,0);tickBoth();
         QVERIFY(std::abs(axisStatus(0).out_v-.003f)<.000001f);QVERIFY(std::abs(status().out_v-.046f)<.000001f);
     }
+#if VEL_CTRL_CH0_PLL_ENABLE
+    void cascadedCh0PllTracksLowSpeedAndRecoversAfterSampleGap(){
+        VelCtrl_Config_t cfg;
+        VelCtrl_GetConfigAxis(0,&cfg);QCOMPARE(cfg.lpf_alpha,100.f);
+        VelCtrl_GetConfigAxis(2,&cfg);QCOMPARE(cfg.lpf_alpha,.5f);
+        VelCtrl_SetPidAxis(0,.4f,0,0);VelCtrl_EnableAxis(0,1);
+
+        const uint32_t mask=VEL_CTRL_ENC_MODULO-1u;
+        auto &enc=axisEncoder(0);
+        enc.position=mask-10u;enc.sample_seq=65530u;
+        tickAxis(0);tickAxis(0);
+        // One count every 10 ms crosses both the encoder and sequence wraps.
+        for(int k=1;k<=400;++k){
+            if(k%10==0)enc.position=(enc.position+1u)&mask;
+            tickAxis(0);
+            if(k>200){
+                QVERIFY(std::abs(axisStatus(0).vel_dps-36000./VEL_CTRL_ENC_MODULO)<.00015);
+                VelCtrl_Diagnostics_t d;
+                VelCtrl_GetDiagnosticsAxis(0,&d);
+                QVERIFY(std::abs(d.p_term-.4f*(d.command_used-axisStatus(0).vel_dps))<1e-7);
+            }
+        }
+        const float speed=axisStatus(0).vel_dps;
+        VelCtrl_1msIsrAxis(0);QCOMPARE(axisStatus(0).vel_dps,speed);
+        enc.position=(enc.position+5000u)&mask;
+        enc.sample_seq+=21u;VelCtrl_1msIsrAxis(0);
+        QCOMPARE(axisStatus(0).vel_dps,0.f);
+        for(int k=1;k<=200;++k){
+            if(k%10==0)enc.position=(enc.position-1u)&mask;
+            tickAxis(0);
+        }
+        QVERIFY(std::abs(axisStatus(0).vel_dps+36000./VEL_CTRL_ENC_MODULO)<.00015);
+        for(int k=0;k<200;++k)tickAxis(0);
+        QVERIFY(std::abs(axisStatus(0).vel_dps)<1e-7);
+    }
+#elif VEL_CTRL_CH0_AVERAGE_ENABLE
     void cascadedCh0UsesTenMsAverageForVelocityPidAndFeedback(){
         QVERIFY(!PosCtrl_DirectAxis(0));QCOMPARE(VEL_CTRL_CH0_AVERAGE_MS,10);
         VelCtrl_Config_t cfg;VelCtrl_GetConfigAxis(0,&cfg);QCOMPARE(cfg.lpf_alpha,-10.f);
@@ -947,10 +984,11 @@ private slots:
         QVERIFY(std::abs(d.p_term-.4f*(d.command_used-axisStatus(0).vel_dps))<1e-7);
         VelCtrl_GetConfigAxis(2,&cfg);QCOMPARE(cfg.lpf_alpha,.5f);
     }
+#endif
     void axesMeasureTheirOwnEncoderAcrossWrap(){
         const uint32_t mask=VEL_CTRL_ENC_MODULO-1u;
         auxiliaryEncoders[0].position=mask-50u;encoder.position=20;tickBoth();
-        for(int i=0;i<40;++i){
+        for(int i=0;i<160;++i){
             auxiliaryEncoders[0].position=(auxiliaryEncoders[0].position+100u)&mask;
             encoder.position=(encoder.position-25u)&mask;tickBoth();
         }

@@ -197,7 +197,9 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
     const bool direct=!axis.rows.isEmpty()&&axis.rows.last().data.zone==3;
     m_parameters->verticalHeaderItem(1)->setText(direct?QStringLiteral("位置直驱"):QStringLiteral("位置环"));
     for(int r=0;r<2;++r)for(int c=0;c<7;++c){const int k=offsets[r][c];QString text=actual&&k>=0?number(axis.parameters.value[k],c<3?6:3):dash;if(r==1&&c==1&&actual){m_parameters->item(r,c)->setToolTip(direct?QStringLiteral("直驱位置积分，单位V/(°·s)，参与计算"):QStringLiteral("回读I=%1；当前固件不参与位置环计算").arg(text));if(!direct)text=QStringLiteral("预留");}m_parameters->item(r,c)->setText(text);}
-    const QString measurement=m_axis==0&&axis.parameters.value[8]<=0.f?
+    const QString measurement=axis.parameters.value[8]>1.f?
+        QStringLiteral("PLL，带宽参数 %1 rad/s").arg(number(axis.parameters.value[8],1)):
+        m_axis==0&&axis.parameters.value[8]<=0.f?
         QStringLiteral("%1ms滑动平均，每1ms更新，控制与实时显示同源").arg(axis.parameters.value[8]<0.f?-axis.parameters.value[8]:10.f):
         QStringLiteral("一阶低通 α=%1").arg(number(axis.parameters.value[8],3));
     m_parameterNote->setText(actual?QStringLiteral("速度斜坡：%1；测速：%2；积分限幅=%3 V。位置I预留；—表示此项未回读，非0。")

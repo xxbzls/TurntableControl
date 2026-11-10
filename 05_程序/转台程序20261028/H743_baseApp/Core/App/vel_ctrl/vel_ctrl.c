@@ -12,6 +12,7 @@
 #include "pid_core.h"
 #include "vel_integral.h"
 #include "vel_integral_feedback.h"
+#include "vel_pll.h"
 #include "vel_ch0_angle_ff.h"
 #include "../pos_ctrl/pos_direct.h"
 #include "gpio.h"
@@ -45,6 +46,10 @@ typedef struct {
     uint32_t last_pos;
     uint8_t vel_first;
     float vel_filt;
+#if VEL_CTRL_CH0_PLL_ENABLE
+    TT_VelPll pll;
+    float vel_iir; /* Baseline feedback retained for the legacy I path. */
+#endif
     /* At most VEL_CTRL_CH0_AVERAGE_MS segments cover the selected window.
      * Counts stay in double precision until conversion to degrees/second. */
     double average_counts[VEL_CTRL_CH0_AVERAGE_MS], average_sum;
@@ -184,8 +189,8 @@ static float vel_average_window(VelCtrl_State_t *s, int32_t counts, uint16_t ms)
                    (double)s->average_elapsed);
 }
 
-/* 两轴25位模差分处理过零，沿用sample_seq每计数1ms的时间基准。
- * CH0用工程指定窗口滑动平均，CH2保留原IIR；无新样本不重复入窗。 */
+/* 两轴25位模差分处理过零，沿用 sample_seq 每计数1ms的时间基准。
+ * CH0按工程配置选择测速，CH2保留原IIR；无新样本时保持上次速度。 */
 static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
 {
     uint16_t dseq = (uint16_t)(e->sample_seq - s->last_seq);
@@ -197,6 +202,10 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         s->last_seq = e->sample_seq;
         s->last_pos = e->position;
         s->vel_filt = 0.0f;
+#if VEL_CTRL_CH0_PLL_ENABLE
+        TT_VelPllReset(&s->pll);
+        s->vel_iir = 0.0f;
+#endif
         s->diag.raw_velocity = 0.0f;
         return;
     }
@@ -213,6 +222,12 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         }
         v = (float)d * (360.0f / (float)VEL_CTRL_ENC_MODULO) * (1000.0f / (float)dseq);
         s->diag.raw_velocity=v;
+#if VEL_CTRL_CH0_PLL_ENABLE
+        if (axis == 0u) {
+            s->vel_iir += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_iir);
+            s->vel_filt = TT_VelPllStep(&s->pll, d, dseq) * (360.0f / VEL_CTRL_ENC_MODULO);
+        } else
+#endif
         if (axis == 0u && VEL_CTRL_CH0_AVERAGE_ENABLE) s->vel_filt = vel_average_window(s, d, dseq);
         else s->vel_filt += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_filt);
     } else if (axis == 0u) {
@@ -221,6 +236,10 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         s->average_elapsed = 0u;
         s->average_sum = 0.0;
         s->vel_filt = s->diag.raw_velocity = 0.0f;
+#if VEL_CTRL_CH0_PLL_ENABLE
+        TT_VelPllReset(&s->pll);
+        s->vel_iir = 0.0f;
+#endif
     }
     /* dseq>20：停采/重配置后的无效时间基准，仅重建基准不出速度 */
     s->last_seq = e->sample_seq;
@@ -294,6 +313,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
 
     if (FPGA_IO_Ready() == 0u) {
         vel_stop_internal(axis, s);
+#if VEL_CTRL_CH0_PLL_ENABLE
+        if (axis == 0u) s->vel_first = 1u;
+#endif
         return;
     }
 
@@ -309,6 +331,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             vel_stop_internal(axis, s);
             s->watchdog = 1u;
         }
+#if VEL_CTRL_CH0_PLL_ENABLE
+        if (axis == 0u) s->vel_first = 1u;
+#endif
     }
 
     /* 测速（使能与否都测，供STATUS与STREAM观测） */
@@ -389,8 +414,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
              * Keep -measured_velocity in I so residual motion can unwind travel
              * torque. Opposing position correction keeps its full I action.
              * This is NOT a dead zone on the encoder or total output. */
+            float integral_velocity = s->vel_filt;
+#if VEL_CTRL_CH0_PLL_ENABLE
+            if (axis == 0u) integral_velocity = s->vel_iir;
+#endif
             float i_new = s->integrator_hold ? s->i :
-                s->i + s->ki * (i_command - s->vel_filt) * 0.001f;
+                s->i + s->ki * (i_command - integral_velocity) * 0.001f;
             float sat;
             uint8_t reset_feedback=0u;
 #if VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE
@@ -406,7 +435,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                     /* Use the SAME private snapshot already consumed by
                      * vel_measure(), not a second asynchronous encoder read. */
                     const double area=TT_IntegralFeedbackStep(&s->integral_feedback,
-                        s->last_pos,s->last_seq,s->vel_filt,VEL_CTRL_VEL_LPF_ALPHA);
+                        s->last_pos,s->last_seq,integral_velocity,VEL_CTRL_VEL_LPF_ALPHA);
                     s->diag.displacement_integral=1u;
                     s->diag.displacement_reconciled=s->integral_feedback.corrected;
                     if(s->integral_feedback.corrected) {
@@ -754,6 +783,9 @@ void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg){
     VelCtrl_State_t *s=vel_state(axis);if(!cfg)return;memset(cfg,0,sizeof(*cfg));if(!s)return;
     cfg->kp=s->kp;cfg->ki=s->ki;cfg->kd=s->kd;cfg->acceleration=s->target_acceleration;
     cfg->jerk=s->jerk;cfg->lpf_alpha=(axis==0u && VEL_CTRL_CH0_AVERAGE_ENABLE)?VEL_CTRL_AVERAGE_MARKER:VEL_CTRL_VEL_LPF_ALPHA;cfg->i_limit=s->i_limit;cfg->shape=s->shape;cfg->enable_pending=s->en_pending;
+#if VEL_CTRL_CH0_PLL_ENABLE
+    if (axis == 0u) cfg->lpf_alpha = TT_VEL_PLL_BANDWIDTH_RAD_S;
+#endif
 }
 void VelCtrl_GetDiagnosticsAxis(uint8_t axis,VelCtrl_Diagnostics_t *diag){
     VelCtrl_State_t *s=vel_state(axis);if(!diag)return;memset(diag,0,sizeof(*diag));if(s)*diag=s->diag;

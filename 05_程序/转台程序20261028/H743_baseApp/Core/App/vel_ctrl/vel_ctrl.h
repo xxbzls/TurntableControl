@@ -33,6 +33,9 @@
 #define VEL_CTRL_ENC_BITS          25u        /* CH0/CH2 EnDat 25位 */
 #define VEL_CTRL_ENC_MODULO        (1u << VEL_CTRL_ENC_BITS)
 #define VEL_CTRL_VEL_LPF_ALPHA     0.5f       /* 测速一阶低通系数 */
+#ifndef VEL_CTRL_CH0_PLL_ENABLE
+#define VEL_CTRL_CH0_PLL_ENABLE     0u
+#endif
 /* Cascaded projects use 10ms; the direct-position trial explicitly selects
  * 100ms in its target defines. Control still runs every 1ms in both cases. */
 #ifndef VEL_CTRL_CH0_AVERAGE_ENABLE
@@ -43,6 +46,9 @@
 #endif
 #if VEL_CTRL_CH0_AVERAGE_MS < 1u || VEL_CTRL_CH0_AVERAGE_MS > 255u
 #error VEL_CTRL_CH0_AVERAGE_MS_must_be_between_1_and_255
+#endif
+#if VEL_CTRL_CH0_PLL_ENABLE && VEL_CTRL_CH0_AVERAGE_ENABLE
+#error Select_only_one_CH0_speed_estimator
 #endif
 #define VEL_CTRL_AVERAGE_MARKER    (-(float)VEL_CTRL_CH0_AVERAGE_MS) /* D4原alpha字段：负值绝对值为滑动窗口ms */
 #ifndef VEL_CTRL_CH0_PID_CORE
@@ -122,7 +128,7 @@ void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st);
 #define VEL_CTRL_DEF_JERK_DPS3 10.0f
 /* Shape=0 legacy linear; shape=1 jerk limited. CH0 defaults 1, CH2 defaults 0. */
 typedef struct {
-    /* lpf_alpha<0 reports averaging window ms; 0 is legacy 10ms; >0 is IIR alpha. */
+    /* lpf_alpha<0 is average window ms; 0 is legacy 10ms; (0,1] is IIR; >1 is PLL rad/s. */
     float kp,ki,kd,acceleration,jerk,lpf_alpha,i_limit;
     uint8_t shape,enable_pending;
 } VelCtrl_Config_t;
