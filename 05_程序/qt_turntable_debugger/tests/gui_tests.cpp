@@ -32,6 +32,7 @@ private slots:
     void dashboardVelocityStatisticsExcludeRamps();
     void dashboardStatisticsResetOnChanges();
     void dashboardPositionStatisticsRequireArrival();
+    void dashboardCountsArrivalDropoutsPerTarget();
     void dashboardDeviceClockAndAxesAreIndependent();
     void dashboardUnknownModeCannotPassStatistics();
     void actualPidReadbackAndAxisIsolation();
@@ -128,6 +129,38 @@ void GuiTests::dashboardPositionStatisticsRequireArrival(){
     d.inPosition=1;for(int i=5;i<9;++i){dashboard.ingestTelemetry(t,i*.05);d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
     dashboard.refresh(.4,true);QVERIFY(std::abs(stats->item(0,0)->text().toDouble()-.0002)<.000012);
     d.inPosition=0;d.tick=450;dashboard.ingestDebug(d,.45);dashboard.refresh(.45,true);QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+}
+void GuiTests::dashboardCountsArrivalDropoutsPerTarget(){
+    DebugDashboard dashboard;
+    auto *count=dashboard.findChild<QLabel *>("dashboardPositionDropouts");
+    QVERIFY(count);
+    tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=0x20;
+    tt::DebugData d;d.axis=0;d.enabled=1;d.target=40;
+    auto sample=[&](quint32 tick,bool arrived){
+        d.tick=tick;d.inPosition=arrived;
+        dashboard.ingestTelemetry(t,tick*.001);
+        dashboard.ingestDebug(d,tick*.001);
+        dashboard.refresh(tick*.001,true);
+    };
+    const QString waiting=QStringLiteral("等待连续到位 10 秒");
+    sample(100,false);QVERIFY(count->text().contains(waiting));
+    for(quint32 tick=200;tick<=2100;tick+=100)sample(tick,true);
+    sample(2200,false);QVERIFY(count->text().contains(waiting)); // Arrival interrupted after 2 s.
+    for(quint32 tick=2300;tick<=12000;tick+=100)sample(tick,true);
+    for(quint32 tick=12600;tick<=22500;tick+=100)sample(tick,true);
+    QVERIFY(count->text().contains(waiting)); // Feedback gap restarted qualification.
+    sample(22600,true);QVERIFY(count->text().endsWith(" 0"));
+    sample(22700,false);QVERIFY(count->text().endsWith(" 1"));
+    sample(22700,true);sample(22800,false);QVERIFY(count->text().endsWith(" 1"));
+    sample(22900,true);sample(23500,false); // No drop inferred across a feedback gap.
+    QVERIFY(count->text().endsWith(" 1"));
+    sample(23600,true);sample(23700,false);QVERIFY(count->text().endsWith(" 2"));
+    dashboard.setAxis(2);dashboard.refresh(23.7,true);QVERIFY(count->text().contains(QStringLiteral("—")));
+    dashboard.setAxis(0);dashboard.refresh(23.7,true);QVERIFY(count->text().endsWith(" 2"));
+    d.target=41;d.busy=1;sample(23800,false);QVERIFY(count->text().contains(waiting));
+    d.busy=0;sample(23900,true);QVERIFY(count->text().contains(waiting));
+    sample(24000,false);QVERIFY(count->text().contains(waiting));
+    dashboard.reset();QVERIFY(count->text().contains(QStringLiteral("—")));
 }
 void GuiTests::dashboardDeviceClockAndAxesAreIndependent(){
     DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=0x31;dashboard.ingestTelemetry(t,0);

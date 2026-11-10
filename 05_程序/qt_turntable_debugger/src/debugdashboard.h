@@ -32,10 +32,17 @@ signals:
     void requestTuning();
 private:
     struct Row { tt::DebugData data; quint64 ms=0; int mode=-1; };
+    struct PositionHold {
+        double target=0;
+        quint64 dropouts=0;
+        qint64 arrivedSinceMs=-1;
+        bool qualified=false;
+    };
     struct Axis {
         QVector<Row> rows;
         QVector<PlotSample> plots;
         tt::ActualParameters parameters;
+        PositionHold positionHold;
         double lastDebug=-1,lastParameters=-1,lastStatus=-1;
         quint8 status=0;
         quint32 previousTick=0;
@@ -52,7 +59,7 @@ private:
     std::array<Axis,3> m_axes;
     int m_axis=0;
     QComboBox *m_task,*m_errorChoice;
-    QLabel *m_axisTitle,*m_guide,*m_liveStatus,*m_parameterStatus,*m_parameterNote,*m_statisticsNote;
+    QLabel *m_axisTitle,*m_guide,*m_liveStatus,*m_parameterStatus,*m_parameterNote,*m_statisticsNote,*m_positionDropouts;
     std::array<QLabel *,4> m_values;
     QTableWidget *m_parameters,*m_statistics;
     PlotWidget *m_primary,*m_error,*m_dac;

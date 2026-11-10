@@ -46,10 +46,14 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
     m_parameters=table(2,7,this);m_parameters->setObjectName("dashboardActualParameters");m_parameters->setHorizontalHeaderLabels({"P","I","D",QStringLiteral("速度上限 °/s"),QStringLiteral("加速度 °/s²"),QStringLiteral("减速度 °/s²"),QStringLiteral("jerk °/s³")});
     m_parameters->setVerticalHeaderLabels({QStringLiteral("速度环"),QStringLiteral("位置环")});m_parameters->horizontalHeader()->setFixedHeight(26);m_parameters->verticalHeader()->setDefaultSectionSize(26);m_parameters->setFixedHeight(80);parameterLayout->addWidget(m_parameters);
     m_parameterNote=new QLabel;m_parameterNote->setWordWrap(true);m_parameterNote->setStyleSheet("color:#617287;font-size:11px");parameterLayout->addWidget(m_parameterNote);
-    auto *statistics=new QGroupBox(QStringLiteral("有效窗口统计（最近10s）"));auto *statLayout=new QVBoxLayout(statistics);statLayout->setContentsMargins(7,5,7,5);statLayout->setSpacing(3);layout->addWidget(statistics);
+    auto *statistics=new QGroupBox(QStringLiteral("稳态统计"));auto *statLayout=new QVBoxLayout(statistics);statLayout->setContentsMargins(7,5,7,5);statLayout->setSpacing(3);layout->addWidget(statistics);
     m_statistics=table(1,5,this);m_statistics->setObjectName("dashboardStatistics");m_statistics->verticalHeader()->hide();m_statistics->horizontalHeader()->setFixedHeight(26);m_statistics->verticalHeader()->setDefaultSectionSize(30);m_statistics->setFixedHeight(58);statLayout->addWidget(m_statistics);
     QFont metricFont=m_statistics->font();metricFont.setPointSize(11);metricFont.setBold(true);for(int c=0;c<5;++c)m_statistics->item(0,c)->setFont(metricFont);
     m_statisticsNote=new QLabel;m_statisticsNote->setObjectName("dashboardStatisticsNote");m_statisticsNote->setWordWrap(true);statLayout->addWidget(m_statisticsNote);
+    m_positionDropouts=new QLabel;
+    m_positionDropouts->setObjectName("dashboardPositionDropouts");
+    m_positionDropouts->setToolTip(QStringLiteral("当前轴在同一目标连续到位满 10 秒后开始计数。之后 D0 每次从已到位变为未到位计一次。重新规划、退出位置闭环或重连后重新统计。"));
+    statLayout->addWidget(m_positionDropouts);
     m_primary=new PlotWidget(PlotWidget::Position);m_error=new PlotWidget(PlotWidget::Error);m_dac=new PlotWidget(PlotWidget::Auxiliary);
     for(auto *plot:{m_primary,m_error,m_dac}){plot->setMinimumHeight(130);plot->setRelativeTime(true);plot->setToolTip(QStringLiteral("横轴为当前轴设备相对时间(s)，不使用USB到达间隔；滚轮缩放，左键拖动查看历史。"));layout->addWidget(plot,1);}
     m_dac->setTitle(QStringLiteral("DA电压指令 / V"));m_dac->setSeriesNames({QStringLiteral("本轴DA指令"),"",""});m_dac->setAxisVisible(1,false);m_dac->setAxisVisible(2,false);
@@ -68,6 +72,7 @@ void DebugDashboard::setAxis(int axis){
 void DebugDashboard::setTask(int task){if(task==0||task==1)m_task->setCurrentIndex(task);}
 void DebugDashboard::updateTask(){
     const bool velocity=m_task->currentIndex()==1;m_errorChoice->setVisible(!velocity);
+    m_positionDropouts->setVisible(!velocity);
     m_primary->setField(velocity?PlotWidget::Velocity:PlotWidget::Position);
     m_primary->setTitle(velocity?QStringLiteral("速度给定与实际速度 / °/s"):QStringLiteral("参考位置与实际位置 / °（单圈角度）"));
     m_primary->setSeriesNames(velocity?QStringList{QStringLiteral("速度给定"),QStringLiteral("速度显示均值"),QStringLiteral("规划速度")}:QStringList{QStringLiteral("位置显示均值"),QStringLiteral("参考位置"),QStringLiteral("最终目标")});
@@ -84,6 +89,10 @@ void DebugDashboard::ingestTelemetry(const tt::Telemetry &data,double hostTime){
     if(!data.hasStatus)return;
     for(int a:{0,2}){auto &axis=m_axes[a];const int mode=data.status[a]&15;
         if((mode==0||mode==1)&&(axis.lastStatus<0||mode!=(axis.status&15))){axis.task=mode;if(a==m_axis)setTask(mode);}
+        if(mode!=0||!(data.status[a]&32)||(data.status[a]&128))
+            axis.positionHold={};
+        else if(axis.lastStatus>=0&&hostTime-axis.lastStatus>.5)
+            axis.positionHold.arrivedSinceMs=-1;
         axis.status=data.status[a];axis.lastStatus=hostTime;}
 }
 void DebugDashboard::ingestParameters(const tt::ActualParameters &data,double hostTime){
@@ -94,10 +103,29 @@ void DebugDashboard::ingestParameters(const tt::ActualParameters &data,double ho
 void DebugDashboard::ingestDebug(const tt::DebugData &data,double hostTime){
     if(data.axis!=0&&data.axis!=2)return;auto &axis=m_axes[data.axis];
     if(axis.haveTick&&data.tick==axis.previousTick)return;
+    const qint32 tickDelta=axis.haveTick?qint32(data.tick-axis.previousTick):0;
     const qint64 ms=axis.clock.map(data.tick);
-    if(axis.clock.reset){axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.lastDisplay=-1;}
+    if(axis.clock.reset){axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.lastDisplay=-1;axis.positionHold={};}
+    else if(tickDelta<0)return;
     axis.haveTick=true;axis.previousTick=data.tick;axis.elapsedMs=quint64(qMax(qint64(0),ms));
     Row row;row.data=data;row.ms=axis.elapsedMs;row.mode=axis.lastStatus>=0&&hostTime-axis.lastStatus<=.5&&!(axis.status&128)?(axis.status&15):-1;
+    auto &hold=axis.positionHold;
+    if(data.busy||!data.enabled||data.watchdog||row.mode>0||(axis.status&128)||
+       std::abs(tt::wrap180(data.target-hold.target))>1.e-6)hold={};
+    if(row.mode==0&&(axis.status&32)&&!data.busy&&data.enabled&&!data.watchdog){
+        const bool continuous=axis.lastDebug>=0&&hostTime-axis.lastDebug<=.5&&tickDelta<=500;
+        if(!continuous)hold.arrivedSinceMs=-1;
+        hold.target=data.target;
+        if(data.inPosition){
+            if(hold.arrivedSinceMs<0)hold.arrivedSinceMs=ms;
+            if(ms-hold.arrivedSinceMs>=10000)hold.qualified=true;
+        }else{
+            if(hold.qualified&&hold.arrivedSinceMs>=0)++hold.dropouts;
+            hold.arrivedSinceMs=-1;
+        }
+    }else{
+        hold.arrivedSinceMs=-1;
+    }
     axis.rows.append(row);if(axis.rows.size()>2000)axis.rows.remove(0,500);axis.lastDebug=hostTime;
     const double angle=data.rawPosition[data.axis]*360./33554432.;
     const bool fast=axis.lastDisplay>=0&&hostTime-axis.lastDisplay<=.5;
@@ -122,7 +150,7 @@ void DebugDashboard::appendPlot(Axis &axis,const PlotSample &p){
 void DebugDashboard::ingestDisplay(const tt::DisplayData &data,double hostTime){
     for(int a:{0,2}){
         auto &axis=m_axes[a];const qint64 ms=axis.clock.map(data.tick);
-        if(axis.clock.reset){axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.haveTick=false;}
+        if(axis.clock.reset){axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.haveTick=false;axis.positionHold={};}
         if(axis.lastDisplay<0||hostTime-axis.lastDisplay>.5)axis.numbers.clear();
         axis.lastDisplay=hostTime;axis.numbers.append(ms,data.position[a],data.velocity[a]);
         axis.status=data.status[a];axis.lastStatus=hostTime;
@@ -179,6 +207,13 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
     updateStatistics(axis,live,statusLive);for(auto *plot:{m_primary,m_error,m_dac})plot->update();
 }
 void DebugDashboard::updateStatistics(const Axis &axis,bool live,bool statusLive){
+    const auto &hold=axis.positionHold;
+    const bool positionLive=live&&statusLive&&(axis.status&15)==0&&(axis.status&32)&&!(axis.status&128);
+    const QString count=hold.qualified?QString::number(hold.dropouts):dash;
+    const QString state=!positionLive?QStringLiteral(" · 统计暂停"):
+        hold.qualified?QString():QStringLiteral(" · 等待连续到位 10 秒");
+    m_positionDropouts->setText(QStringLiteral("稳态后掉标次数（当前目标累计） %1%2")
+        .arg(count,state));
     auto empty=[&](const QString &reason){for(int c=0;c<5;++c)m_statistics->item(0,c)->setText(dash);m_statisticsNote->setText(reason);m_statisticsNote->setStyleSheet("color:#617287");};
     if(!live||axis.rows.isEmpty()){empty(QStringLiteral("等待新鲜D0反馈；历史值不作当前稳定性判断。"));return;}
     if(!statusLive){empty(QStringLiteral("基本状态缺失或已超时，暂不判断当前稳定性。"));return;}
@@ -210,4 +245,4 @@ void DebugDashboard::updateStatistics(const Axis &axis,bool live,bool statusLive
 void DebugDashboard::setWindow(double seconds){for(auto *plot:{m_primary,m_error,m_dac})plot->setWindow(seconds);}
 void DebugDashboard::setPaused(bool paused){for(auto *plot:{m_primary,m_error,m_dac})plot->setPaused(paused);}
 void DebugDashboard::follow(){for(auto *plot:{m_primary,m_error,m_dac})plot->setFollow(true);}
-void DebugDashboard::clearSelected(){m_axes[m_axis].rows.clear();m_axes[m_axis].plots.clear();m_axes[m_axis].haveTick=false;m_axes[m_axis].elapsedMs=0;m_axes[m_axis].clock={};m_axes[m_axis].numbers.clear();m_axes[m_axis].lastDisplay=-1;for(auto *plot:{m_primary,m_error,m_dac})plot->update();}
+void DebugDashboard::clearSelected(){m_axes[m_axis].rows.clear();m_axes[m_axis].plots.clear();m_axes[m_axis].haveTick=false;m_axes[m_axis].elapsedMs=0;m_axes[m_axis].clock={};m_axes[m_axis].numbers.clear();m_axes[m_axis].lastDisplay=-1;m_axes[m_axis].positionHold={};for(auto *plot:{m_primary,m_error,m_dac})plot->update();}

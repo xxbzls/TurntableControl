@@ -13,6 +13,8 @@
 
 #define POS_PLAN_PHASES 11u /* 1段收加速度 + 最多3段制动 + 最多7段定位 */
 #define POS_DT 0.001
+#define POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE \
+    (POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE)
 
 /* Mailboxes, planner, jerk limiter, microstep and statistics are per-axis. */
 typedef struct {
@@ -31,7 +33,7 @@ typedef struct {
 #if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
     uint16_t terminal_release_remaining_ms;
 #endif
-#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
     uint32_t terminal_encoder[POS_TERMINAL_CONFIRM_MS];
     uint8_t terminal_index, terminal_samples;
 #endif
@@ -428,7 +430,8 @@ static double pos_ch0_command(PosCtrl_State_t *s, double requested, double error
     double next = pos_command_step(s->cmd_vel, &a, requested, vmax, acc, dec, jerk);
 #if POS_CTRL_CH0_BRAKE_ENVELOPE
     double direction = next > 0.0 ? 1.0 : next < 0.0 ? -1.0 : 0.0;
-    if (direction != 0.0) {
+    if (direction != 0.0 &&
+        (!POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE || s->phase_idx < s->phase_count)) {
         double closing = direction * measured_velocity;
         double distance = direction * error;
         double travel, stop_speed = fabs(next), stop_acc = direction * a;
@@ -455,7 +458,7 @@ static double pos_ch0_command(PosCtrl_State_t *s, double requested, double error
     return next;
 }
 
-#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
 static double pos_terminal_motion(PosCtrl_State_t *s, uint32_t raw)
 {
     const uint32_t previous = s->terminal_encoder[s->terminal_index];
@@ -475,7 +478,8 @@ static double pos_terminal_motion(PosCtrl_State_t *s, uint32_t raw)
 
 static void pos_ch0_hold(PosCtrl_State_t *s, double error, float speed)
 {
-#if POS_CTRL_CH0_HOLD_ENABLE && !POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE)
+#if POS_CTRL_CH0_HOLD_ENABLE && !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE && \
+    !POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE)
     if (s->phase_idx < s->phase_count || fabs(error) >= POS_CTRL_CH0_HOLD_EXIT ||
         speed > POS_CTRL_MICRO_V_ENTER) {
         s->hold_active = 0u;
@@ -515,7 +519,7 @@ static void pos_ch0_hold(PosCtrl_State_t *s, double error, float speed)
 static void pos_ch0_recovery(PosCtrl_State_t *s, double error, float speed)
 {
     int8_t direction = 0;
-#if POS_CTRL_CH0_BIAS_RECOVERY_ENABLE
+#if POS_CTRL_CH0_BIAS_RECOVERY_ENABLE && !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE
     s->recovery_filtered_error += 0.0625 * (error - s->recovery_filtered_error);
     if (s->phase_idx < s->phase_count || s->hold_active ||
         fabs(s->recovery_filtered_error) <= POS_CTRL_CH0_RECOVERY_ENTER ||
@@ -580,7 +584,7 @@ void PosCtrl_InitAxis(uint8_t axis)
 #if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
     s->terminal_release_remaining_ms = 0u;
 #endif
-#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
     s->terminal_index = s->terminal_samples = 0u;
 #endif
     s->hold_active = 0u;
@@ -634,7 +638,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     else if (precise_error < -180.0) precise_error += 360.0;
     VelCtrl_Status_t vc;
     float avel;
-#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
     double terminal_motion = 0.0;
 #endif
 
@@ -648,7 +652,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
 #if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
         s->terminal_release_remaining_ms = 0u;
 #endif
-#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
         s->terminal_index = s->terminal_samples = 0u;
 #endif
         s->recovery_still_ms = 0u;
@@ -741,7 +745,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     if (axis == 0u && s->phase_idx >= s->phase_count && terminal_release_open)
         --s->terminal_release_remaining_ms;
 #endif
-#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE && POS_CTRL_CH0_CALIBRATED_BRAKE_ENABLE
     if (axis == 0u) {
         if (s->phase_idx >= s->phase_count && e->online && !vc.watchdog &&
             !(e->status & ((1u << 4) | (1u << 9))))
@@ -830,7 +834,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
             /* Hold only freezes I growth. Keep position stiffness and velocity
              * damping active inside the hold band instead of overriding P to zero. */
             s->cmd_vel = pos_ch0_command(s, w, precise_error, vc.vel_dps, vmax, acc, dec, jerk);
-#if POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE
+#if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE
             if ((!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE) &&
                 s->phase_idx >= s->phase_count &&
                 fabs(precise_error) <= POS_CTRL_CH0_RECOVERY_MAX_ERROR &&
@@ -1079,7 +1083,7 @@ void PosCtrl_GetStatusAxis(uint8_t axis, PosCtrl_Status_t *st)
     st->profile_busy = (s->phase_idx < s->phase_count) ? 1u : 0u;
     st->ref_acc=(float)s->ref_acc;
     st->direct_fault=PosCtrl_DirectAxis(axis)?s->direct.fault:0u;
-    st->terminal_brake_enabled=(POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE && axis==0u &&
+    st->terminal_brake_enabled=(POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE && axis==0u &&
         !PosCtrl_DirectAxis(axis) && (!POS_CTRL_MICRO_ENABLE || !POS_CTRL_CH0_MICRO_ENABLE))?1u:0u;
     st->terminal_brake_active=s->terminal_brake_active;
 }

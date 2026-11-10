@@ -80,6 +80,9 @@
 #ifndef POS_CTRL_CH0_BRAKE_ENVELOPE
 #define POS_CTRL_CH0_BRAKE_ENVELOPE 1u /* Predict remaining-distance braking after tracking correction. */
 #endif
+#ifndef POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE
+#define POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE 0u /* CH0 A/B: keep the cascade active after trajectory end. */
+#endif
 #ifndef POS_CTRL_CH0_HOLD_ENABLE
 #define POS_CTRL_CH0_HOLD_ENABLE    1u /* Inner I freeze with retained output, not DAC bypass. */
 #endif
@@ -94,7 +97,8 @@
 #define VEL_CTRL_CH0_PID_CORE 0u
 #endif
 #define POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE \
-    (POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE && !VEL_CTRL_CH0_PID_CORE)
+    (POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE && !VEL_CTRL_CH0_PID_CORE && \
+     !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE)
 /* 0 retains the unbounded release behavior when the velocity-side switch is on.
  * A finite window is armed by a nonempty position plan and runs after plan end. */
 #ifndef POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS
