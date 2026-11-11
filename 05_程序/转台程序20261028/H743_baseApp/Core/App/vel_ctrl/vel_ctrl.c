@@ -48,7 +48,13 @@ typedef struct {
     float vel_filt;
 #if VEL_CTRL_CH0_PLL_ENABLE
     TT_VelPll pll;
+#endif
+#if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
     float vel_iir; /* Baseline feedback retained for the legacy I path. */
+#endif
+#if VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
+    float previous_sample_velocity;
+    uint8_t previous_sample_valid;
 #endif
     /* At most VEL_CTRL_CH0_AVERAGE_MS segments cover the selected window.
      * Counts stay in double precision until conversion to degrees/second. */
@@ -204,7 +210,12 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         s->vel_filt = 0.0f;
 #if VEL_CTRL_CH0_PLL_ENABLE
         TT_VelPllReset(&s->pll);
+#endif
+#if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
         s->vel_iir = 0.0f;
+#endif
+#if VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
+        s->previous_sample_valid = 0u;
 #endif
         s->diag.raw_velocity = 0.0f;
         return;
@@ -222,10 +233,23 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         }
         v = (float)d * (360.0f / (float)VEL_CTRL_ENC_MODULO) * (1000.0f / (float)dseq);
         s->diag.raw_velocity=v;
-#if VEL_CTRL_CH0_PLL_ENABLE
+#if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
         if (axis == 0u) {
             s->vel_iir += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_iir);
+#if VEL_CTRL_CH0_PLL_ENABLE
             s->vel_filt = TT_VelPllStep(&s->pll, d, dseq) * (360.0f / VEL_CTRL_ENC_MODULO);
+#else
+            /* A span of two or more encoder periods already provides a
+             * displacement average. With one new period, blend in the last
+             * period (estimated by its segment mean if that segment skipped).
+             * Repeated reads never insert an extra zero into the history. */
+            float feedback = v;
+            if (dseq == 1u && s->previous_sample_valid)
+                feedback = 0.5f * (v + s->previous_sample_velocity);
+            s->previous_sample_velocity = v;
+            s->previous_sample_valid = 1u;
+            s->vel_filt += VEL_CTRL_VEL_LPF_ALPHA * (feedback - s->vel_filt);
+#endif
         } else
 #endif
         if (axis == 0u && VEL_CTRL_CH0_AVERAGE_ENABLE) s->vel_filt = vel_average_window(s, d, dseq);
@@ -238,7 +262,12 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         s->vel_filt = s->diag.raw_velocity = 0.0f;
 #if VEL_CTRL_CH0_PLL_ENABLE
         TT_VelPllReset(&s->pll);
+#endif
+#if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
         s->vel_iir = 0.0f;
+#endif
+#if VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
+        s->previous_sample_valid = 0u;
 #endif
     }
     /* dseq>20：停采/重配置后的无效时间基准，仅重建基准不出速度 */
@@ -313,7 +342,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
 
     if (FPGA_IO_Ready() == 0u) {
         vel_stop_internal(axis, s);
-#if VEL_CTRL_CH0_PLL_ENABLE
+#if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
         if (axis == 0u) s->vel_first = 1u;
 #endif
         return;
@@ -331,7 +360,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             vel_stop_internal(axis, s);
             s->watchdog = 1u;
         }
-#if VEL_CTRL_CH0_PLL_ENABLE
+#if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
         if (axis == 0u) s->vel_first = 1u;
 #endif
     }
@@ -415,7 +444,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
              * torque. Opposing position correction keeps its full I action.
              * This is NOT a dead zone on the encoder or total output. */
             float integral_velocity = s->vel_filt;
-#if VEL_CTRL_CH0_PLL_ENABLE
+#if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
             if (axis == 0u) integral_velocity = s->vel_iir;
 #endif
             float i_new = s->integrator_hold ? s->i :
@@ -682,6 +711,10 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en)
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return -1;
 
+#if FPGA_IO_CH0_SYNC_DIAG_ONLY
+    vel_stop_internal(axis, s);
+    return (en != 0u) ? -1 : 0;
+#else
     if (en != 0u) {
 #if !VEL_CTRL_CH0_OUTPUT_CONFIRMED
         if (axis == 0u) {
@@ -703,6 +736,7 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en)
         vel_stop_internal(axis, s);
     }
     return 0;
+#endif
 }
 
 void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st)

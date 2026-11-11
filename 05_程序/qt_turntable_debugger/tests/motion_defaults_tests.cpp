@@ -664,6 +664,17 @@ private slots:
         for(const auto &p:parser.feed(uartTx))QVERIFY(p.kind!=tt::Packet::Capture);
     }
 
+#if FPGA_IO_CH0_SYNC_DIAG && !FPGA_IO_CH0_SYNC_CLOSED_LOOP
+    void syncDiagnosticRejectsBothAxisEnables(){
+        QCOMPARE(VelCtrl_EnableAxis(0, 1), -1);
+        QCOMPARE(VelCtrl_EnableAxis(2, 1), -1);
+        for (int i = 0; i < 5; ++i) tickBoth();
+        QCOMPARE(axisStatus(0).enabled, uint8_t(0));
+        QCOMPARE(axisStatus(2).enabled, uint8_t(0));
+        QCOMPARE(enablePin0, GPIO_PIN_RESET);
+        QCOMPARE(enablePin, GPIO_PIN_RESET);
+    }
+#endif
     void startupRemainsDisabled(){const auto s=status();QCOMPARE(s.enabled,uint8_t(0));QCOMPARE(s.target_set,0.f);QCOMPARE(s.target_ramp,0.f);QCOMPARE(enablePin,GPIO_PIN_RESET);}
     void unavailableFpgaBlocksEnable(){
         fpgaReady=false;
@@ -963,6 +974,54 @@ private slots:
         QVERIFY(std::abs(axisStatus(0).vel_dps+36000./VEL_CTRL_ENC_MODULO)<.00015);
         for(int k=0;k<200;++k)tickAxis(0);
         QVERIFY(std::abs(axisStatus(0).vel_dps)<1e-7);
+    }
+#elif VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
+    void cascadedCh0TwoSampleFeedbackKeepsOriginalIntegral(){
+        const uint32_t mask=VEL_CTRL_ENC_MODULO-1u;
+        const double unit=360000./VEL_CTRL_ENC_MODULO;
+        auto &enc=axisEncoder(0);
+        enc.position=mask-2u;
+        enc.sample_seq=65533u;
+        QCOMPARE(VelCtrl_SetPidAxis(0,.35f,1.f,.00008f),0);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);
+        tickAxis(0);
+        tickAxis(0);
+
+        // Opposite one-period displacements exercise angle and sequence wrap.
+        enc.position=(enc.position+6u)&mask;
+        tickAxis(0);
+        QVERIFY(std::abs(axisStatus(0).vel_dps-1.5*unit)<1e-7);
+        VelCtrl_Diagnostics_t d;
+        VelCtrl_GetDiagnosticsAxis(0,&d);
+        QVERIFY(std::abs(d.p_term+.35*1.5*unit)<1e-7);
+        QVERIFY(std::abs(d.d_term+.00008*1000*1.5*unit)<1e-7);
+        QVERIFY(std::abs(d.i_candidate+3*unit*.001)<1e-7);
+
+        enc.position=(enc.position-6u)&mask;
+        tickAxis(0);
+        QVERIFY(std::abs(axisStatus(0).vel_dps-.75*unit)<1e-7);
+        VelCtrl_GetDiagnosticsAxis(0,&d);
+        QVERIFY(std::abs(d.i_candidate+1.5*unit*.001)<1e-7);
+
+        // A repeated read leaves the estimate unchanged. The following
+        // two-period segment already covers the whole measurement window.
+        VelCtrl_1msIsrAxis(0);
+        QVERIFY(std::abs(axisStatus(0).vel_dps-.75*unit)<1e-7);
+        enc.position=(enc.position+8u)&mask;
+        enc.sample_seq+=2u;
+        VelCtrl_1msIsrAxis(0);
+        QVERIFY(std::abs(axisStatus(0).vel_dps-2.375*unit)<1e-7);
+        enc.position=(enc.position+2u)&mask;
+        tickAxis(0);
+        QVERIFY(std::abs(axisStatus(0).vel_dps-2.6875*unit)<1e-7);
+
+        enc.position=(enc.position+200u)&mask;
+        enc.sample_seq+=21u;
+        VelCtrl_1msIsrAxis(0);
+        QCOMPARE(axisStatus(0).vel_dps,0.f);
+        enc.position=(enc.position+6u)&mask;
+        tickAxis(0);
+        QVERIFY(std::abs(axisStatus(0).vel_dps-3*unit)<1e-7);
     }
 #elif VEL_CTRL_CH0_AVERAGE_ENABLE
     void cascadedCh0UsesTenMsAverageForVelocityPidAndFeedback(){

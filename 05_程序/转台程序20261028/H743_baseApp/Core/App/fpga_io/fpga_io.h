@@ -29,8 +29,34 @@
 
 #include <stdint.h>
 
+#ifndef FPGA_IO_CH0_SYNC_DIAG
+#define FPGA_IO_CH0_SYNC_DIAG 0
+#endif
+
+/* Allow the existing actuator paths during the synchronized-sampling trial. */
+#ifndef FPGA_IO_CH0_SYNC_CLOSED_LOOP
+#define FPGA_IO_CH0_SYNC_CLOSED_LOOP 0
+#endif
+
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP && !FPGA_IO_CH0_SYNC_DIAG
+#error FPGA_IO_CH0_SYNC_CLOSED_LOOP requires FPGA_IO_CH0_SYNC_DIAG
+#endif
+
+#define FPGA_IO_CH0_SYNC_DIAG_ONLY (FPGA_IO_CH0_SYNC_DIAG && !FPGA_IO_CH0_SYNC_CLOSED_LOOP)
+
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if FPGA_IO_CH0_SYNC_DIAG
+typedef struct {
+    uint32_t ticks;
+    uint32_t no_new_sample_ticks;
+    uint32_t sequence_gap_ticks;
+} FPGA_IO_Ch0SyncDiag_t;
+
+/* Keil Watch counters. The first valid frame establishes the sequence baseline. */
+extern volatile FPGA_IO_Ch0SyncDiag_t fpga_ch0_sync_diag;
 #endif
 
 /* FPGA_IO_Init返回值：0=全部成功；否则对应阶段bit置位 */

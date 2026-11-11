@@ -68,6 +68,36 @@ static uint16_t enc_last_snapshot_seq;
  * （0x90窗口是"任一路更新即整包发布"，其余两路只是被重读，不是新样本）。 */
 static uint16_t enc_pub_seq[FPGA_IO_ENC_CH_COUNT];
 
+#if FPGA_IO_CH0_SYNC_DIAG
+volatile FPGA_IO_Ch0SyncDiag_t fpga_ch0_sync_diag;
+static uint16_t ch0_sync_last_seq;
+static uint8_t ch0_sync_has_baseline;
+
+static void fpga_io_ch0_start_once(void)
+{
+    FPGA_FMC_WRITE(FPGA_REG_ENC0_CONTROL, FPGA_ENC_CONTROL_START_ONCE);
+    __DSB();
+}
+
+static void fpga_io_ch0_sync_diag_tick(void)
+{
+    const FPGA_IO_Enc_t *sample = &enc_cache[0];
+
+    fpga_ch0_sync_diag.ticks++;
+    if ((sample->status & (1u << 3)) == 0u ||
+        (ch0_sync_has_baseline && sample->sample_seq == ch0_sync_last_seq)) {
+        fpga_ch0_sync_diag.no_new_sample_ticks++;
+        return;
+    }
+    if (ch0_sync_has_baseline &&
+        (uint16_t)(sample->sample_seq - ch0_sync_last_seq) != 1u) {
+        fpga_ch0_sync_diag.sequence_gap_ticks++;
+    }
+    ch0_sync_last_seq = sample->sample_seq;
+    ch0_sync_has_baseline = 1u;
+}
+#endif
+
 /* [ISR]低频回读缓存：DOUT安全态(10ms)、DAC/DOUT实际生效值(100ms)，
  * 供主循环零FMC成本查询 */
 static volatile uint8_t  dout_status_cache;
@@ -298,9 +328,13 @@ static uint8_t fpga_io_enc_init(void)
 
     for (ch = 0u; ch < FPGA_IO_ENC_CH_COUNT; ch++) {
         const enc_default_cfg_t *def = &enc_default_cfg[ch];
+        uint8_t auto_enable = 1u;
 
+#if FPGA_IO_CH0_SYNC_DIAG
+        if (ch == 0u) auto_enable = 0u;
+#endif
         fpga_io_enc_write_config(ch, def->protocol, def->bits, def->clock_div,
-                                 def->period_clks, def->ack_timeout, 1u);
+                                 def->period_clks, def->ack_timeout, auto_enable);
         enc_cache[ch].position = 0u;
         enc_cache[ch].multiturn = 0u;
         enc_cache[ch].sample_seq = 0u;
@@ -318,6 +352,14 @@ static uint8_t fpga_io_enc_init(void)
      * 并清零公共周期计数器，此后FPGA按REQUEST_PERIOD自动周期触发。 */
     FPGA_FMC_WRITE(FPGA_REG_ENC_GLOBAL_COMMAND, FPGA_ENC_GLOBAL_SYNC_START);
     __DSB();
+
+#if FPGA_IO_CH0_SYNC_DIAG
+    fpga_ch0_sync_diag = (FPGA_IO_Ch0SyncDiag_t){0};
+    ch0_sync_has_baseline = 0u;
+    /* Allow any initial global transaction to finish before priming CH0. */
+    HAL_Delay(1);
+    fpga_io_ch0_start_once();
+#endif
 
     /* 等3ms（≥2个1ms采集周期），让每路至少完成一次完整事务后再校验配置。 */
     HAL_Delay(3);
@@ -585,6 +627,11 @@ void FPGA_IO_1msIsrService(void)
 
     /* 1. 编码器快照读取，更新三路缓存。 */
     fpga_io_enc_auto_window_service();
+#if FPGA_IO_CH0_SYNC_DIAG
+    fpga_io_ch0_sync_diag_tick();
+    /* Read the previous frame before starting the next one. */
+    fpga_io_ch0_start_once();
+#endif
 
     /* 2. DIN刷新：电平缓存直取最新值；边沿事件先留存再按读到的掩码W1C回写
      *（只清已处理位，清除同拍的新事件FPGA优先保留，不丢失）。 */
@@ -694,6 +741,9 @@ int FPGA_IO_DAC_Set(uint8_t ch, uint16_t code)
     if (fpga_io_ready == 0u || ch >= FPGA_IO_DAC_CH_COUNT) {
         return -1;
     }
+#if FPGA_IO_CH0_SYNC_DIAG_ONLY
+    if (code != FPGA_DAC_DEFAULT_SAFE_CODE) return -1;
+#endif
     /* 提交写请求：影子值由ISR写入，下一个1ms刷新边界生效（合计延迟≤2ms）。 */
     mask = __get_PRIMASK();
     __disable_irq();
@@ -719,6 +769,9 @@ void FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code)
     if (fpga_io_ready == 0u || ch >= FPGA_IO_DAC_CH_COUNT) {
         return;
     }
+#if FPGA_IO_CH0_SYNC_DIAG_ONLY
+    if (code != FPGA_DAC_DEFAULT_SAFE_CODE) return;
+#endif
     FPGA_FMC_WRITE((uint16_t)(FPGA_REG_DAC0_VALUE_SHADOW + (uint16_t)ch * 4u), code);
     __DSB();
 }

@@ -7,8 +7,15 @@ extern "C" {
 namespace {
 std::array<uint16_t,256> registers;
 uint32_t milliseconds,reads,writes,interruptMask;
+#if FPGA_IO_CH0_SYNC_DIAG
+uint32_t ch0Triggers, snapshotReadsAtTrigger;
+uint16_t ch0Configuration;
+#endif
 void healthyRegisters(){
     registers.fill(0);milliseconds=reads=writes=interruptMask=0;
+#if FPGA_IO_CH0_SYNC_DIAG
+    ch0Triggers = snapshotReadsAtTrigger = ch0Configuration = 0;
+#endif
     registers[FPGA_REG_DEVICE_ID]=FPGA_DEVICE_ID_VALUE;
     registers[FPGA_REG_FPGA_VERSION]=FPGA_FPGA_VERSION_VALUE;
     registers[FPGA_REG_REGMAP_VERSION]=FPGA_REGMAP_VERSION_VALUE;
@@ -24,7 +31,19 @@ void assertNoRuntimeBusAccess(){
 }
 extern "C" {
 uint16_t TT_TestFPGARead(uint16_t address){++reads;return registers.at(address);}
-void TT_TestFPGAWrite(uint16_t address,uint16_t value){++writes;registers.at(address)=value;}
+void TT_TestFPGAWrite(uint16_t address,uint16_t value){
+#if FPGA_IO_CH0_SYNC_DIAG
+    if (address == FPGA_REG_ENC0_CONTROL) {
+        if (value & FPGA_ENC_CONTROL_COMMIT) ch0Configuration = value;
+        if (value == FPGA_ENC_CONTROL_START_ONCE) {
+            ++ch0Triggers;
+            snapshotReadsAtTrigger = reads;
+        }
+    }
+#endif
+    ++writes;
+    registers.at(address) = value;
+}
 uint32_t HAL_GetTick(){return milliseconds;}
 void HAL_Delay(uint32_t duration){milliseconds+=duration;}
 uint32_t __get_PRIMASK(){return interruptMask;}
@@ -69,17 +88,60 @@ private slots:
         bissConfiguration[0]=uint16_t(FPGA_ENC_PROTOCOL_BISSC|(24u<<4)|FPGA_ENC_CFG_ENABLE);
         bissConfiguration[4]=2000u;
         for(int offset=0;offset<8;++offset){
+#if FPGA_IO_CH0_SYNC_DIAG
+            if (offset == 7) {
+                QCOMPARE(ch0Configuration, uint16_t(FPGA_ENC_CONTROL_COMMIT));
+                QCOMPARE(registers[FPGA_REG_ENC0_CONTROL], uint16_t(FPGA_ENC_CONTROL_START_ONCE));
+                QCOMPARE(ch0Triggers, uint32_t(1));
+            } else
+#endif
             QCOMPARE(registers[FPGA_REG_ENC0_CFG_BASIC+offset],endatConfiguration[offset]);
             QCOMPARE(registers[FPGA_REG_ENC0_CFG_BASIC+FPGA_REG_ENC_CHANNEL_STRIDE+offset],bissConfiguration[offset]);
             QCOMPARE(registers[FPGA_REG_ENC0_CFG_BASIC+2*FPGA_REG_ENC_CHANNEL_STRIDE+offset],endatConfiguration[offset]);
         }
-        QCOMPARE(FPGA_IO_DAC_Set(2,0x1234),0);const auto previousWrites=writes;FPGA_IO_1msIsrService();
-        QVERIFY(writes>previousWrites);QCOMPARE(registers[FPGA_REG_DAC2_VALUE_SHADOW],uint16_t(0x1234));
+        QCOMPARE(FPGA_IO_DAC_Set(2,FPGA_DAC_DEFAULT_SAFE_CODE),0);const auto previousWrites=writes;FPGA_IO_1msIsrService();
+        QVERIFY(writes>previousWrites);QCOMPARE(registers[FPGA_REG_DAC2_VALUE_SHADOW],uint16_t(FPGA_DAC_DEFAULT_SAFE_CODE));
     }
     void successfulReinitializationClearsLatchedFailure(){
         registers[FPGA_REG_DAC_GLOBAL_STATUS]=1u<<2;QVERIFY(FPGA_IO_Init()!=0);
         healthyRegisters();QCOMPARE(FPGA_IO_Init(),0);QCOMPARE(FPGA_IO_Ready(),uint8_t(1));QCOMPARE(FPGA_IO_InitErrors(),uint8_t(0));
     }
+#if FPGA_IO_CH0_SYNC_DIAG
+    void syncDiagnosticTriggersAfterReadingAndCountsSequenceErrors(){
+        QCOMPARE(FPGA_IO_Init(), 0);
+        registers[FPGA_REG_ENC_AUTO_WINDOW_BASE + 3] = 0x000bu;
+        registers[FPGA_REG_ENC_AUTO_WINDOW_BASE + 2] = 0xffffu;
+        registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | 1u;
+        const auto readsBeforeTick = reads;
+        FPGA_IO_1msIsrService();
+        QCOMPARE(ch0Triggers, uint32_t(2));
+        QCOMPARE(snapshotReadsAtTrigger - readsBeforeTick, uint32_t(17));
+        QCOMPARE(FPGA_IO_ENC_Data(0)->sample_seq, uint16_t(0xffffu));
+        registers[FPGA_REG_ENC_AUTO_WINDOW_BASE + 2] = 0u;
+        registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | 2u;
+        FPGA_IO_1msIsrService();
+        FPGA_IO_1msIsrService();
+        registers[FPGA_REG_ENC_AUTO_WINDOW_BASE + 2] = 2u;
+        registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | 3u;
+        FPGA_IO_1msIsrService();
+        QCOMPARE(ch0Triggers, uint32_t(5));
+        QCOMPARE(uint32_t(fpga_ch0_sync_diag.ticks), uint32_t(4));
+        QCOMPARE(uint32_t(fpga_ch0_sync_diag.no_new_sample_ticks), uint32_t(1));
+        QCOMPARE(uint32_t(fpga_ch0_sync_diag.sequence_gap_ticks), uint32_t(1));
+    }
+#endif
+#if FPGA_IO_CH0_SYNC_DIAG && !FPGA_IO_CH0_SYNC_CLOSED_LOOP
+    void syncDiagnosticRejectsNonSafeDacWrites(){
+        QCOMPARE(FPGA_IO_Init(), 0);
+        for (uint8_t axis : {0u, 2u}) {
+            QCOMPARE(FPGA_IO_DAC_Set(axis, 0x1234u), -1);
+            FPGA_IO_DAC_WriteIsr(axis, 0x5678u);
+        }
+        FPGA_IO_1msIsrService();
+        QCOMPARE(registers[FPGA_REG_DAC0_VALUE_SHADOW], uint16_t(FPGA_DAC_DEFAULT_SAFE_CODE));
+        QCOMPARE(registers[FPGA_REG_DAC2_VALUE_SHADOW], uint16_t(FPGA_DAC_DEFAULT_SAFE_CODE));
+    }
+#else
     void dualAxisDacWritesRemainIndependent(){
         QCOMPARE(FPGA_IO_Init(),0);
         QCOMPARE(FPGA_IO_DAC_Set(0,0x1234),0);
@@ -93,6 +155,7 @@ private slots:
         QCOMPARE(registers[FPGA_REG_DAC2_VALUE_SHADOW],uint16_t(0xcdef));
         QCOMPARE(registers[FPGA_REG_DAC1_VALUE_SHADOW],uint16_t(FPGA_DAC_DEFAULT_SAFE_CODE));
     }
+#endif
 };
 QTEST_GUILESS_MAIN(FpgaSafetyTests)
 #include "fpga_safety_tests.moc"

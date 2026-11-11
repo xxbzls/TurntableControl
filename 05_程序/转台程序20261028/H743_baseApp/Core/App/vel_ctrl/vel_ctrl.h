@@ -36,6 +36,9 @@
 #ifndef VEL_CTRL_CH0_PLL_ENABLE
 #define VEL_CTRL_CH0_PLL_ENABLE     0u
 #endif
+#ifndef VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
+#define VEL_CTRL_CH0_TWO_SAMPLE_ENABLE 0u
+#endif
 /* Cascaded projects use 10ms; the direct-position trial explicitly selects
  * 100ms in its target defines. Control still runs every 1ms in both cases. */
 #ifndef VEL_CTRL_CH0_AVERAGE_ENABLE
@@ -47,12 +50,15 @@
 #if VEL_CTRL_CH0_AVERAGE_MS < 1u || VEL_CTRL_CH0_AVERAGE_MS > 255u
 #error VEL_CTRL_CH0_AVERAGE_MS_must_be_between_1_and_255
 #endif
-#if VEL_CTRL_CH0_PLL_ENABLE && VEL_CTRL_CH0_AVERAGE_ENABLE
+#if VEL_CTRL_CH0_PLL_ENABLE + VEL_CTRL_CH0_AVERAGE_ENABLE + VEL_CTRL_CH0_TWO_SAMPLE_ENABLE > 1u
 #error Select_only_one_CH0_speed_estimator
 #endif
 #define VEL_CTRL_AVERAGE_MARKER    (-(float)VEL_CTRL_CH0_AVERAGE_MS) /* D4原alpha字段：负值绝对值为滑动窗口ms */
 #ifndef VEL_CTRL_CH0_PID_CORE
 #define VEL_CTRL_CH0_PID_CORE 0u
+#endif
+#if VEL_CTRL_CH0_TWO_SAMPLE_ENABLE && VEL_CTRL_CH0_PID_CORE
+#error CH0_two_sample_feedback_requires_legacy_PID_integral_path
 #endif
 #ifndef VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE
 #define VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE 0u
