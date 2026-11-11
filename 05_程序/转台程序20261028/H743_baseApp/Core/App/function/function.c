@@ -192,7 +192,7 @@ static void Stream_1msIsr(void)
         PosCtrl_GetStatus(&pc);
         pf[5] = vc.target_ramp;
         pf[6] = vc.vel_dps;
-        pf[7] = (s_vel_mode != 0u) ? vc.out_v : pc.out_v;
+        pf[7] = FPGA_IO_DAC_Voltage(2u, (s_vel_mode != 0u) ? vc.out_v : pc.out_v);
         pf[8] = pc.target;
         pf[9] = (float)FPGA_IO_ENC_Data(2u)->error_count;
     }
@@ -419,7 +419,7 @@ static void Console_Parse(char *cmd)
                       (unsigned long)(HAL_GetTick() / 1000u),
                       s_stream_en, (s_vel_mode != 0u) ? "VEL" : "POS",
                       vc.enabled, vc.target_set, vc.vel_dps,
-                      vc.out_v, vc.watchdog,
+                      FPGA_IO_DAC_Voltage(2u, vc.out_v), vc.watchdog,
                       pc.target, pc.err, pc.in_position,
                       (unsigned long)s_stream_cnt);
         Console_Reply(line);

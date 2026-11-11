@@ -7,7 +7,7 @@
 
 /*=============================================================================
  * 位置闭环：运动规划 -> 位置跟踪修正 -> 速度PID -> 对应轴DAC。
- * CH0默认七段恒jerk S曲线参考；CH2保留梯形/三角形参考。
+ * CH0默认七段恒jerk S曲线参考；CH2由POS_CTRL_CH2_SCURVE_CASCADE_ENABLE选择。
  * 对象：CH0方位轴/CH2横滚轴，各自独立规划、jerk、微步和到位统计。
  * 两轴均为25位编码器，单圈[0,360)最短路径；1ms更新规划位置/规划速度。
  * 无Axis后缀接口固定操作CH2。
@@ -26,7 +26,8 @@
  * 微小末端指令已反向而I仍保留行程方向时，提前沿用原0.02V/s有界退回；
  * 不等到误差退出内带并判定停滞后才开始，不增加速率，不翻转积分符号。
  * 候选关闭时保留旧HOLD冻结方式及HOLD_WARMUP_MS对照开关。
- * CH2保留微步逻辑；POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
+ * CH2启用S曲线串级控制时全程使用速度内环；关闭时保留原末端微步。
+ * POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
  * CH0末端制动候选由POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE选择：仅参考结束、
  * 误差<=原末端恢复带0.01°，实际/给定速度均<=原低速门限0.1°/s时，
  * 已有位置反馈要求的更强制动可绕过第二次jerk整形；主参考仍为S曲线。
@@ -37,6 +38,9 @@
 /* ---- 可配置常量 ---- */
 #ifndef POS_CTRL_CH0_SCURVE
 #define POS_CTRL_CH0_SCURVE        1u /* 0=CH0回退原梯形参考；CH2不受影响 */
+#endif
+#ifndef POS_CTRL_CH2_SCURVE_CASCADE_ENABLE
+#define POS_CTRL_CH2_SCURVE_CASCADE_ENABLE 0u /* 1: S-curve and cascaded position holding. */
 #endif
 #define POS_CTRL_ENC_BITS          25u        /* CH0/CH2 EnDat 25位 */
 #define POS_CTRL_ENC_MODULO        (1u << POS_CTRL_ENC_BITS)
@@ -140,7 +144,7 @@ typedef struct {
     uint8_t profile_busy;           /* 1=规划运动未结束；0不等同于实际到位 */
     float ref_acc;                 /* 规划加速度，直驱D5采样使用 */
     uint8_t direct_fault;           /* 直驱试验保护触发，显式重新使能清除 */
-    uint8_t terminal_brake_enabled; /* CH0串级末端反馈制动候选编译开关 */
+    uint8_t terminal_brake_enabled; /* 串级末端反馈制动启用标志 */
     uint8_t terminal_brake_active;  /* 本拍选择的制动指令；下一拍速度PID使用 */
 } PosCtrl_Status_t;
 

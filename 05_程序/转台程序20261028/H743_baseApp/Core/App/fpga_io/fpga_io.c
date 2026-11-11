@@ -438,6 +438,18 @@ int FPGA_IO_Init(void)
  * 1ms周期服务（非阻塞）
  *============================================================================*/
 
+static uint32_t fpga_io_enc_position_count(uint8_t ch, uint32_t raw, uint16_t status)
+{
+    if ((FPGA_IO_CH2_ZERO_COUNT != 0u || FPGA_IO_CH2_REVERSE_COORDINATE) &&
+        ch == 2u && (status & 0x0003u) == 0x0003u) {
+        const uint32_t relative = FPGA_IO_CH2_REVERSE_COORDINATE ?
+                                  FPGA_IO_CH2_ZERO_COUNT - raw :
+                                  raw - FPGA_IO_CH2_ZERO_COUNT;
+        return relative & ((1u << 25) - 1u);
+    }
+    return raw;
+}
+
 /* 简化对照版本：读取三路编码器的单圈位置及采集正确性相关信息。
  * 每路读取的数据含义如下：
  *   - status（base+2）：编码器通道状态；bit0/bit1用于判断在线，bit3表示
@@ -484,8 +496,9 @@ static void fpga_io_enc_snapshot_service_simple(void)
         cache->online = ((status & 0x0003u) == 0x0003u) ? 1u : 0u;
         /* bit3=1表示最近一帧位置有效，序号变化表示确实是新样本。 */
         if ((status & (1u << 3)) != 0u && seq != cache->sample_seq) {
-            cache->position = (uint32_t)FPGA_FMC_READ(base) |
-                              ((uint32_t)FPGA_FMC_READ((uint16_t)(base + 1u)) << 16);
+            const uint32_t raw = (uint32_t)FPGA_FMC_READ(base) |
+                                 ((uint32_t)FPGA_FMC_READ((uint16_t)(base + 1u)) << 16);
+            cache->position = fpga_io_enc_position_count(ch, raw, status);
             cache->sample_seq = seq;
             cache->new_sample = 1u;
         }
@@ -555,7 +568,7 @@ static void fpga_io_enc_auto_window_service(void)
         for (ch = 0u; ch < FPGA_IO_ENC_CH_COUNT; ch++) {
             FPGA_IO_Enc_t *cache = &enc_cache[ch];
 
-            cache->position    = pos[ch];
+            cache->position    = fpga_io_enc_position_count(ch, pos[ch], stu[ch]);
             cache->sample_seq  = squ[ch];
             cache->status      = stu[ch];
             cache->error_count = ecu[ch];

@@ -57,6 +57,12 @@
 #ifndef VEL_CTRL_CH0_PID_CORE
 #define VEL_CTRL_CH0_PID_CORE 0u
 #endif
+#ifndef VEL_CTRL_CH0_D_FILTER_MS
+#define VEL_CTRL_CH0_D_FILTER_MS 0u /* 0: bypass; otherwise first-order D time constant in ms. */
+#endif
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u && VEL_CTRL_CH0_PID_CORE
+#error CH0_D_filter_requires_the_legacy_PID_path
+#endif
 #if VEL_CTRL_CH0_TWO_SAMPLE_ENABLE && VEL_CTRL_CH0_PID_CORE
 #error CH0_two_sample_feedback_requires_legacy_PID_integral_path
 #endif

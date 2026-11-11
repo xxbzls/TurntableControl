@@ -44,9 +44,26 @@
 
 #define FPGA_IO_CH0_SYNC_DIAG_ONLY (FPGA_IO_CH0_SYNC_DIAG && !FPGA_IO_CH0_SYNC_CLOSED_LOOP)
 
+/* Raw 25-bit CH2 count at mechanical zero. Other targets use encoder zero by default. */
+#ifndef FPGA_IO_CH2_ZERO_COUNT
+#define FPGA_IO_CH2_ZERO_COUNT 0u
+#endif
+#if FPGA_IO_CH2_ZERO_COUNT >= (1u << 25)
+#error FPGA_IO_CH2_ZERO_COUNT must fit the 25-bit CH2 single-turn counter
+#endif
+#ifndef FPGA_IO_CH2_REVERSE_COORDINATE
+#define FPGA_IO_CH2_REVERSE_COORDINATE 0u
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Pair the encoder coordinate change with the actuator coordinate change. */
+static inline float FPGA_IO_DAC_Voltage(uint8_t ch, float control_voltage)
+{
+    return (ch == 2u && FPGA_IO_CH2_REVERSE_COORDINATE) ? -control_voltage : control_voltage;
+}
 
 #if FPGA_IO_CH0_SYNC_DIAG
 typedef struct {
@@ -74,7 +91,7 @@ extern volatile FPGA_IO_Ch0SyncDiag_t fpga_ch0_sync_diag;
  * 新数据唯一判据：sample_seq变化；status为FPGA STATUS寄存器原值
  * （bit0/bit1历史有效标志，bit3最近一帧有效，bit4 CRC错，bit9配置错…）。 */
 typedef struct {
-    uint32_t position;      /* 正式位置值（BiSS-C低24位 / EnDat低25位有效） */
+    uint32_t position;      /* 单圈位置计数（CH2按工程设置扣除机械零位） */
     uint32_t multiturn;     /* 多圈值（当前FPGA单圈模式下恒为0） */
     uint16_t sample_seq;    /* 有效帧序号，每帧+1回绕 */
     uint16_t status;        /* STATUS寄存器原值 */

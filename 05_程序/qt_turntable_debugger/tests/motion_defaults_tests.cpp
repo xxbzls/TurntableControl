@@ -184,10 +184,48 @@ private slots:
         // Continuous integration of J=10 for 1ms: v=J*t^2/2, x=J*t^3/6.
         QVERIFY(std::abs(p.ref_vel-0.000005f)<1.e-10f);
         QVERIFY(std::abs(p.ref_pos-1.6666667e-9f)<1.e-13f);
-        // Preserve the already tested CH2 trapezoidal reference.
         setAngle(0);PosCtrl_SetTargetPos(10);VelCtrl_Enable(1);tick();tick();PosCtrl_1msIsr(1);
+#if POS_CTRL_CH2_SCURVE_CASCADE_ENABLE
+        QVERIFY(std::abs(positionStatus().ref_vel-.000005f)<1.e-10f);
+#else
         QVERIFY(std::abs(positionStatus().ref_vel-.01f)<1.e-7f);
+#endif
     }
+#if POS_CTRL_CH2_SCURVE_CASCADE_ENABLE
+    void ch2PositionCommandUsesScurveAndRetainsHoldingOutput(){
+        std::array<tt::AxisCommand,3> commands{};
+        commands[2].opcode=0x64;
+        receiveControl(axesControlFrame(commands));axesFunctionCycle();axesFunctionCycle();
+        QCOMPARE(axisStatus(2).enabled,uint8_t(1));
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+        commands[2]={0x61,1,1};
+        receiveControl(axesControlFrame(commands));axesFunctionCycle();
+        QCOMPARE(Binary_VelocityMode(2),uint8_t(0));
+        QVERIFY(std::abs(positionStatus().ref_vel-.000005f)<1.e-10f);
+
+        bool finished=false;
+        for(int i=0;i<5000;++i){
+            const auto p=positionStatus();
+            QVERIFY(p.ref_vel>=0.f && p.ref_vel<=1.f+1.e-6f);
+            setAngle(p.ref_pos);axesFunctionCycle();
+            if(!p.profile_busy){finished=true;break;}
+        }
+        QVERIFY(finished);
+        setAngle(1);
+        for(int i=0;i<250;++i)axesFunctionCycle();
+        QCOMPARE(positionStatus().in_position,uint8_t(1));
+        QCOMPARE(positionStatus().zone,uint8_t(0));
+        QCOMPARE(positionStatus().terminal_brake_enabled,uint8_t(1));
+
+        VelCtrl_SeedIntegratorAxis(2,.12f);
+        const auto writes=dacWrites[2];
+        for(int i=0;i<100;++i)axesFunctionCycle();
+        QCOMPARE(dacWrites[2]-writes,100u); // The velocity loop remains the DAC writer at arrival.
+        QVERIFY(std::abs(axisStatus(2).out_v-.12f)<.001f);
+        QVERIFY(FPGA_IO_CH2_REVERSE_COORDINATE ? dacCodes[2]<32767u : dacCodes[2]>32767u);
+        QCOMPARE(axisStatus(0).out_v,0.f);
+    }
+#endif
     void ch0PositionReferenceDynamics_data(){
         QTest::addColumn<float>("initial");QTest::addColumn<float>("target");
         QTest::addColumn<float>("vmax");QTest::addColumn<float>("acc");
@@ -513,22 +551,65 @@ private slots:
             previous=requested;
         }
     }
-    void fastTargetDiagnosticsLeavePidAndDacUnchanged(){
+    void fastTargetDiagnosticsTrackPidAndDac(){
         VelCtrl_SetShapeAxis(0,1);VelCtrl_SetShapeAxis(2,0);
         for(uint8_t axis:{uint8_t(0),uint8_t(2)}){
             VelCtrl_SetPidAxis(axis,.4f,.66f,.0001f);VelCtrl_SetAccelerationAxis(axis,100000);
             VelCtrl_EnableAxis(axis,1);
         }
         tickBoth();tickBoth();
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+        float expectedFilteredD = 0.0f;
+        float previousCommand = 0.0f;
+#endif
         for(float requested:{.1f,.2f,.2f,-.1f,0.f,.15f}){
             // A linear rate command reaches the same PID input in one cycle.
             VelCtrl_SetTargetFastAxis(0,requested);VelCtrl_SetTargetAxis(2,requested);tickBoth();
             VelCtrl_Diagnostics_t a,b;VelCtrl_GetDiagnosticsAxis(0,&a);VelCtrl_GetDiagnosticsAxis(2,&b);
             QCOMPARE(a.command_used,b.command_used);QCOMPARE(a.p_term,b.p_term);
-            QCOMPARE(a.i_candidate,b.i_candidate);QCOMPARE(a.d_term,b.d_term);QCOMPARE(a.unclamped,b.unclamped);
-            QCOMPARE(axisStatus(0).out_v,axisStatus(2).out_v);QCOMPARE(dacCodes[0],dacCodes[2]);
+            QCOMPARE(a.i_candidate,b.i_candidate);
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+            const float rawD = .0001f * (requested - previousCommand) * 1000.0f;
+            previousCommand = requested;
+            expectedFilteredD += (rawD - expectedFilteredD) / (1.0f + VEL_CTRL_CH0_D_FILTER_MS);
+            QCOMPARE(b.d_term,rawD);
+            QVERIFY(std::abs(a.d_term - expectedFilteredD) < 1.e-7f);
+            QCOMPARE(a.unclamped,a.p_term + a.i_candidate + a.d_term);
+            QCOMPARE(axisStatus(0).out_v,a.unclamped);
+            QCOMPARE(dacCodes[0],uint16_t((a.unclamped + 5.0f) * 6553.5f));
+#else
+            QCOMPARE(a.d_term,b.d_term);QCOMPARE(a.unclamped,b.unclamped);
+            QCOMPARE(axisStatus(0).out_v,axisStatus(2).out_v);
+            const float ch2Voltage = FPGA_IO_CH2_REVERSE_COORDINATE ? -b.unclamped : b.unclamped;
+            QCOMPARE(dacCodes[2],uint16_t((ch2Voltage + 5.0f) * 6553.5f));
+#endif
         }
     }
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+    void ch0DerivativeFilterResetsAndRespectsZeroGain(){
+        QCOMPARE(VelCtrl_SetPidAxis(0,.35f,0.f,.00008f),0);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);
+        tickAxis(0);tickAxis(0);
+        VelCtrl_SetTargetFastAxis(0,.2f);tickAxis(0);
+        VelCtrl_Diagnostics_t d;
+        VelCtrl_GetDiagnosticsAxis(0,&d);
+        QVERIFY(d.d_term > 0.0f);
+
+        QCOMPARE(VelCtrl_SetPidAxis(0,.35f,0.f,0.f),0);
+        tickAxis(0);VelCtrl_GetDiagnosticsAxis(0,&d);
+        QCOMPARE(d.d_term,0.f);
+
+        QCOMPARE(VelCtrl_EnableAxis(0,0),0);
+        QCOMPARE(VelCtrl_SetPidAxis(0,.35f,0.f,.00008f),0);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);
+        tickAxis(0);
+        VelCtrl_SetTargetFastAxis(0,.1f);tickAxis(0);
+        VelCtrl_GetDiagnosticsAxis(0,&d);
+        QCOMPARE(axisStatus(0).enabled,uint8_t(1));
+        QCOMPARE(d.command_used,.1f);
+        QCOMPARE(d.d_term,0.f);
+    }
+#endif
     void explicitRateAfterFastTargetKeepsHighPrecisionAcceleration(){
         VelCtrl_SetShapeAxis(0,1);QCOMPARE(VelCtrl_SetJerkAxis(0,.001f),0);
         VelCtrl_EnableAxis(0,1);tickAxis(0);tickAxis(0);
@@ -736,6 +817,9 @@ private slots:
     void reversalStopsBeforeChangingDirection(){
         QFETCH(int,direction);startConstant(direction,1);CommandTrace trace;
         for(int i=0;i<1000;++i)trace.append(positionTick());
+        // With the remaining-distance brake, a correction away from the old
+        // goal is suppressed. Reverse the actual goal before requesting it.
+        if(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE) PosCtrl_SetTargetPos(direction>0?270.f:90.f);
         bool sawZero=false,sawNegative=false;
         for(int i=0;i<2000;++i){forceRequest(-direction);const float v=positionTick();trace.append(v);
             if(v==0.f)sawZero=true;
@@ -791,11 +875,19 @@ private slots:
             angle+=status().target_ramp*.001;setAngle(angle);
             const float v=positionTick();trace.append(v);const auto p=positionStatus();
             QVERIFY(std::abs(v)<=10.f+1.e-6f);QVERIFY(std::abs(p.err)<=initialError+5.f);
-            if(p.zone==1){handedOver=true;QCOMPARE(v,0.f);QCOMPARE(trace.v[trace.v.size()-2],0.f);QCOMPARE(trace.v[trace.v.size()-3],0.f);break;}
+            if(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE ? p.in_position != 0u : p.zone == 1u){
+                handedOver=true;
+                if(!POS_CTRL_CH2_SCURVE_CASCADE_ENABLE){
+                    QCOMPARE(v,0.f);QCOMPARE(trace.v[trace.v.size()-2],0.f);QCOMPARE(trace.v[trace.v.size()-3],0.f);
+                }
+                break;
+            }
         }
-        QVERIFY2(trace.bounded(10,10,10),"Travel and microstep handover must preserve command jerk");
-        QVERIFY2(handedOver,"Ideal command-following plant must converge into the microstep zone");
-        QVERIFY(std::abs(positionStatus().err)<=POS_CTRL_MICRO_ENTER);
+        if(!POS_CTRL_CH2_SCURVE_CASCADE_ENABLE)
+            QVERIFY2(trace.bounded(10,10,10),"Travel and microstep handover must preserve command jerk");
+        QVERIFY2(handedOver,"Ideal command-following plant must reach the terminal condition");
+        QVERIFY(std::abs(positionStatus().err)<=(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE ?
+            POS_CTRL_SETTLE_TOL : POS_CTRL_MICRO_ENTER));
     }
     void movingTargetReversalAndSpeedReductionConverge(){
         PosCtrl_SetTargetPos(30);VelCtrl_Enable(1);tick();tick();
@@ -805,10 +897,14 @@ private slots:
             angle+=status().target_ramp*.001;setAngle(angle);
             const float v=positionTick();trace.append(v);const auto p=positionStatus();
             QVERIFY(std::abs(v)<=10.f+1.e-6f);QVERIFY(std::abs(p.err)<35.f);
-            if(i>1000&&p.zone==1){handedOver=true;break;}
+            if(i>1000&&(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE ? p.in_position != 0u : p.zone == 1u)){
+                handedOver=true;break;
+            }
         }
-        QVERIFY(trace.bounded(10,10,10));QVERIFY(handedOver);
-        QVERIFY(std::abs(positionStatus().err)<=POS_CTRL_MICRO_ENTER);
+        if(!POS_CTRL_CH2_SCURVE_CASCADE_ENABLE) QVERIFY(trace.bounded(10,10,10));
+        QVERIFY(handedOver);
+        QVERIFY(std::abs(positionStatus().err)<=(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE ?
+            POS_CTRL_SETTLE_TOL : POS_CTRL_MICRO_ENTER));
     }
     void binaryEnablePendingRejectsMotionWithoutReplay(){
         receiveControl(controlFrame(0x62));functionCycle();
@@ -865,11 +961,14 @@ private slots:
         bool terminal=false;
         for(int i=0;i<30000;++i){
             angle+=status().target_ramp*.001;setAngle(angle);functionCycle();
-            if(positionStatus().zone==1){terminal=true;break;}
+            const auto p=positionStatus();
+            if(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE ? p.in_position != 0u : p.zone == 1u){
+                terminal=true;break;
+            }
         }
         QVERIFY(terminal);
-        // Complete the final encoder correction performed by the microstep
-        // actuator, then let the real measurement filter and settle timer run.
+        // Fix the simulated encoder at the target and let the measurement
+        // filter and settle timer finish before sending the next command.
         setAngle(1);for(int i=0;i<120;++i)functionCycle();
         QCOMPARE(positionStatus().profile_busy,uint8_t(0));
         QCOMPARE(positionStatus().in_position,uint8_t(1));QCOMPARE(status().target_ramp,0.f);
@@ -914,7 +1013,8 @@ private slots:
         QVERIFY(std::abs(a.target_ramp-1.01f)<.00001f);QVERIFY(std::abs(b.target_ramp+2.02f)<.00001f);
         QVERIFY(std::abs(a.out_v-.25f*a.target_ramp)<.000001f);
         QVERIFY(std::abs(b.out_v-.1f*b.target_ramp)<.000001f);
-        QVERIFY(dacCodes[0]>32767u);QVERIFY(dacCodes[2]<32767u);
+        QVERIFY(dacCodes[0]>32767u);
+        QVERIFY(FPGA_IO_CH2_REVERSE_COORDINATE ? dacCodes[2]>32767u : dacCodes[2]<32767u);
         const auto code2=dacCodes[2];const auto writes2=dacWrites[2];
         QCOMPARE(VelCtrl_EnableAxis(0,0),0);tickAxis(0);
         QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(dacCodes[0],uint16_t(32767));
@@ -936,7 +1036,8 @@ private slots:
         QVERIFY(std::abs(status().out_v-.040f)<.000001f);tickAxis(2);QVERIFY(std::abs(status().out_v-.042f)<.000001f);
         const auto writes0=dacWrites[0];VelCtrl_SetOutputHoldAxis(0,1);tickBoth();
         QCOMPARE(axisStatus(0).out_v,0.f);QCOMPARE(axisStatus(0).target_ramp,0.f);QCOMPARE(dacWrites[0],writes0);
-        QVERIFY(std::abs(status().out_v-.044f)<.000001f);QVERIFY(dacCodes[2]>32767u);
+        QVERIFY(std::abs(status().out_v-.044f)<.000001f);
+        QVERIFY(FPGA_IO_CH2_REVERSE_COORDINATE ? dacCodes[2]<32767u : dacCodes[2]>32767u);
         VelCtrl_SetOutputHoldAxis(0,0);tickBoth();
         QVERIFY(std::abs(axisStatus(0).out_v-.003f)<.000001f);QVERIFY(std::abs(status().out_v-.046f)<.000001f);
     }
@@ -1142,7 +1243,8 @@ private slots:
         PosCtrl_1msIsrAxis(2,0);VelCtrl_SetTarget(-1);
         for(int i=0;i<20;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);}
         QCOMPARE(axisStatus(0).target_ramp,0.f);QVERIFY(status().target_ramp<0.f);
-        QVERIFY(dacCodes[2]<32767u);QCOMPARE(axisPositionStatus(0).zone,uint8_t(2));
+        QVERIFY(FPGA_IO_CH2_REVERSE_COORDINATE ? dacCodes[2]>32767u : dacCodes[2]<32767u);
+        QCOMPARE(axisPositionStatus(0).zone,uint8_t(2));
     }
     void legacyInitializationAndSettersKeepCh0State(){
         PosCtrl_SetTargetPosAxis(0,45);PosCtrl_SetVMaxAxis(0,2);PosCtrl_SetAccAxis(0,3);
@@ -1162,7 +1264,8 @@ private slots:
         a[0].opcode=a[2].opcode=0x69;a[0].p1=10;a[0].p2=10;a[2].p1=-5;a[2].p2=20;
         receiveControl(axesControlFrame(a));for(int i=0;i<30;++i)axesFunctionCycle();
         QCOMPARE(axisStatus(0).target_set,10.f);QCOMPARE(status().target_set,-5.f);
-        QVERIFY(axisStatus(0).target_ramp>0);QVERIFY(status().target_ramp<0);QVERIFY(dacCodes[0]>32767u);QVERIFY(dacCodes[2]<32767u);
+        QVERIFY(axisStatus(0).target_ramp>0);QVERIFY(status().target_ramp<0);QVERIFY(dacCodes[0]>32767u);
+        QVERIFY(FPGA_IO_CH2_REVERSE_COORDINATE ? dacCodes[2]>32767u : dacCodes[2]<32767u);
         a={};a[0].opcode=0x62;const auto stop=axesControlFrame(a);
         a={};a[2].opcode=0x69;a[2].p1=-7;a[2].p2=20;
         receiveControl(stop+axesControlFrame(a));axesFunctionCycle();

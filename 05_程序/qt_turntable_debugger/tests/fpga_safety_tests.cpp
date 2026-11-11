@@ -106,6 +106,34 @@ private slots:
         registers[FPGA_REG_DAC_GLOBAL_STATUS]=1u<<2;QVERIFY(FPGA_IO_Init()!=0);
         healthyRegisters();QCOMPARE(FPGA_IO_Init(),0);QCOMPARE(FPGA_IO_Ready(),uint8_t(1));QCOMPARE(FPGA_IO_InitErrors(),uint8_t(0));
     }
+#if FPGA_IO_CH2_ZERO_COUNT > 0u || FPGA_IO_CH2_REVERSE_COORDINATE
+    void ch2MechanicalZeroWrapsAndPreservesCh0(){
+        QCOMPARE(FPGA_IO_Init(), 0);
+        const auto publish = [](uint16_t seq, uint32_t ch2Raw, uint16_t ch2Status) {
+            const int base = FPGA_REG_ENC_AUTO_WINDOW_BASE;
+            registers[base] = 1234u;
+            registers[base + 2] = seq;
+            registers[base + 3] = 0x000bu;
+            registers[base + 10] = uint16_t(ch2Raw);
+            registers[base + 11] = uint16_t(ch2Raw >> 16);
+            registers[base + 12] = seq;
+            registers[base + 13] = ch2Status;
+            registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | seq;
+            FPGA_IO_1msIsrService();
+        };
+        publish(1u, 0u, 0u);
+        QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(0));
+        publish(2u, FPGA_IO_CH2_ZERO_COUNT, 0x000bu);
+        QCOMPARE(FPGA_IO_ENC_Position(0), uint32_t(1234));
+        QCOMPARE(FPGA_IO_ENC_Data(2)->position, uint32_t(0));
+        constexpr uint32_t mask = (1u << 25) - 1u;
+        constexpr uint32_t step = FPGA_IO_CH2_REVERSE_COORDINATE ? mask : 1u;
+        publish(3u, (FPGA_IO_CH2_ZERO_COUNT + step) & mask, 0x000bu);
+        QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(1));
+        publish(4u, (FPGA_IO_CH2_ZERO_COUNT - step) & mask, 0x000bu);
+        QCOMPARE(FPGA_IO_ENC_Position(2), mask);
+    }
+#endif
 #if FPGA_IO_CH0_SYNC_DIAG
     void syncDiagnosticTriggersAfterReadingAndCountsSequenceErrors(){
         QCOMPARE(FPGA_IO_Init(), 0);

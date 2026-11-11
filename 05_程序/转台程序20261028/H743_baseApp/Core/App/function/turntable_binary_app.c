@@ -154,7 +154,9 @@ static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
         (!enc->online||(enc->status&((1u<<4)|(1u<<9)))?32:0)|(d.bias_recovery?64:0));
     r->value[0]=d.command_used;r->value[1]=d.raw_velocity;r->value[2]=vc[a].vel_dps;
     r->value[3]=d.p_term;r->value[4]=d.i_candidate;r->value[5]=d.d_term;r->value[6]=d.unclamped;
-    r->value[7]=vc[a].out_v;r->value[8]=d.command_acceleration;r->value[9]=vc[a].target_set;
+    /* PID terms use the control coordinate; the final command is the DAC voltage. */
+    r->value[7]=FPGA_IO_DAC_Voltage((uint8_t)a,vc[a].out_v);
+    r->value[8]=d.command_acceleration;r->value[9]=vc[a].target_set;
     if(PosCtrl_DirectAxis((uint8_t)a)&&!axis_state[a].velocity_mode) {
         PosDirect_State direct;PosCtrl_Status_t pos;
         PosCtrl_GetDirectDiagnosticsAxis((uint8_t)a,&direct);PosCtrl_GetStatusAxis((uint8_t)a,&pos);
@@ -163,7 +165,7 @@ static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
         r->value[0]=pos.ref_vel;r->value[3]=direct.p;r->value[4]=direct.integral;
         r->value[5]=direct.d;r->value[6]=direct.unclamped;r->value[7]=pos.out_v;
         r->value[8]=pos.ref_acc;r->value[9]=pos.ref_pos;
-    } else if(a==0u && !axis_state[a].velocity_mode) {
+    } else if((a==0u || POS_CTRL_CH2_SCURVE_CASCADE_ENABLE) && !axis_state[a].velocity_mode) {
         PosCtrl_Status_t pos;PosCtrl_GetStatusAxis((uint8_t)a,&pos);
         /* bit7=0: bit9 identifies this compiled candidate; bit8 marks the
          * command actually consumed, not the position writer's next request.
@@ -306,10 +308,11 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
      * with a residual position error. Nonzero speed still requires settled position.
      * This changes no enable line and does not bypass the busy-profile rejection. */
     if(axis_state[a].velocity_mode!=(op==0x69?1u:0u)&&!axis_stopped(a,vc,pc,axis_state[a].velocity_mode)){
-        /* CH0 keeps a small correction command while holding position. Permit an
+        /* A cascaded axis keeps a small correction command while holding. Permit an
          * explicit zero-rate handover only when both actual and commanded speed
-         * are within the existing stopped-speed bound. CH2 keeps its old gate. */
-        const float quiet_command_limit=(a==0u&&!POS_CTRL_CH0_MICRO_ENABLE)?STOP_SPEED_DPS:COMMAND_ZERO_DPS;
+         * are within the existing stopped-speed bound. */
+        const int cascade_holds = a==0u ? !POS_CTRL_CH0_MICRO_ENABLE : POS_CTRL_CH2_SCURVE_CASCADE_ENABLE;
+        const float quiet_command_limit=cascade_holds?STOP_SPEED_DPS:COMMAND_ZERO_DPS;
         const int quiet_zero=op==0x69&&p1==0.f&&!pc->profile_busy&&
             fabsf(vc->vel_dps)<=STOP_SPEED_DPS&&fabsf(vc->target_ramp)<=quiet_command_limit;
         if(!quiet_zero)return 9u;
@@ -416,7 +419,8 @@ static void after_control(int legacy_debug){
         displacement[a]-=history[a][history_index];history[a][history_index]=delta;displacement[a]+=delta;
         feedback.position[a]=(uint32_t)(((uint64_t)enc->position*36000000ull+(1ull<<(bits[a]-1u)))>>bits[a]);
         feedback.mean_velocity[a]=scale((float)((double)displacement[a]*360000.0/(double)modulo/(double)history_count));
-        feedback.auxiliary[a]=controlled(a)?scale(axis_state[a].velocity_mode?vc[a].out_v:pc[a].out_v):0;
+        feedback.auxiliary[a]=controlled(a)?
+            scale(FPGA_IO_DAC_Voltage((uint8_t)a,axis_state[a].velocity_mode?vc[a].out_v:pc[a].out_v)):0;
         feedback.status[a]=controlled(a)?axis_state[a].motion_mode:9u;
         if(fabsf(controlled(a)?vc[a].vel_dps:instantaneous[a])>.1f)feedback.status[a]|=16;
         if(controlled(a)){
@@ -458,7 +462,8 @@ static void after_control(int legacy_debug){
         TT_Debug d;const FPGA_IO_Enc_t *enc;AxisState *s;uint8_t axis=legacy_debug?2u:next_debug_axis;memset(&d,0,sizeof(d));enc=FPGA_IO_ENC_Data(axis);s=&axis_state[axis];
         d.tick=now;d.sequence=s->debug_sequence++;
         for(a=0;a<3;++a){d.raw_position[a]=FPGA_IO_ENC_Position((uint8_t)a);d.velocity[a]=controlled(a)?vc[a].vel_dps:instantaneous[a];}
-        d.target=pc[axis].target;d.command=vc[axis].target_ramp;d.reference_position=pc[axis].ref_pos;d.reference_velocity=pc[axis].ref_vel;d.output=s->velocity_mode?vc[axis].out_v:pc[axis].out_v;
+        d.target=pc[axis].target;d.command=vc[axis].target_ramp;d.reference_position=pc[axis].ref_pos;d.reference_velocity=pc[axis].ref_vel;
+        d.output=FPGA_IO_DAC_Voltage(axis,s->velocity_mode?vc[axis].out_v:pc[axis].out_v);
         d.vmax=pc[axis].vmax;d.acc=pc[axis].acc;d.dec=pc[axis].dec;d.jerk=pc[axis].jerk;
         d.zone=pc[axis].zone;d.busy=pc[axis].profile_busy;d.in_position=pc[axis].in_position;d.watchdog=vc[axis].watchdog;d.enabled=vc[axis].enabled;
         d.encoder_status=enc->status;d.encoder_errors=enc->error_count;d.sample_sequence=enc->sample_seq;d.last_error=FPGA_IO_Ready()?s->last_error:8u;d.rejected_low_byte=(uint8_t)s->rejected;

@@ -79,7 +79,7 @@ static inline int PosRecovery_Progressed(double anchor_error, double error,
            fabs(anchor_error) - fabs(error) >= minimum_progress;
 }
 
-/* Called ONLY for CH0 cascaded control after the reference has finished and
+/* Called for cascaded control after the reference has finished and
  * inside the existing small-error/low-speed terminal envelope.
  * Preserve the governed command unless the existing position feedback requests
  * MORE braking against the measured motion. Never bypass the governor to

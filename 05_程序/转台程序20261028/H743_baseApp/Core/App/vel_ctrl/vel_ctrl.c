@@ -32,6 +32,10 @@ typedef struct {
     uint8_t terminal_brake_command;
     VelCtrl_Diagnostics_t diag;
     float i, err_last, out_v;
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+    float filtered_error_rate;
+    uint8_t derivative_ready;
+#endif
     TT_PIDMemory pid_memory;
     uint8_t enabled, en_pending, watchdog;
     float i_limit;
@@ -104,6 +108,15 @@ static uint16_t vel_volt_to_code(float v)
     return (uint16_t)c;
 }
 
+static void vel_reset_derivative(VelCtrl_State_t *s)
+{
+    s->err_last = 0.0f;
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+    s->filtered_error_rate = 0.0f;
+    s->derivative_ready = 0u;
+#endif
+}
+
 /* 停机：对应轴使能拉低并清控制状态；DAC归零沿用后续ISR输出路径。 */
 static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
 {
@@ -115,7 +128,7 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     s->integral_deadband = 0.0f;
     s->terminal_release_request = 0u;
     s->bias_recovery_direction = 0;
-    s->err_last = 0.0f;
+    vel_reset_derivative(s);
     TT_PIDReset(&s->pid_memory);
     s->target_ramp = 0.0f;
     s->fast_target = 0u;
@@ -386,7 +399,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         s->ramp_velocity=s->ramp_acceleration=0;
         s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=s->diag.command_used=0;
         s->i = 0.0f;
-        s->err_last = 0.0f;
+        vel_reset_derivative(s);
         TT_PIDReset(&s->pid_memory);
         s->out_v = 0.0f;
         TT_IntegralFeedbackReset(&s->integral_feedback);
@@ -436,6 +449,18 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             float err = s->target_ramp - s->vel_filt;
             float p = s->kp * err;
             float d = s->kd * (err - s->err_last) * 1000.0f;
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+            if (axis == 0u) {
+                /* Backward-Euler low pass on the error derivative at the 1 ms control tick. */
+                const float weight = 1.0f / (1.0f + (float)VEL_CTRL_CH0_D_FILTER_MS);
+                if (s->derivative_ready != 0u) {
+                    const float error_rate = (err - s->err_last) * 1000.0f;
+                    s->filtered_error_rate += weight * (error_rate - s->filtered_error_rate);
+                }
+                s->derivative_ready = 1u;
+                d = s->kd * s->filtered_error_rate;
+            }
+#endif
             const float i_command = (axis == 0u && s->fast_target &&
                 s->target_ramp * s->i > 0.0f) ?
                 TT_IntegralCommand(s->target_ramp, s->integral_deadband) : s->target_ramp;
@@ -537,12 +562,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         s->diag.p_term=s->diag.i_candidate=s->diag.d_term=s->diag.unclamped=s->diag.command_acceleration=s->diag.command_used=0;
         s->i = 0.0f;
         TT_IntegralFeedbackReset(&s->integral_feedback);
-        s->err_last = 0.0f;
+        vel_reset_derivative(s);
         TT_PIDReset(&s->pid_memory);
     }
 
     s->out_v = (s->enabled != 0u) ? u : 0.0f;
-    FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(s->out_v));
+    FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(FPGA_IO_DAC_Voltage(axis, s->out_v)));
 }
 
 void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold)
@@ -598,7 +623,8 @@ void VelCtrl_SeedIntegratorAxis(uint8_t axis,float volts)
     VelCtrl_State_t * const s=vel_state(axis);
     if(s!=0&&isfinite(volts)) {
         s->i=fminf(s->i_limit,fmaxf(-s->i_limit,volts));
-        s->err_last=0.0f;TT_PIDReset(&s->pid_memory);
+        vel_reset_derivative(s);
+        TT_PIDReset(&s->pid_memory);
         TT_IntegralFeedbackReset(&s->integral_feedback);
     }
 }
@@ -643,7 +669,7 @@ void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
 void VelCtrl_MarkTerminalBrakeAxis(uint8_t axis,uint8_t active)
 {
     VelCtrl_State_t * const s=vel_state(axis);
-    if (s!=0) s->terminal_brake_command=(axis==0u && s->fast_target && active)?1u:0u;
+    if (s!=0) s->terminal_brake_command=(s->fast_target && active)?1u:0u;
 }
 
 int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2)
@@ -668,7 +694,7 @@ void VelCtrl_ResetIntegratorAxis(uint8_t axis)
     s->integrator_hold = 0u;
     s->integral_deadband = 0.0f;
     s->terminal_release_request = 0u;
-    s->err_last = 0.0f;
+    vel_reset_derivative(s);
     TT_PIDReset(&s->pid_memory);
 }
 
