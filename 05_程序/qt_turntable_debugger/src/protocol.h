@@ -114,8 +114,10 @@ QByteArray buildMotionParameter(int axis,int parameter,double value,QString *err
 QByteArray buildDebugSwitch(bool enabled,int rate);
 QByteArray buildParameterQuery(int axis);
 QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expectedRevision=0);
-QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=1);
+enum CaptureMode { CaptureManual, CaptureRateSettled, CaptureCh0Hold };
+QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=CaptureRateSettled);
 QString statusText(quint8 status);
+QString rejectionCodeText(quint8 code);
 double wrap180(double angle);
 // 仅用于离线演示和测试；不打开串口、不触发硬件。
 QByteArray demoFeedback(Profile profile, const Telemetry &sample);

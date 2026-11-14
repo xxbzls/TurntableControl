@@ -275,8 +275,7 @@ static void Console_Parse(char *cmd)
     else if (strncmp(cmd, "$set,VSEL,", 10u) == 0) {
         float v;
 
-        if (sscanf(cmd + 10, "%f", &v) == 1) {
-            VelCtrl_SetTarget(v);
+        if (Console_ParseFloat(cmd + 10, &v) && VelCtrl_SetTarget(v) == 0) {
             s_vel_mode = 1u;                    /* VSEL自动切速度模式 */
             Console_Reply("OK\r\n");
         } else {

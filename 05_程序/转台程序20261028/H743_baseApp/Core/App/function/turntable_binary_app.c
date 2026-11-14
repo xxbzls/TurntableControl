@@ -20,6 +20,8 @@
 #define STOP_SPEED_DPS 0.1f
 #define COMMAND_ZERO_DPS 0.0001f
 #define STEADY_TIME_MS 50u
+#define CAPTURE_HOLD_QUALIFY_MS 10000u
+#define CAPTURE_HOLD_ERROR_DEG (0.6 / 3600.0)
 typedef struct {
     uint8_t motion_mode,velocity_mode,last_error;
     uint16_t speed_stable_ms;
@@ -70,8 +72,9 @@ static void reject_all(uint8_t reason);
 /* One selected-axis, bounded 2.048s capture. Control never waits for export. */
 typedef struct {
     uint8_t state,axis,mode,seen_rate_command,seen_enabled,download_pending;
+    uint8_t hold_tracking;
     uint16_t head,count,post_left,pending_index;
-    uint32_t id,serial,trigger_serial;
+    uint32_t id,serial,trigger_serial,hold_since;
     TT_Parameters params;
 } CaptureState;
 static CaptureState capture;
@@ -144,7 +147,27 @@ static void fill_parameters(unsigned a,TT_Parameters *p){
     p->shape=c.shape;p->enabled=v.enabled;p->last_error=axis_state[a].last_error;
     p->capture_state=capture.state;p->capture_count=capture.count;p->capture_id=capture.id;p->capture_axis=capture.state?capture.axis:0xff;
 }
-static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
+static int capture_hold_trigger(uint32_t now,const PosCtrl_Status_t *pos,uint32_t raw_position)
+{
+    if(axis_state[0].motion_mode!=0u||!pos->active||pos->profile_busy){
+        capture.hold_tracking=0;
+        return 0;
+    }
+    const int arrived=pos->in_position&&!(feedback.status[0]&128u);
+    if(capture.hold_tracking&&now-capture.hold_since>=CAPTURE_HOLD_QUALIFY_MS){
+        const double angle=raw_position*(360.0/POS_CTRL_ENC_MODULO);
+        double error=fabs((double)pos->target-angle);
+        if(error>180.0)error=360.0-error;
+        return !arrived||error>CAPTURE_HOLD_ERROR_DEG;
+    }
+    if(!arrived)capture.hold_tracking=0;
+    else if(!capture.hold_tracking){
+        capture.hold_since=now;
+        capture.hold_tracking=1;
+    }
+    return 0;
+}
+static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3],const PosCtrl_Status_t pc[3]){
     TT_CaptureSample *r;VelCtrl_Diagnostics_t d;const FPGA_IO_Enc_t *enc;unsigned a=capture.axis;
     if(capture.state!=1&&capture.state!=2)return;
     enc=FPGA_IO_ENC_Data((uint8_t)a);VelCtrl_GetDiagnosticsAxis((uint8_t)a,&d);
@@ -158,19 +181,18 @@ static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
     r->value[7]=FPGA_IO_DAC_Voltage((uint8_t)a,vc[a].out_v);
     r->value[8]=d.command_acceleration;r->value[9]=vc[a].target_set;
     if(PosCtrl_DirectAxis((uint8_t)a)&&!axis_state[a].velocity_mode) {
-        PosDirect_State direct;PosCtrl_Status_t pos;
-        PosCtrl_GetDirectDiagnosticsAxis((uint8_t)a,&direct);PosCtrl_GetStatusAxis((uint8_t)a,&pos);
+        PosDirect_State direct;
+        PosCtrl_GetDirectDiagnosticsAxis((uint8_t)a,&direct);
         r->flags=(uint16_t)((r->flags&~(8u|64u))|128u|((uint16_t)direct.fault<<8)|
             (fabsf(direct.unclamped)>POS_DIRECT_OUT_LIMIT_V?8u:0u));
-        r->value[0]=pos.ref_vel;r->value[3]=direct.p;r->value[4]=direct.integral;
-        r->value[5]=direct.d;r->value[6]=direct.unclamped;r->value[7]=pos.out_v;
-        r->value[8]=pos.ref_acc;r->value[9]=pos.ref_pos;
+        r->value[0]=pc[a].ref_vel;r->value[3]=direct.p;r->value[4]=direct.integral;
+        r->value[5]=direct.d;r->value[6]=direct.unclamped;r->value[7]=pc[a].out_v;
+        r->value[8]=pc[a].ref_acc;r->value[9]=pc[a].ref_pos;
     } else if((a==0u || POS_CTRL_CH2_SCURVE_CASCADE_ENABLE) && !axis_state[a].velocity_mode) {
-        PosCtrl_Status_t pos;PosCtrl_GetStatusAxis((uint8_t)a,&pos);
         /* bit7=0: bit9 identifies this compiled candidate; bit8 marks the
          * command actually consumed, not the position writer's next request.
          * With bit7=1, bits8..11 retain the separate direct-fault meaning. */
-        if(pos.terminal_brake_enabled)r->flags|=512u;
+        if(pc[a].terminal_brake_enabled)r->flags|=512u;
         if(d.terminal_brake)r->flags|=256u;
         /* bit11, only when bit7=0: consumed terminal I-setpoint dead zone.
          * Fixed record size and all existing values retain their meanings. */
@@ -185,7 +207,7 @@ static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
     if(VEL_CTRL_CH0_PID_CORE && a==0u && !(r->flags&128u))r->flags|=1024u;
     /* Outside direct mode: bit13=I displacement mode, bit14=reconciled this tick.
      * Both bits also apply to rate-mode records; wire size remains unchanged. */
-    if(a==0u && !(r->flags&128u)) {
+    if(!(r->flags&128u)) {
         if(d.displacement_integral)r->flags|=8192u;
         if(d.displacement_reconciled)r->flags|=16384u;
     }
@@ -193,9 +215,12 @@ static void capture_sample(uint32_t now,const VelCtrl_Status_t vc[3]){
     if(vc[a].enabled)capture.seen_enabled=1;
     if((capture.seen_enabled&&!vc[a].enabled)||vc[a].watchdog||!FPGA_IO_Ready()||(capture.seen_rate_command&&!axis_state[a].velocity_mode)){capture.state=3;}
     else if(capture.state==2){if(capture.post_left)--capture.post_left;if(!capture.post_left)capture.state=3;}
-    else if(capture.mode&&capture.seen_rate_command&&vc[a].enabled&&
-            fabsf(vc[a].target_set-vc[a].target_ramp)<=COMMAND_ZERO_DPS&&fabsf(d.command_acceleration)<.001f){
+    else if(vc[a].enabled&&
+            ((capture.mode==TT_CAPTURE_RATE_SETTLED&&capture.seen_rate_command&&
+              fabsf(vc[a].target_set-vc[a].target_ramp)<=COMMAND_ZERO_DPS&&fabsf(d.command_acceleration)<.001f)||
+             (capture.mode==TT_CAPTURE_CH0_HOLD&&capture_hold_trigger(now,&pc[a],r->raw_position)))){
         capture.state=2;capture.post_left=1024;capture.trigger_serial=capture.serial-1u;
+        parameter_pending|=(uint8_t)(1u<<a);
     }
     if(capture.state==3)parameter_pending|=(uint8_t)(1u<<a);
 }
@@ -209,11 +234,14 @@ static void capture_command(const TT_Event *e){
     unsigned a;VelCtrl_Status_t v;
     if(e->axis!=1&&e->axis!=3){reject_all(1u);return;}a=e->axis-1u;
     if(e->selector==0){
-        uint32_t id=capture.id+1u;if(capture.download_pending||e->capture_mode>1){reject_axis(a,11u);return;}
+        uint32_t id=capture.id+1u;
+        if(capture.download_pending){reject_axis(a,11u);return;}
+        if(e->capture_mode>TT_CAPTURE_CH0_HOLD||(e->capture_mode==TT_CAPTURE_CH0_HOLD&&a!=0u)){reject_axis(a,2u);return;}
         memset(&capture,0,sizeof(capture));capture.id=id?id:1u;capture.axis=(uint8_t)a;capture.mode=e->capture_mode;
         capture.state=1;capture.trigger_serial=0xffffffffu;
         VelCtrl_GetStatusAxis((uint8_t)a,&v);capture.seen_enabled=v.enabled;
-        if(v.enabled&&axis_state[a].motion_mode==1&&fabsf(v.target_ramp-v.target_set)>COMMAND_ZERO_DPS)capture.seen_rate_command=1;
+        if(capture.mode!=TT_CAPTURE_CH0_HOLD&&v.enabled&&axis_state[a].motion_mode==1&&
+           fabsf(v.target_ramp-v.target_set)>COMMAND_ZERO_DPS)capture.seen_rate_command=1;
         fill_parameters(a,&capture.params);
     }else{
         if(!capture.state||capture.axis!=a||e->capture_id!=capture.id){reject_axis(a,13u);return;}
@@ -240,7 +268,7 @@ static int safe_command(uint8_t op){return op==0x62||op==0x65;}
 static int axis_stopped(unsigned a,const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc,uint8_t velocity_mode){
     if(fabsf(vc->vel_dps)>STOP_SPEED_DPS||fabsf(vc->target_ramp)>COMMAND_ZERO_DPS)return 0;
     if(velocity_mode&&fabsf(vc->target_set)>COMMAND_ZERO_DPS)return 0;
-    if(!velocity_mode&&pc->active&&(pc->profile_busy||fabsf(pc->err)>(a==0u?POS_CTRL_CH0_SETTLE_TOL:POS_CTRL_SETTLE_TOL)))return 0;
+    if(!velocity_mode&&pc->active&&(pc->profile_busy||fabsf(pc->err)>(a==0u?POS_CTRL_CH0_SETTLE_TOL:POS_CTRL_CH2_SETTLE_TOL)))return 0;
     return 1;
 }
 uint8_t Binary_VelocityMode(uint8_t a){return controlled(a)?axis_state[a].velocity_mode:1u;}
@@ -296,6 +324,10 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
     if(op==0||safe_command(op))return 0;
     if(op!=0x64&&!moving_command(op))return 3u;
     if(!FPGA_IO_Ready())return 8u;
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    if(a==2u&&(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2u))||
+               ((op!=0x64)&&vc->watchdog)))return 4u;
+#endif
     if(op==0x64){
         const FPGA_IO_Enc_t *enc=FPGA_IO_ENC_Data((uint8_t)a);
         if(a==0u&&!VEL_CTRL_CH0_OUTPUT_CONFIRMED)return 10u;
@@ -330,13 +362,19 @@ static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Statu
             PosCtrl_ClearDirectFaultAxis((uint8_t)a);
             const float angle=(float)((double)FPGA_IO_ENC_Position((uint8_t)a)*360.0/33554432.0);
             PosCtrl_SetTargetPosAxis((uint8_t)a,angle);VelCtrl_SetTargetAxis((uint8_t)a,0);
-            if(VelCtrl_EnableAxis((uint8_t)a,1)){reject_axis(a,a==0&&!VEL_CTRL_CH0_OUTPUT_CONFIRMED?10u:8u);return;}
+            const int rc=VelCtrl_EnableAxis((uint8_t)a,1);
+            if(rc){reject_axis(a,rc==VEL_CTRL_ENABLE_FEEDBACK_INVALID?4u:(a==0&&!VEL_CTRL_CH0_OUTPUT_CONFIRMED?10u:8u));return;}
             s->speed_stable_ms=0;
         }
     }else if(op==0x61||op==0x63){
-        if((capture.state==1||capture.state==2)&&capture.axis==a)capture.state=3;
+        const int waiting_for_hold=capture.state==1&&capture.axis==a&&capture.mode==TT_CAPTURE_CH0_HOLD;
+        if((capture.state==1||capture.state==2)&&capture.axis==a&&!waiting_for_hold)capture.state=3;
         const float angle=op==0x63?(float)((double)FPGA_IO_ENC_Position((uint8_t)a)*360.0/33554432.0)+c->p1:c->p1;
         PosCtrl_SetVMaxAxis((uint8_t)a,c->p2);PosCtrl_SetTargetPosAxis((uint8_t)a,norm360(angle));s->velocity_mode=0;s->motion_mode=0;++s->revision;parameter_pending|=(uint8_t)(1u<<a);
+        if(waiting_for_hold){
+            capture.hold_tracking=0;
+            fill_parameters(a,&capture.params);
+        }
     }else{
         if(PosCtrl_DirectAxis((uint8_t)a)&&!s->velocity_mode)
             VelCtrl_SeedIntegratorAxis((uint8_t)a,vc->out_v);
@@ -344,7 +382,11 @@ static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Statu
         VelCtrl_SetAccelerationAxis((uint8_t)a,c->p2);VelCtrl_SetTargetAxis((uint8_t)a,c->p1);s->velocity_mode=1;s->motion_mode=1;
         ++s->revision;parameter_pending|=(uint8_t)(1u<<a);
         if((capture.state==1||capture.state==2)&&capture.axis==a){
-            if(capture.seen_rate_command)capture.state=3;
+            if(capture.mode==TT_CAPTURE_CH0_HOLD){
+                capture.hold_tracking=0;
+                if(capture.state==2)capture.state=3;
+            }
+            else if(capture.seen_rate_command)capture.state=3;
             else{capture.seen_rate_command=1;capture.params.value[6]=c->p2;capture.params.revision=s->revision;}
         }
     }
@@ -430,9 +472,12 @@ static void after_control(int legacy_debug){
             if(!vc[a].enabled&&fabsf(vc[a].vel_dps)<=.1f){s->motion_mode=9;feedback.status[a]=(feedback.status[a]&0xf0u)|9u;}
         }
         if(!FPGA_IO_Ready()||!enc->online||freeze_ms[a]>=100||(enc->status&((1u<<4)|(1u<<9)))||(controlled(a)&&vc[a].watchdog))feedback.status[a]|=128;
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+        if(a==2u&&!FPGA_IO_ENC_FeedbackValid(enc))feedback.status[a]|=128;
+#endif
     }
     if(!legacy_debug&&display_enabled)display_sample(now,vc);
-    capture_sample(now,vc);
+    capture_sample(now,vc,pc);
     history_index=(uint16_t)((history_index+1u)%1000u);
     if(Uart_tx_busy(UART_RS422_1))return;
     if(storage_reply_pending){TT_EncodeStorage(storage_frame,&storage_reply);Uart_send(UART_RS422_1,storage_frame,TT_STORAGE_SIZE);storage_reply_pending=0;return;}

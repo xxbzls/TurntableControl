@@ -43,6 +43,7 @@ typedef struct {
 #define TT_CAPTURE_RECORD_SIZE 52u
 #define TT_CAPTURE_CHUNK_RECORDS 4u
 #define TT_CAPTURE_MAX_FRAME 297u
+enum { TT_CAPTURE_MANUAL, TT_CAPTURE_RATE_SETTLED, TT_CAPTURE_CH0_HOLD };
 typedef struct {
     uint32_t tick,revision,capture_id;
     float value[14];

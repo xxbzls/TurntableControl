@@ -15,18 +15,20 @@
  * Ki预留；Kd只阻尼相对规划速度的偏差，不再抵消正常匀速运动。
  * 输出速度指令另有PVMAX制动包络及PACC/PDEC变化率限制；速度指令变化率再由
  * PJERK限制，形成S曲线，避免加速度在段切换时突变。在线降限或请求突变
- * 时允许旧加速度按jerk收回所需的短暂超限，不硬裁速度；撤使能立即停机。
+ * 时允许旧加速度按jerk收回所需的短暂超出参数限速。
+ * 撤使能立即关闭轴输出。
  * PSEL更新目标；PVMAX/PACC/PDEC只更新运动参数，不改变闭环模式。
  * 运动中更改目标/参数会从当前规划位置、速度重新规划，不突然反转。
  * CH0默认全程串级，包括最终定位/保持，不切入清积分的直接电压微步。
- * CH0末端积分候选由TERMINAL_I_DEADBAND_ENABLE选择（仅旧速度PI核心）：
+ * 两轴的末端积分由POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE选择：
  * 规划结束、误差在原0.01度恢复区、给定<=0.1度/秒时，同向增强I的给定采用死区，
- * 宽度=位置Kp乘原半角秒内带；完整位置P及I的实际速度反馈保持有效。
- * 反向纠偏及测速积分仍有效。不冻结或清零I，到位仍按1角秒/50ms计算。
+ * 宽度为位置Kp乘本轴末端控制窗口的一半；完整位置P及I的实际速度反馈保持有效。
+ * 反向纠偏及测速积分仍有效。两轴到位均按±1角秒、持续50ms判定。
  * 微小末端指令已反向而I仍保留行程方向时，提前沿用原0.02V/s有界退回；
  * 不等到误差退出内带并判定停滞后才开始，不增加速率，不翻转积分符号。
  * 候选关闭时保留旧HOLD冻结方式及HOLD_WARMUP_MS对照开关。
- * CH2启用S曲线串级控制时全程使用速度内环；关闭时保留原末端微步。
+ * CH2启用S曲线串级后共享末端积分和20ms净位移确认。制动请求仍经过
+ * 加速度和jerk约束，DAC全程由速度环写入；关闭时保留原末端微步。
  * POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
  * CH0末端制动候选由POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE选择：仅参考结束、
  * 误差<=原末端恢复带0.01°，实际/给定速度均<=原低速门限0.1°/s时，
@@ -74,12 +76,14 @@
 #define POS_CTRL_MICRO_TMAX_MS     60u        /* 单脉冲超时（ms）＝堵转判定 */
 #define POS_CTRL_MICRO_REST_MS     20u        /* 脉冲间歇（ms）：刹车+再粘滞 */
 #define POS_CTRL_MICRO_V_ABORT     5.0f       /* 微步失控保护阈值（°/s） */
-#define POS_CTRL_SETTLE_TOL        0.0001f    /* 到位判据（°）＝输出死区宽度。
+#define POS_CTRL_MICRO_DEADBAND    0.0001f    /* 微步输出零电压死区（°）。
                                               * 受DAC量化(1LSB≈153uV)与1ms脉冲
                                               * 节拍限制，实际落点≈0.0002° */
 #ifndef POS_CTRL_CH0_SETTLE_TOL
 #define POS_CTRL_CH0_SETTLE_TOL    (1.0f / 3600.0f) /* 用户确认：CH0到位窗口1角秒 */
 #endif
+#define POS_CTRL_CH2_SETTLE_TOL    (1.0f / 3600.0f) /* CH2到位窗口1角秒 */
+#define POS_CTRL_CH2_TERMINAL_WINDOW 0.0001f  /* CH2末端制动与积分控制窗口（°） */
 #define POS_CTRL_SETTLE_MS         50u        /* 到位需持续（ms） */
 #ifndef POS_CTRL_CH0_BRAKE_ENVELOPE
 #define POS_CTRL_CH0_BRAKE_ENVELOPE 1u /* Predict remaining-distance braking after tracking correction. */
@@ -90,9 +94,9 @@
 #ifndef POS_CTRL_CH0_HOLD_ENABLE
 #define POS_CTRL_CH0_HOLD_ENABLE    1u /* Inner I freeze with retained output, not DAC bypass. */
 #endif
-/* Candidate selected explicitly by the main Keil target. Legacy core only;
+/* Setting shared by both cascaded axes in the main Keil target. Legacy core only;
  * overrides whole-I freezing with an I-setpoint dead zone after reference end.
- * Width is the EXISTING half-arcsecond hold band mapped through position Kp.
+ * Width is half the axis arrival window mapped through position Kp.
  * Arrival tolerance, full position P, velocity feedback and I state are kept. */
 #ifndef POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE
 #define POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE 0u
@@ -131,7 +135,7 @@
 typedef struct {
     uint8_t active;                 /* 位置模式且使能 */
     uint8_t zone;                   /* 0串级 1微步 2积分保持 3位置直驱候选配置 */
-    uint8_t in_position;            /* 到位标志：CH0≤1角秒、CH2≤0.0001°，持续50ms */
+    uint8_t in_position;            /* 两轴到位标志：位置残差在±1角秒内，持续50ms */
     float   target;                 /* 位置目标（°，=用户PSEL设定，恒定） */
     float   err;                    /* 当前误差（°，最短路径） */
     float   out_v;                  /* 当前输出电压（V） */

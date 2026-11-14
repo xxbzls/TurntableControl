@@ -67,34 +67,49 @@ static uint16_t enc_last_snapshot_seq;
 /* 每路最近一次已搬入缓存的sample_seq：仅当该路序号变化时才置new_sample
  * （0x90窗口是"任一路更新即整包发布"，其余两路只是被重读，不是新样本）。 */
 static uint16_t enc_pub_seq[FPGA_IO_ENC_CH_COUNT];
+static uint8_t enc_ch2_has_sample;
+
+#if FPGA_IO_CH0_SYNC_DIAG || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+typedef struct {
+    uint16_t sequence;
+    uint8_t ready;
+} EncoderSyncSequence;
 
 #if FPGA_IO_CH0_SYNC_DIAG
 volatile FPGA_IO_Ch0SyncDiag_t fpga_ch0_sync_diag;
-static uint16_t ch0_sync_last_seq;
-static uint8_t ch0_sync_has_baseline;
+static EncoderSyncSequence ch0_sync_sequence;
+#endif
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+volatile FPGA_IO_EncoderSyncDiag_t fpga_ch2_sync_diag;
+static EncoderSyncSequence ch2_sync_sequence;
+#endif
 
-static void fpga_io_ch0_start_once(void)
+static void fpga_io_enc_start_synchronized(void)
 {
+#if FPGA_IO_CH0_SYNC_DIAG
     FPGA_FMC_WRITE(FPGA_REG_ENC0_CONTROL, FPGA_ENC_CONTROL_START_ONCE);
+#endif
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    FPGA_FMC_WRITE(FPGA_REG_ENC0_CONTROL + 2u * FPGA_REG_ENC_CHANNEL_STRIDE,
+                   FPGA_ENC_CONTROL_START_ONCE);
+#endif
     __DSB();
 }
 
-static void fpga_io_ch0_sync_diag_tick(void)
+static void fpga_io_enc_sync_diag_tick(volatile FPGA_IO_EncoderSyncDiag_t *diag,
+                                       EncoderSyncSequence *state,
+                                       uint16_t sequence, int valid)
 {
-    const FPGA_IO_Enc_t *sample = &enc_cache[0];
-
-    fpga_ch0_sync_diag.ticks++;
-    if ((sample->status & (1u << 3)) == 0u ||
-        (ch0_sync_has_baseline && sample->sample_seq == ch0_sync_last_seq)) {
-        fpga_ch0_sync_diag.no_new_sample_ticks++;
+    diag->ticks++;
+    if (!valid || (state->ready && sequence == state->sequence)) {
+        diag->no_new_sample_ticks++;
         return;
     }
-    if (ch0_sync_has_baseline &&
-        (uint16_t)(sample->sample_seq - ch0_sync_last_seq) != 1u) {
-        fpga_ch0_sync_diag.sequence_gap_ticks++;
+    if (state->ready && (uint16_t)(sequence - state->sequence) != 1u) {
+        diag->sequence_gap_ticks++;
     }
-    ch0_sync_last_seq = sample->sample_seq;
-    ch0_sync_has_baseline = 1u;
+    state->sequence = sequence;
+    state->ready = 1u;
 }
 #endif
 
@@ -317,10 +332,7 @@ static void fpga_io_enc_write_config(uint8_t ch, uint8_t protocol, uint8_t bits,
     __DSB();
 }
 
-/* ENC初始化：按默认表配置三路并同步启动，等1~2个采集周期后检查配置非法锁存位。
- *
- * 配置完成后FPGA即按公共周期自动采集三路编码器（STM32无需每周期发起采集，
- * 只需在1ms服务中做"快照冻结+读取"）。 */
+/* ENC初始化：配置自动和由TIM1触发的通道，启动采集后检查配置锁存故障。 */
 static uint8_t fpga_io_enc_init(void)
 {
     uint8_t ch;
@@ -328,11 +340,9 @@ static uint8_t fpga_io_enc_init(void)
 
     for (ch = 0u; ch < FPGA_IO_ENC_CH_COUNT; ch++) {
         const enc_default_cfg_t *def = &enc_default_cfg[ch];
-        uint8_t auto_enable = 1u;
+        const uint8_t auto_enable = (uint8_t)!((ch == 0u && FPGA_IO_CH0_SYNC_DIAG) ||
+                                              (ch == 2u && FPGA_IO_CH2_SYNC_CLOSED_LOOP));
 
-#if FPGA_IO_CH0_SYNC_DIAG
-        if (ch == 0u) auto_enable = 0u;
-#endif
         fpga_io_enc_write_config(ch, def->protocol, def->bits, def->clock_div,
                                  def->period_clks, def->ack_timeout, auto_enable);
         enc_cache[ch].position = 0u;
@@ -346,6 +356,7 @@ static uint8_t fpga_io_enc_init(void)
         enc_cache[ch].online = 0u;
         enc_pub_seq[ch] = 0u;
     }
+    enc_ch2_has_sample = 0u;
     enc_last_snapshot_seq = 0u;
 
     /* 写0x50=0x0001（SYNC_START）：三路在同一50MHz时钟拍启动首帧采集，
@@ -355,10 +366,16 @@ static uint8_t fpga_io_enc_init(void)
 
 #if FPGA_IO_CH0_SYNC_DIAG
     fpga_ch0_sync_diag = (FPGA_IO_Ch0SyncDiag_t){0};
-    ch0_sync_has_baseline = 0u;
-    /* Allow any initial global transaction to finish before priming CH0. */
+    ch0_sync_sequence = (EncoderSyncSequence){0};
+#endif
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    fpga_ch2_sync_diag = (FPGA_IO_EncoderSyncDiag_t){0};
+    ch2_sync_sequence = (EncoderSyncSequence){0};
+#endif
+#if FPGA_IO_CH0_SYNC_DIAG || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    /* Allow an initial global transaction to finish before priming TIM1 sampling. */
     HAL_Delay(1);
-    fpga_io_ch0_start_once();
+    fpga_io_enc_start_synchronized();
 #endif
 
     /* 等3ms（≥2个1ms采集周期），让每路至少完成一次完整事务后再校验配置。 */
@@ -438,16 +455,21 @@ int FPGA_IO_Init(void)
  * 1ms周期服务（非阻塞）
  *============================================================================*/
 
-static uint32_t fpga_io_enc_position_count(uint8_t ch, uint32_t raw, uint16_t status)
+static uint32_t fpga_io_enc_position_count(uint8_t ch, uint32_t raw)
 {
-    if ((FPGA_IO_CH2_ZERO_COUNT != 0u || FPGA_IO_CH2_REVERSE_COORDINATE) &&
-        ch == 2u && (status & 0x0003u) == 0x0003u) {
+    if ((FPGA_IO_CH2_ZERO_COUNT != 0u || FPGA_IO_CH2_REVERSE_COORDINATE) && ch == 2u) {
         const uint32_t relative = FPGA_IO_CH2_REVERSE_COORDINATE ?
                                   FPGA_IO_CH2_ZERO_COUNT - raw :
                                   raw - FPGA_IO_CH2_ZERO_COUNT;
         return relative & ((1u << 25) - 1u);
     }
     return raw;
+}
+
+static int fpga_io_ch2_sample_is_new(uint16_t status, uint16_t seq)
+{
+    return FPGA_IO_ENC_StatusValid(status) &&
+           (!enc_ch2_has_sample || seq != enc_cache[2].sample_seq);
 }
 
 /* 简化对照版本：读取三路编码器的单圈位置及采集正确性相关信息。
@@ -493,14 +515,22 @@ static void fpga_io_enc_snapshot_service_simple(void)
 
         cache->status = status;
         cache->error_count = error_count;
-        cache->online = ((status & 0x0003u) == 0x0003u) ? 1u : 0u;
-        /* bit3=1表示最近一帧位置有效，序号变化表示确实是新样本。 */
-        if ((status & (1u << 3)) != 0u && seq != cache->sample_seq) {
+        if (ch == 2u ? fpga_io_ch2_sample_is_new(status, seq) :
+                       ((status & (1u << 3)) != 0u && seq != cache->sample_seq)) {
             const uint32_t raw = (uint32_t)FPGA_FMC_READ(base) |
                                  ((uint32_t)FPGA_FMC_READ((uint16_t)(base + 1u)) << 16);
-            cache->position = fpga_io_enc_position_count(ch, raw, status);
+            cache->position = fpga_io_enc_position_count(ch, raw);
             cache->sample_seq = seq;
             cache->new_sample = 1u;
+            if (ch == 2u) {
+                enc_ch2_has_sample = 1u;
+                cache->online = 1u;
+            }
+        }
+        if (ch == 2u) {
+            if (!FPGA_IO_ENC_StatusValid(status)) cache->online = 0u;
+        } else {
+            cache->online = (uint8_t)((status & 0x0003u) == 0x0003u);
         }
     }
 }
@@ -557,6 +587,7 @@ static void fpga_io_enc_auto_window_service(void)
 
         /* 5b. 复核发布序号：一致=本批未被覆盖，数据自洽；否则整批重读。 */
         info = FPGA_FMC_READ(FPGA_REG_ENC_AUTO_INFO);
+        if ((info & FPGA_ENC_SNAPSHOT_VALID) == 0u) return;
         if ((uint16_t)(info & 0x7FFFu) != seq) {
             seq = (uint16_t)(info & 0x7FFFu);
             if (seq == enc_last_snapshot_seq) return;   /* 期间已被消费，本轮结束 */
@@ -568,15 +599,27 @@ static void fpga_io_enc_auto_window_service(void)
         for (ch = 0u; ch < FPGA_IO_ENC_CH_COUNT; ch++) {
             FPGA_IO_Enc_t *cache = &enc_cache[ch];
 
-            cache->position    = fpga_io_enc_position_count(ch, pos[ch], stu[ch]);
-            cache->sample_seq  = squ[ch];
             cache->status      = stu[ch];
             cache->error_count = ecu[ch];
             cache->window_seq  = seq;
-            cache->online = ((stu[ch] & 0x0003u) == 0x0003u) ? 1u : 0u;
-            if (squ[ch] != enc_pub_seq[ch]) {
-                enc_pub_seq[ch] = squ[ch];
-                cache->new_sample = 1u;
+            if (ch == 2u) {
+                /* Fault status is visible immediately. The feedback value always
+                 * stays in the calibrated coordinate, including through faults. */
+                if (fpga_io_ch2_sample_is_new(stu[ch], squ[ch])) {
+                    cache->position = fpga_io_enc_position_count(ch, pos[ch]);
+                    cache->sample_seq = squ[ch];
+                    cache->new_sample = 1u;
+                    enc_ch2_has_sample = 1u;
+                    cache->online = 1u;
+                } else if (!FPGA_IO_ENC_StatusValid(stu[ch])) cache->online = 0u;
+            } else {
+                cache->position = pos[ch];
+                cache->sample_seq = squ[ch];
+                cache->online = (uint8_t)((stu[ch] & 0x0003u) == 0x0003u);
+                if (squ[ch] != enc_pub_seq[ch]) {
+                    enc_pub_seq[ch] = squ[ch];
+                    cache->new_sample = 1u;
+                }
             }
         }
         enc_last_snapshot_seq = seq;
@@ -641,9 +684,16 @@ void FPGA_IO_1msIsrService(void)
     /* 1. 编码器快照读取，更新三路缓存。 */
     fpga_io_enc_auto_window_service();
 #if FPGA_IO_CH0_SYNC_DIAG
-    fpga_io_ch0_sync_diag_tick();
+    fpga_io_enc_sync_diag_tick(&fpga_ch0_sync_diag, &ch0_sync_sequence,
+                               enc_cache[0].sample_seq, (enc_cache[0].status & (1u << 3)) != 0u);
+#endif
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    fpga_io_enc_sync_diag_tick(&fpga_ch2_sync_diag, &ch2_sync_sequence,
+                               enc_cache[2].sample_seq, FPGA_IO_ENC_FeedbackValid(&enc_cache[2]));
+#endif
+#if FPGA_IO_CH0_SYNC_DIAG || FPGA_IO_CH2_SYNC_CLOSED_LOOP
     /* Read the previous frame before starting the next one. */
-    fpga_io_ch0_start_once();
+    fpga_io_enc_start_synchronized();
 #endif
 
     /* 2. DIN刷新：电平缓存直取最新值；边沿事件先留存再按读到的掩码W1C回写

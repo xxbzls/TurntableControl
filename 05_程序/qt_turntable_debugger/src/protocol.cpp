@@ -258,10 +258,14 @@ QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expected
     qToLittleEndian<quint32>(token,reinterpret_cast<uchar *>(b.data()+8));qToLittleEndian<quint32>(expectedRevision,reinterpret_cast<uchar *>(b.data()+12));b[19]=char(sum(b,2,19));return b;
 }
 QByteArray buildCaptureCommand(int axis,int op,quint32 id,quint16 index,int mode){
-    if((axis!=1&&axis!=3)||op<0||op>3||mode<0||mode>1||index>=2048)return {};
+    if((axis!=1&&axis!=3)||op<0||op>3||mode<CaptureManual||mode>CaptureCh0Hold||index>=2048)return {};
+    if(op==0&&mode==CaptureCh0Hold&&axis!=1)return {};
     QByteArray b(20,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd5);b[3]=1;b[4]=20;b[6]=char(axis);b[7]=char(op);
     qToLittleEndian<quint32>(id,reinterpret_cast<uchar *>(b.data()+8));qToLittleEndian<quint16>(index,reinterpret_cast<uchar *>(b.data()+12));
     b[14]=char(mode);b[19]=char(sum(b,2,19));return b;
+}
+QString rejectionCodeText(quint8 code) {
+    return code==18?QStringLiteral("18 · CH2超速保护（已撤使能）"):QString::number(code);
 }
 QString statusText(quint8 s) {
     const QStringList modes={QStringLiteral("位置"),QStringLiteral("速率"),QStringLiteral("摇摆"),QStringLiteral("阶跃"),

@@ -1,6 +1,8 @@
 #include "protocol.h"
 #include <QtTest>
 #include <cstring>
+#include <cmath>
+using std::isfinite; // C firmware headers use the unqualified C math name.
 extern "C" {
 #include "turntable_wire.h"
 #include "display_average.h"
@@ -37,7 +39,12 @@ uint32_t FPGA_IO_ENC_Position(uint8_t ch){return encoders[ch].position;}
 uint8_t FPGA_IO_Ready(){return fpgaReady?1u:0u;}
 void VelCtrl_GetConfigAxis(uint8_t a,VelCtrl_Config_t *c){*c={};c->kp=velocityPid[a][0];c->ki=velocityPid[a][1];c->kd=velocityPid[a][2];c->acceleration=a==0?commandedAcceleration0:commandedAcceleration;c->jerk=rateJerks[a];c->shape=rateShapes[a];c->lpf_alpha=.5;c->i_limit=5;}
 void VelCtrl_GetDiagnosticsAxis(uint8_t,VelCtrl_Diagnostics_t *d){*d={};}
+void VelCtrl_SeedIntegratorAxis(uint8_t,float){}
 void PosCtrl_GetPidAxis(uint8_t a,float p[3]){for(int i=0;i<3;++i)p[i]=positionPid[a][i];}
+uint8_t PosCtrl_DirectAxis(uint8_t){return 0;}
+int PosCtrl_SetDirectPidAxis(uint8_t,float,float,float){return -1;}
+void PosCtrl_GetDirectDiagnosticsAxis(uint8_t,PosDirect_State *s){*s={};}
+void PosCtrl_ClearDirectFaultAxis(uint8_t){}
 int VelCtrl_SetJerkAxis(uint8_t a,float v){if(velocityFor(a).enabled||v<.001f||v>1.e7f)return -1;rateJerks[a]=v;return 0;}
 int VelCtrl_SetShapeAxis(uint8_t a,uint8_t v){if(velocityFor(a).enabled||v>1)return -1;rateShapes[a]=v;return 0;}
 void VelCtrl_GetStatusAxis(uint8_t a,VelCtrl_Status_t *s){*s=velocityFor(a);}
@@ -76,6 +83,8 @@ private slots:
     void pidStorageMaintenanceDoesNotReplayCommands();
     void pidStorageWireValidation();
     void manualCaptureWrapExportAndGuards();
+    void holdCaptureWaitsForArrival_data();
+    void holdCaptureWaitsForArrival();
     void diagnosticsWireValidation();
     void hostToFirmwareControl();
     void corruptAndFragmentedControl();
@@ -131,6 +140,86 @@ void FirmwareTests::manualCaptureWrapExportAndGuards(){
     }
     tx.clear();deliverAxes(tt::buildCaptureCommand(1,2,params.captureId+1));for(int n=0;n<20;++n){++tick;Binary_AfterControlAxes();}
     p.reset(tt::Profile::Document);for(const auto &f:p.feed(tx))QVERIFY(f.kind!=tt::Packet::Capture);
+}
+void FirmwareTests::holdCaptureWaitsForArrival_data(){
+    QTest::addColumn<quint32>("triggerPosition");
+    QTest::addColumn<bool>("arrivedAtTrigger");
+    QTest::newRow("positive-angle")<<quint32(16)<<true;
+    QTest::newRow("negative-angle-wrap")<<quint32(POS_CTRL_ENC_MODULO-16)<<true;
+    QTest::newRow("dropout-within-threshold")<<quint32(15)<<false;
+}
+void FirmwareTests::holdCaptureWaitsForArrival(){
+    QFETCH(quint32,triggerPosition);
+    QFETCH(bool,arrivedAtTrigger);
+    auto advance=[](int count){
+        while(count-- > 0){
+            ++tick;
+            for(auto &e:encoders)++e.sample_seq;
+            Binary_AfterControlAxes();
+        }
+    };
+    auto actual=[](){
+        tt::Parser parser;
+        tt::ActualParameters result{};
+        for(const auto &frame:parser.feed(tx)){
+            if(frame.kind==tt::Packet::Actual&&frame.actual.axis==0)result=frame.actual;
+        }
+        tx.clear();
+        return result;
+    };
+    QVERIFY(tt::buildCaptureCommand(3,0,0,0,tt::CaptureCh0Hold).isEmpty());
+    velocity0.enabled=1;
+    deliverAxes(tt::buildCaptureCommand(1,0,0,0,tt::CaptureCh0Hold));
+    std::array<tt::AxisCommand,3> commands{};
+    commands[0]={0x61,0,1};
+    deliverAxes(tt::buildControl(commands,fixedContract(),nullptr));
+    position0.active=1;
+    position0.profile_busy=1;
+    position0.in_position=1;
+    encoders[0].position=16;
+    advance(10050);
+    QCOMPARE(actual().captureState,quint8(1));
+
+    position0.profile_busy=0;
+    advance(6000);
+    position0.in_position=0;
+    advance(1);
+    position0.in_position=1;
+    advance(9999);
+    QCOMPARE(actual().captureState,quint8(1));
+    // With a 25-bit encoder 15 counts is below 0.6 arcsec and 16 above.
+    encoders[0].position=15;
+    deliverAxes(tt::buildParameterQuery(1));
+    advance(100);
+    QCOMPARE(actual().captureState,quint8(1));
+
+    encoders[0].position=triggerPosition;
+    position0.in_position=arrivedAtTrigger;
+    const quint32 triggerTick=tick+1;
+    advance(1);
+    advance(1024);
+    const auto frozen=actual();
+    QCOMPARE(frozen.captureState,quint8(3));
+    QCOMPARE(frozen.captureCount,quint16(TT_CAPTURE_CAPACITY));
+    QVERIFY(frozen.captureId!=0);
+    QCOMPARE(velocity0.enabled,uint8_t(1));
+
+    velocity0.enabled=0;
+    deliverAxes(tt::buildCaptureCommand(1,2,frozen.captureId,1020));
+    advance(20);
+    tt::Parser parser;
+    bool found=false;
+    for(const auto &frame:parser.feed(tx)){
+        if(frame.kind!=tt::Packet::Capture)continue;
+        found=true;
+        const auto &chunk=frame.capture;
+        QCOMPARE(chunk.trigger,quint16(1023));
+        QCOMPARE(chunk.oldestTick,triggerTick-1023);
+        QCOMPARE(chunk.samples.size(),4);
+        QCOMPARE(chunk.samples.back().tick,triggerTick);
+        QCOMPARE(chunk.samples.back().rawPosition,triggerPosition);
+    }
+    QVERIFY(found);
 }
 void FirmwareTests::diagnosticsWireValidation(){
     TT_Parameters params={};params.axis=0;params.value[0]=.001f;params.capture_axis=0;uint8_t out[TT_PARAM_SIZE];TT_EncodeParameters(out,&params);

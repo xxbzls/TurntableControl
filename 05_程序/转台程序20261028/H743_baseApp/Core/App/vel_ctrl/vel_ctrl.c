@@ -14,11 +14,15 @@
 #include "vel_integral_feedback.h"
 #include "vel_pll.h"
 #include "vel_ch0_angle_ff.h"
-#include "../pos_ctrl/pos_direct.h"
+#include "../pos_ctrl/pos_ctrl.h"
 #include "gpio.h"
 #include "../fpga_io/fpga_io.h"
 #include <math.h>
 #include <string.h>
+
+#define VEL_CTRL_MAX_SAMPLE_SPAN 20u
+#define VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE \
+    (VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE && POS_CTRL_CH2_SCURVE_CASCADE_ENABLE)
 
 /* Every control and measurement state belongs to one physical axis.
  * No shared current-axis selector: main-loop calls cannot redirect an ISR. */
@@ -42,7 +46,7 @@ typedef struct {
     uint8_t output_hold;
     uint8_t integrator_hold; /* Keep learned load bias; P/D and DAC remain active. */
     uint8_t terminal_release_request;
-    float integral_deadband; /* CH0 terminal I-setpoint width, deg/s. */
+    float integral_deadband; /* Terminal I-setpoint width, deg/s. */
     TT_IntegralFeedback integral_feedback;
     float integral_feedback_ki;
     int8_t bias_recovery_direction;
@@ -82,6 +86,16 @@ static VelCtrl_State_t *vel_state(uint8_t axis)
     if (axis == 0u) return &s_axes[0];
     if (axis == 2u) return &s_axes[1];
     return 0;
+}
+
+static inline int vel_cascaded_axis(uint8_t axis)
+{
+    return axis == 0u || (axis == 2u && POS_CTRL_CH2_SCURVE_CASCADE_ENABLE);
+}
+
+static inline int vel_legacy_terminal_axis(uint8_t axis)
+{
+    return axis == 0u ? !VEL_CTRL_CH0_PID_CORE : vel_cascaded_axis(axis);
 }
 
 /* Project pin names: CH0 -> inner/PC12; CH2 -> outer/PC10. */
@@ -139,6 +153,22 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     vel_write_enable(axis, 0u);
 }
 
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+/* Called from the control ISR. Never difference across invalid feedback. */
+static void vel_stop_ch2_feedback(VelCtrl_State_t *s, int fpga_ready)
+{
+    if (s->enabled || s->en_pending) {
+        vel_stop_internal(2u, s);
+        s->target_set = 0.0f;
+        s->watchdog = 1u;
+    }
+    s->vel_first = 1u;
+    s->vel_filt = s->diag.raw_velocity = 0.0f;
+    s->diag.sample_delta = 0u;
+    if (fpga_ready) FPGA_IO_DAC_WriteIsr(2u, vel_volt_to_code(0.0f));
+}
+#endif
+
 void VelCtrl_InitAxis(uint8_t axis)
 {
     VelCtrl_State_t * const s = vel_state(axis);
@@ -156,7 +186,7 @@ void VelCtrl_InitAxis(uint8_t axis)
     s->target_set = 0.0f;
     s->target_acceleration = VEL_CTRL_DEF_ACC_DPS2;
     s->jerk = VEL_CTRL_DEF_JERK_DPS3;
-    s->shape = axis==0u?1u:0u;
+    s->shape = vel_cascaded_axis(axis) ? 1u : 0u;
     s->kp = VEL_CTRL_DEF_KP;
     s->ki = VEL_CTRL_DEF_KI;
     s->kd = VEL_CTRL_DEF_KD;
@@ -208,12 +238,17 @@ static float vel_average_window(VelCtrl_State_t *s, int32_t counts, uint16_t ms)
                    (double)s->average_elapsed);
 }
 
+static inline float vel_feedback_alpha(uint8_t axis)
+{
+    return axis == 0u ? VEL_CTRL_CH0_LPF_ALPHA : VEL_CTRL_VEL_LPF_ALPHA;
+}
+
 /* 两轴25位模差分处理过零，沿用 sample_seq 每计数1ms的时间基准。
  * CH0按工程配置选择测速，CH2保留原IIR；无新样本时保持上次速度。 */
 static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
 {
     uint16_t dseq = (uint16_t)(e->sample_seq - s->last_seq);
-    s->diag.sample_delta=dseq<=20u?dseq:0u; /* Rejected gaps are not new speed computations. */
+    s->diag.sample_delta=dseq<=VEL_CTRL_MAX_SAMPLE_SPAN?dseq:0u; /* Ignore rejected gaps. */
 
     if (s->vel_first != 0u) {
         s->vel_first = 0u;
@@ -236,7 +271,8 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
     if (dseq == 0u) {
         return;                                 /* 无新样本：速度保持 */
     }
-    if (dseq <= 20u) {
+    if (dseq <= VEL_CTRL_MAX_SAMPLE_SPAN) {
+        const float alpha = vel_feedback_alpha(axis);
         uint32_t umod = (e->position - s->last_pos) & (VEL_CTRL_ENC_MODULO - 1u);
         int32_t  d = (int32_t)umod;
         float    v;
@@ -248,7 +284,7 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         s->diag.raw_velocity=v;
 #if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
         if (axis == 0u) {
-            s->vel_iir += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_iir);
+            s->vel_iir += alpha * (v - s->vel_iir);
 #if VEL_CTRL_CH0_PLL_ENABLE
             s->vel_filt = TT_VelPllStep(&s->pll, d, dseq) * (360.0f / VEL_CTRL_ENC_MODULO);
 #else
@@ -261,12 +297,12 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
                 feedback = 0.5f * (v + s->previous_sample_velocity);
             s->previous_sample_velocity = v;
             s->previous_sample_valid = 1u;
-            s->vel_filt += VEL_CTRL_VEL_LPF_ALPHA * (feedback - s->vel_filt);
+            s->vel_filt += alpha * (feedback - s->vel_filt);
 #endif
         } else
 #endif
         if (axis == 0u && VEL_CTRL_CH0_AVERAGE_ENABLE) s->vel_filt = vel_average_window(s, d, dseq);
-        else s->vel_filt += VEL_CTRL_VEL_LPF_ALPHA * (v - s->vel_filt);
+        else s->vel_filt += alpha * (v - s->vel_filt);
     } else if (axis == 0u) {
         /* A rejected gap must not carry old motion into a rebuilt window. */
         s->average_head = s->average_count = 0u;
@@ -283,7 +319,7 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         s->previous_sample_valid = 0u;
 #endif
     }
-    /* dseq>20：停采/重配置后的无效时间基准，仅重建基准不出速度 */
+    /* 无效时间基准：仅重建基准不出速度。 */
     s->last_seq = e->sample_seq;
     s->last_pos = e->position;
 }
@@ -354,6 +390,13 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     s->diag.displacement_reconciled = 0u;
 
     if (FPGA_IO_Ready() == 0u) {
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+        if (axis == 2u) {
+            s->wd_seq_now = e->sample_seq;
+            vel_stop_ch2_feedback(s, 0);
+            return;
+        }
+#endif
         vel_stop_internal(axis, s);
 #if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
         if (axis == 0u) s->vel_first = 1u;
@@ -361,13 +404,31 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         return;
     }
 
+    const int fresh = e->sample_seq != s->wd_seq_now;
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    if (axis == 2u && !FPGA_IO_ENC_FeedbackValid(e)) {
+        s->wd_seq_now = e->sample_seq;
+        vel_stop_ch2_feedback(s, 1);
+        return;
+    }
+#endif
+
     /* 看门狗：sample_seq冻结>VEL_CTRL_WD_FREEZE_MS → 自动停机（防飞车） */
-    if (e->sample_seq == s->wd_seq_now) {
+    if (!fresh) {
         if (s->freeze_ms < 0xFFFFu) s->freeze_ms++;
     } else {
         s->wd_seq_now = e->sample_seq;
         s->freeze_ms = 0u;
     }
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    if (axis == 2u && (s->freeze_ms >= VEL_CTRL_WD_FREEZE_MS ||
+        (s->vel_first && !fresh) ||
+        (fresh && !s->vel_first &&
+         (uint16_t)(e->sample_seq - s->last_seq) > VEL_CTRL_MAX_SAMPLE_SPAN))) {
+        vel_stop_ch2_feedback(s, 1);
+        return;
+    }
+#endif
     if (s->freeze_ms >= VEL_CTRL_WD_FREEZE_MS) {
         if (s->enabled != 0u || s->en_pending != 0u) {
             vel_stop_internal(axis, s);
@@ -382,7 +443,13 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     vel_measure(axis, s, e);
 
     /* 使能时序：0V已写，等2拍（≥2个FPGA刷新边界）再置对应轴使能。 */
-    if (s->en_pending != 0u) {
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    /* Wait for a new accepted sample before actually energizing CH2. */
+    const int can_energize = axis != 2u || s->en_pending > 1u || fresh;
+#else
+    const int can_energize = 1;
+#endif
+    if (s->en_pending != 0u && can_energize) {
         s->en_pending--;
         if (s->en_pending == 0u) {
             vel_write_enable(axis, 1u);
@@ -446,11 +513,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         }else
         /* PID（1ms）：P+I(clamping抗饱和)+D */
         {
+            const int terminal_command = s->fast_target && vel_cascaded_axis(axis);
             float err = s->target_ramp - s->vel_filt;
             float p = s->kp * err;
             float d = s->kd * (err - s->err_last) * 1000.0f;
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u
-            if (axis == 0u) {
+            if (vel_cascaded_axis(axis)) {
                 /* Backward-Euler low pass on the error derivative at the 1 ms control tick. */
                 const float weight = 1.0f / (1.0f + (float)VEL_CTRL_CH0_D_FILTER_MS);
                 if (s->derivative_ready != 0u) {
@@ -461,7 +529,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                 d = s->kd * s->filtered_error_rate;
             }
 #endif
-            const float i_command = (axis == 0u && s->fast_target &&
+            const float i_command = (terminal_command &&
                 s->target_ramp * s->i > 0.0f) ?
                 TT_IntegralCommand(s->target_ramp, s->integral_deadband) : s->target_ramp;
             /* Only a correction reinforcing existing I loses its small DC drive.
@@ -476,8 +544,8 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                 s->i + s->ki * (i_command - integral_velocity) * 0.001f;
             float sat;
             uint8_t reset_feedback=0u;
-#if VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE
-            if(axis==0u) {
+#if VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE || VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE
+            if (axis == 0u ? VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE : VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE) {
                 /* Do not reconcile a prediction made under a different Ki.
                  * Observe online Ki changes here, with ISR-owned prediction state. */
                 if(s->ki!=s->integral_feedback_ki) {
@@ -489,7 +557,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                     /* Use the SAME private snapshot already consumed by
                      * vel_measure(), not a second asynchronous encoder read. */
                     const double area=TT_IntegralFeedbackStep(&s->integral_feedback,
-                        s->last_pos,s->last_seq,integral_velocity,VEL_CTRL_VEL_LPF_ALPHA);
+                        s->last_pos,s->last_seq,integral_velocity,vel_feedback_alpha(axis));
                     s->diag.displacement_integral=1u;
                     s->diag.displacement_reconciled=s->integral_feedback.corrected;
                     if(s->integral_feedback.corrected) {
@@ -499,15 +567,15 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                 }
             }
 #endif
-            const int band_release = (axis == 0u && s->fast_target) ?
+            const int band_release = terminal_command ?
                 TT_IntegralBandReleaseDirection(s->target_ramp, s->i,
                     s->integral_deadband, s->terminal_release_request) : 0;
             const int recovery_direction = band_release ? band_release :
-                (axis == 0u && s->fast_target) ?
+                terminal_command ?
                 TT_IntegralRecoveryDirection(s->target_ramp, s->i,
                     s->integral_deadband, s->bias_recovery_direction) : s->bias_recovery_direction;
 
-            s->diag.terminal_integral = (axis == 0u && s->fast_target &&
+            s->diag.terminal_integral = (terminal_command &&
                                          s->integral_deadband > 0.0f) ? 1u : 0u;
 
             /* A stalled terminal correction can inherit the opposite travel
@@ -518,7 +586,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
              * unwind earlier, when a tiny command already opposes travel I.
              * The opt-in inner-band candidate also unloads aligned travel I.
              * Apply ONE rate only; never stack stalled/early/band recovery. */
-            if (axis == 0u && !s->integrator_hold &&
+            if (vel_cascaded_axis(axis) && !s->integrator_hold &&
                 (float)recovery_direction * s->i < 0.0f) {
                 i_new += (float)recovery_direction *
                          VEL_CTRL_CH0_BIAS_RECOVERY_VPS * 0.001f;
@@ -579,9 +647,9 @@ void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold)
 void VelCtrl_SetIntegralDeadbandAxis(uint8_t axis, float width_dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
-    if (s != 0 && axis == 0u) {
+    if (s != 0 && vel_legacy_terminal_axis(axis)) {
         s->terminal_release_request = 0u;
-        s->integral_deadband = (!VEL_CTRL_CH0_PID_CORE && s->fast_target &&
+        s->integral_deadband = (s->fast_target &&
             isfinite(width_dps) && width_dps > 0.0f) ?
             fminf(width_dps, VEL_CTRL_TARGET_LIMIT) : 0.0f;
     }
@@ -590,16 +658,16 @@ void VelCtrl_SetIntegralDeadbandAxis(uint8_t axis, float width_dps)
 void VelCtrl_SetTerminalReleaseAxis(uint8_t axis, uint8_t request)
 {
     VelCtrl_State_t * const s = vel_state(axis);
-    if (s != 0 && axis == 0u)
+    if (s != 0 && vel_legacy_terminal_axis(axis))
         s->terminal_release_request = (VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE &&
-            !VEL_CTRL_CH0_PID_CORE && s->fast_target &&
+            s->fast_target &&
             s->integral_deadband > 0.0f && request) ? 1u : 0u;
 }
 
 void VelCtrl_SetBiasRecoveryAxis(uint8_t axis, int8_t direction)
 {
     VelCtrl_State_t * const s = vel_state(axis);
-    if (s != 0 && axis == 0u)
+    if (s != 0 && vel_cascaded_axis(axis))
         s->bias_recovery_direction = direction > 0 ? 1 : direction < 0 ? -1 : 0;
 }
 
@@ -633,6 +701,7 @@ int VelCtrl_SetTargetAxis(uint8_t axis, float dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return -1;
+    if (axis == 2u && !isfinite(dps)) return -1;
 
     s->fast_target = 0u;
     s->integrator_hold = 0u; /* Explicit rate command must not inherit position I hold. */
@@ -651,6 +720,7 @@ void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return;
+    if (axis == 2u && !isfinite(dps)) dps = 0.0f;
     s->terminal_brake_command = 0u;
     s->integral_deadband = 0.0f;
     s->terminal_release_request = 0u; /* Position writer must opt in for each command. */
@@ -752,6 +822,16 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en)
             vel_stop_internal(axis, s);
             return -1;
         }
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+        if (axis == 2u) {
+            const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
+            const int fresh = e->sample_seq != s->wd_seq_now;
+            if (!FPGA_IO_ENC_FeedbackValid(e) ||
+                (!fresh && (s->vel_first || s->freeze_ms >= VEL_CTRL_WD_FREEZE_MS - 1u))) {
+                return VEL_CTRL_ENABLE_FEEDBACK_INVALID;
+            }
+        }
+#endif
         if (s->enabled != 0u) {
             return 0;                           /* 已使能，幂等 */
         }
@@ -782,7 +862,7 @@ void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st)
     st->out_v = s->out_v;
 }
 
-/* Legacy entrypoints keep the original CH2 behavior. */
+/* Legacy entrypoints address CH2. */
 void VelCtrl_Init(void)
 {
     VelCtrl_InitAxis(2u);
@@ -842,7 +922,8 @@ void VelCtrl_GetStatus(VelCtrl_Status_t *st)
 void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg){
     VelCtrl_State_t *s=vel_state(axis);if(!cfg)return;memset(cfg,0,sizeof(*cfg));if(!s)return;
     cfg->kp=s->kp;cfg->ki=s->ki;cfg->kd=s->kd;cfg->acceleration=s->target_acceleration;
-    cfg->jerk=s->jerk;cfg->lpf_alpha=(axis==0u && VEL_CTRL_CH0_AVERAGE_ENABLE)?VEL_CTRL_AVERAGE_MARKER:VEL_CTRL_VEL_LPF_ALPHA;cfg->i_limit=s->i_limit;cfg->shape=s->shape;cfg->enable_pending=s->en_pending;
+    cfg->jerk=s->jerk;cfg->i_limit=s->i_limit;cfg->shape=s->shape;cfg->enable_pending=s->en_pending;
+    cfg->lpf_alpha=(axis==0u && VEL_CTRL_CH0_AVERAGE_ENABLE)?VEL_CTRL_AVERAGE_MARKER:vel_feedback_alpha(axis);
 #if VEL_CTRL_CH0_PLL_ENABLE
     if (axis == 0u) cfg->lpf_alpha = TT_VEL_PLL_BANDWIDTH_RAD_S;
 #endif

@@ -8,7 +8,7 @@
  *   1) DIN ：实时读取FPGA外部6路输入IO电平（1ms缓存）；
  *   2) DOUT：按需设置FPGA外部6路输出IO电平（软件影子+整字原子写）；
  *   3) DAC ：按需实时设置3路DAC输出码值（影子值，1ms刷新边界生效）；
- *   4) ENC ：定时1ms获取3路编码器位置（FPGA自动采集，本模块1ms快照读取）。
+ *   4) ENC ：定时1ms读取三路编码器最新值，按配置触发下一帧。
  *
  * 使用方法（2026-10-03起，全部FMC访问归拢到1ms中断）：
  *   - 上电调用一次FPGA_IO_Init()（内部完成就绪等待、身份校验与四类功能
@@ -44,6 +44,11 @@
 
 #define FPGA_IO_CH0_SYNC_DIAG_ONLY (FPGA_IO_CH0_SYNC_DIAG && !FPGA_IO_CH0_SYNC_CLOSED_LOOP)
 
+/* Read CH2's completed transaction and start its next one in the TIM1 ISR. */
+#ifndef FPGA_IO_CH2_SYNC_CLOSED_LOOP
+#define FPGA_IO_CH2_SYNC_CLOSED_LOOP 0u
+#endif
+
 /* Raw 25-bit CH2 count at mechanical zero. Other targets use encoder zero by default. */
 #ifndef FPGA_IO_CH2_ZERO_COUNT
 #define FPGA_IO_CH2_ZERO_COUNT 0u
@@ -54,26 +59,35 @@
 #ifndef FPGA_IO_CH2_REVERSE_COORDINATE
 #define FPGA_IO_CH2_REVERSE_COORDINATE 0u
 #endif
+#ifndef FPGA_IO_CH2_REVERSE_DAC
+#define FPGA_IO_CH2_REVERSE_DAC FPGA_IO_CH2_REVERSE_COORDINATE
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Pair the encoder coordinate change with the actuator coordinate change. */
+/* DAC polarity is calibrated against motion in the configured encoder coordinate. */
 static inline float FPGA_IO_DAC_Voltage(uint8_t ch, float control_voltage)
 {
-    return (ch == 2u && FPGA_IO_CH2_REVERSE_COORDINATE) ? -control_voltage : control_voltage;
+    return (ch == 2u && FPGA_IO_CH2_REVERSE_DAC) ? -control_voltage : control_voltage;
 }
 
-#if FPGA_IO_CH0_SYNC_DIAG
+#if FPGA_IO_CH0_SYNC_DIAG || FPGA_IO_CH2_SYNC_CLOSED_LOOP
 typedef struct {
     uint32_t ticks;
     uint32_t no_new_sample_ticks;
     uint32_t sequence_gap_ticks;
-} FPGA_IO_Ch0SyncDiag_t;
+} FPGA_IO_EncoderSyncDiag_t;
 
 /* Keil Watch counters. The first valid frame establishes the sequence baseline. */
+#if FPGA_IO_CH0_SYNC_DIAG
+typedef FPGA_IO_EncoderSyncDiag_t FPGA_IO_Ch0SyncDiag_t;
 extern volatile FPGA_IO_Ch0SyncDiag_t fpga_ch0_sync_diag;
+#endif
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+extern volatile FPGA_IO_EncoderSyncDiag_t fpga_ch2_sync_diag;
+#endif
 #endif
 
 /* FPGA_IO_Init返回值：0=全部成功；否则对应阶段bit置位 */
@@ -99,8 +113,20 @@ typedef struct {
     uint16_t error_count;   /* 错误帧计数（0xFFFF饱和） */
     uint16_t window_seq;    /* 本批数据来自0x90窗口的哪个发布序号（15位） */
     uint8_t  new_sample;    /* 1=该路自身sample_seq变化且尚未被FPGA_IO_ENC_Data()读取 */
-    uint8_t  online;        /* 1=该路历史上有过有效数据 */
+    uint8_t  online;        /* 历史有效状态位；CH2在故障后由下一笔新有效帧恢复 */
 } FPGA_IO_Enc_t;
+
+static inline int FPGA_IO_ENC_StatusValid(uint16_t status)
+{
+    const uint16_t good = (1u << 0) | (1u << 1) | (1u << 3);
+    const uint16_t errors = (1u << 4) | (1u << 9);
+    return (status & (good | errors)) == good;
+}
+
+static inline int FPGA_IO_ENC_FeedbackValid(const FPGA_IO_Enc_t *sample)
+{
+    return sample != 0 && sample->online && FPGA_IO_ENC_StatusValid(sample->status);
+}
 
 /*---------------------------------------------------------------------------
  * 初始化与周期服务

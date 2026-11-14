@@ -44,6 +44,8 @@ private slots:
     void sessionContractKeepsSafetyCommandsAvailable();
     void motionRequiresFreshClosedLoopFeedback();
     void rawMotionCannotBypassFeedbackGate();
+    void ch2AllowsCommandsAboveFiveDegreesPerSecond();
+    void ch2OverspeedProtectionIsVisible();
     void motionIsNeverQueuedForLaterReplay();
     void priorityCommandsRespectPartialFrameBoundaries();
     void partialWriteTimeoutCancelsUrgentAndMotionQueue();
@@ -181,7 +183,7 @@ void GuiTests::actualPidReadbackAndAxisIsolation(){
     MainWindow w;w.startDemo();w.m_demoTimer.stop();const double pending=w.m_p->value();
     tt::ActualParameters d;d.axis=0;d.value[0]=.125;d.value[1]=.02;d.shape=1;d.revision=37;w.ingestParameters(d);
     QCOMPARE(w.m_p->value(),pending);QVERIFY(w.m_actualValues->text().contains("0.125000"));QVERIFY(w.m_actualValues->text().contains("37"));
-    w.m_axis->setCurrentIndex(2);QVERIFY(w.m_actualValues->text().contains(QStringLiteral("尚未收到")));QCOMPARE(w.m_rateShape->currentIndex(),0);
+    w.m_axis->setCurrentIndex(2);QVERIFY(w.m_actualValues->text().contains(QStringLiteral("尚未收到")));QCOMPARE(w.m_rateShape->currentIndex(),1);
     d.axis=2;d.value[0]=.005;d.revision=9;w.ingestParameters(d);QVERIFY(w.m_actualValues->text().contains("0.005000"));
     w.m_axis->setCurrentIndex(0);QVERIFY(w.m_actualValues->text().contains("0.125000"));QCOMPARE(w.m_rateShape->currentIndex(),1);
     w.m_axes[0].lastActual=-3;w.refreshRateTest();QVERIFY(w.m_actualValues->text().contains(QStringLiteral("尚未收到")));
@@ -273,6 +275,48 @@ void GuiTests::rawMotionCannotBypassFeedbackGate(){
     QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("不能与停车")));QVERIFY(!w.m_log->toPlainText().contains("TX"));
     w.m_rawOpcode[0]->setCurrentIndex(0);w.m_rawOpcode[2]->setCurrentIndex(w.m_rawOpcode[2]->findData(0x65));w.m_lastFeedback-=1;
     w.m_log->clear();raw->click();QVERIFY(w.m_log->toPlainText().contains("TX"));QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::ch2AllowsCommandsAboveFiveDegreesPerSecond(){
+    MainWindow w;
+    w.m_axis->setCurrentIndex(2);
+    w.startDemo();w.m_demoTimer.stop();
+    tt::Telemetry telemetry;telemetry.status[2]=0x20;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    auto frame=[&]{return QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());};
+    auto *raw=w.findChild<QPushButton *>("sendRawCommand");
+
+    w.m_vmax->setValue(10);w.m_log->clear();w.sendNumber("PSEL",w.m_pos);
+    QCOMPARE(frame().mid(25,4),QByteArray::fromHex("000f4240"));
+    w.m_vel->setValue(-10);w.m_log->clear();w.sendNumber("VSEL",w.m_vel);
+    QCOMPARE(frame().mid(21,4),QByteArray::fromHex("fff0bdc0"));
+
+    for(int opcode:{0x61,0x63,0x69}){
+        w.m_rawOpcode[2]->setCurrentIndex(w.m_rawOpcode[2]->findData(opcode));
+        w.m_rawP1[2]->setValue(10);w.m_rawP2[2]->setValue(10);
+        w.m_log->clear();raw->click();
+        const auto sent=frame();
+        QCOMPARE(sent.size(),32);
+        QCOMPARE(quint8(sent.at(20)),quint8(opcode));
+        QCOMPARE(sent.mid(opcode==0x69?21:25,4),QByteArray::fromHex("000f4240"));
+    }
+
+    const auto vmax=tt::buildMotionParameter(3,1,10,nullptr);
+    QVERIFY(!vmax.isEmpty());
+    w.m_log->clear();w.send(vmax,QStringLiteral("CH2 vmax"));
+    QCOMPARE(frame(),vmax);
+    QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::ch2OverspeedProtectionIsVisible(){
+    MainWindow w;w.m_axis->setCurrentIndex(2);w.startDemo();w.m_demoTimer.stop();
+    tt::Telemetry telemetry;telemetry.status[2]=0x89;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    tt::ActualParameters parameters;parameters.axis=2;parameters.lastError=18;w.ingestParameters(parameters);
+    tt::DebugData debug;debug.axis=2;debug.lastError=18;w.ingestDebug(debug);
+    w.updateUi();
+    const auto message=QStringLiteral("CH2超速保护（已撤使能）");
+    QVERIFY(w.m_actualValues->text().contains(message));
+    QVERIFY(w.m_debugLabel->text().contains(message));
+    QVERIFY(w.m_dashboard->m_liveStatus->text().contains(message));
 }
 void GuiTests::motionIsNeverQueuedForLaterReplay(){
     MainWindow w;w.m_axis->setCurrentIndex(2);w.startDemo();w.m_demoTimer.stop();tt::Telemetry t;t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));
@@ -386,18 +430,20 @@ void GuiTests::planningCsvSupportsOldAndNewFrames(){
     const auto ch0=lines[2].split(',');QCOMPARE(ch0.size(),29);QCOMPARE(ch0[28],QByteArray("0"));QCOMPARE(ch0[9],QByteArray("17.000000000"));
 }
 void GuiTests::axisInputsAndPidStaySeparate(){
-    MainWindow w;w.m_log->clear();w.m_pos->setValue(17);w.m_vel->setValue(-2);w.m_vmax->setValue(3);w.m_velAcc->setValue(4);
+    MainWindow w;w.m_log->clear();w.m_pos->setValue(17);w.m_vel->setValue(-8);w.m_vmax->setValue(9);w.m_velAcc->setValue(4);
     w.m_acc->setValue(5);w.m_dec->setValue(6);w.m_jerk->setValue(7);w.m_extensions->setChecked(true);
     w.m_p->setValue(.003);w.m_i->setValue(.04);w.m_d->setValue(.1);w.m_pidLoop->setCurrentIndex(1);w.m_p->setValue(6);w.m_d->setValue(16);
-    w.m_axisTabs->setCurrentIndex(1);QCOMPARE(w.m_axis->currentIndex(),2);QCOMPARE(w.m_pos->value(),0.0);QCOMPARE(w.m_vel->value(),10.0);
+    w.m_axisTabs->setCurrentIndex(1);QCOMPARE(w.m_axis->currentIndex(),2);QCOMPARE(w.m_pos->value(),0.0);QCOMPARE(w.m_vel->value(),10.0);QCOMPARE(w.m_vmax->value(),10.0);
+    QCOMPARE(w.m_vel->minimum(),-2000.0);QCOMPARE(w.m_vel->maximum(),2000.0);QCOMPARE(w.m_vmax->maximum(),2000.0);
     QVERIFY(!w.m_extensions->isChecked());QCOMPARE(w.m_pidLoop->currentIndex(),0);QCOMPARE(w.m_p->value(),.001);
-    w.m_pos->setValue(123);w.m_vel->setValue(8);w.m_vmax->setValue(9);w.m_velAcc->setValue(11);w.m_acc->setValue(12);w.m_dec->setValue(13);w.m_jerk->setValue(14);
+    w.m_pos->setValue(123);w.m_vel->setValue(8);w.m_vmax->setValue(7);w.m_velAcc->setValue(11);w.m_acc->setValue(12);w.m_dec->setValue(13);w.m_jerk->setValue(14);
     w.m_p->setValue(.008);w.m_i->setValue(.09);w.m_d->setValue(.2);w.m_pidLoop->setCurrentIndex(1);w.m_p->setValue(8);w.m_d->setValue(18);
-    w.m_axisTabs->setCurrentIndex(0);QCOMPARE(w.m_pos->value(),17.0);QCOMPARE(w.m_vel->value(),-2.0);QCOMPARE(w.m_vmax->value(),3.0);QCOMPARE(w.m_velAcc->value(),4.0);
+    w.m_axisTabs->setCurrentIndex(0);QCOMPARE(w.m_pos->value(),17.0);QCOMPARE(w.m_vel->value(),-8.0);QCOMPARE(w.m_vmax->value(),9.0);QCOMPARE(w.m_velAcc->value(),4.0);
+    QCOMPARE(w.m_vel->minimum(),-2000.0);QCOMPARE(w.m_vel->maximum(),2000.0);QCOMPARE(w.m_vmax->maximum(),2000.0);
     QCOMPARE(w.m_acc->value(),5.0);QCOMPARE(w.m_dec->value(),6.0);QCOMPARE(w.m_jerk->value(),7.0);QVERIFY(w.m_extensions->isChecked());
     QCOMPARE(w.m_pidLoop->currentIndex(),1);QCOMPARE(w.m_p->value(),6.0);QCOMPARE(w.m_d->value(),16.0);
     w.m_pidLoop->setCurrentIndex(0);QCOMPARE(w.m_p->value(),.003);QCOMPARE(w.m_i->value(),.04);QCOMPARE(w.m_d->value(),.1);
-    w.m_axisTabs->setCurrentIndex(1);QCOMPARE(w.m_pos->value(),123.0);QCOMPARE(w.m_vel->value(),8.0);QCOMPARE(w.m_vmax->value(),9.0);QCOMPARE(w.m_velAcc->value(),11.0);
+    w.m_axisTabs->setCurrentIndex(1);QCOMPARE(w.m_pos->value(),123.0);QCOMPARE(w.m_vel->value(),8.0);QCOMPARE(w.m_vmax->value(),7.0);QCOMPARE(w.m_velAcc->value(),11.0);
     QCOMPARE(w.m_acc->value(),12.0);QCOMPARE(w.m_dec->value(),13.0);QCOMPARE(w.m_jerk->value(),14.0);QCOMPARE(w.m_p->value(),8.0);QCOMPARE(w.m_d->value(),18.0);
     w.m_pidLoop->setCurrentIndex(0);QCOMPARE(w.m_p->value(),.008);QCOMPARE(w.m_i->value(),.09);QCOMPARE(w.m_d->value(),.2);
     QVERIFY(!w.m_log->toPlainText().contains("TX"));QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());

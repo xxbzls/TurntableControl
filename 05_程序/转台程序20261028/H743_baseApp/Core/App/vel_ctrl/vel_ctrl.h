@@ -10,7 +10,7 @@
  *       DAC0/编码器CH0/PC12；DAC2/编码器CH2/PC10；两轴EnDat均为25位。
  *       无Axis后缀接口固定操作CH2；CH0须先确认接线才能使能。
  * 结构：目标斜坡 → PID（Kp/Ki/Kd，clamping抗饱和）→ DAC → 驱动器 → 电机
- *       ← 对应轴编码器测速（CH0为工程指定窗口滑动平均，CH2为一阶低通）
+ *       ← 对应轴编码器测速（默认一阶低通，CH0对照工程可选择其他估计器）。
  * 节拍：1ms，FPGA_IO_1msIsrService() 之后依次调用两轴1msIsrAxis。
  *
  * 设计原则：只有一个PID，没有模式状态机/前馈/摩擦补偿。
@@ -33,6 +33,9 @@
 #define VEL_CTRL_ENC_BITS          25u        /* CH0/CH2 EnDat 25位 */
 #define VEL_CTRL_ENC_MODULO        (1u << VEL_CTRL_ENC_BITS)
 #define VEL_CTRL_VEL_LPF_ALPHA     0.5f       /* 测速一阶低通系数 */
+#ifndef VEL_CTRL_CH0_LPF_ALPHA
+#define VEL_CTRL_CH0_LPF_ALPHA     VEL_CTRL_VEL_LPF_ALPHA
+#endif
 #ifndef VEL_CTRL_CH0_PLL_ENABLE
 #define VEL_CTRL_CH0_PLL_ENABLE     0u
 #endif
@@ -72,8 +75,7 @@
 #ifndef VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE
 #define VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE 0u
 #endif
-/* Correct I only for the selected legacy-IIR experiment. CH2, moving-average
- * projects and the alternate PID core keep their existing control path. */
+/* Correct CH0 I when using its legacy IIR feedback path. */
 #define VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE \
     (VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE && !VEL_CTRL_CH0_AVERAGE_ENABLE && !VEL_CTRL_CH0_PID_CORE)
 #define VEL_CTRL_OUT_V_LIMIT       5.0f       /* 输出电压限幅（V） */
@@ -81,6 +83,7 @@
 #define VEL_CTRL_DEF_ACC_DPS2      10.0f      /* 默认速度模式加速度（°/s²）；1ms指令增量0.01°/s */
 #define VEL_CTRL_WD_FREEZE_MS      100u       /* 编码器seq冻结此时长→看门狗停机 */
 #define VEL_CTRL_EN_PENDING_MS     2u         /* 使能时序：0V等2拍再置轴使能 */
+#define VEL_CTRL_ENABLE_FEEDBACK_INVALID (-2) /* 同步闭环缺少可用的编码器反馈 */
 
 #define VEL_CTRL_DEF_KP            0.001f
 #define VEL_CTRL_DEF_KI            0.02f
@@ -90,16 +93,16 @@
 
 typedef struct {
     uint8_t enabled;                /* 对应轴驱动器使能状态 */
-    uint8_t watchdog;               /* 1=曾因编码器冻结触发看门狗停机 */
+    uint8_t watchdog;               /* 1=编码器反馈故障停机 */
     float   target_set;             /* 用户设定目标（°/s） */
     float   target_ramp;            /* 斜坡后的当前目标（°/s） */
-    float   vel_dps;                /* 控制/实时显示同源：CH0为窗口平均，CH2为IIR（°/s） */
+    float   vel_dps;                /* 控制使用的测速值（°/s） */
     float   out_v;                  /* 当前输出电压（V） */
 } VelCtrl_Status_t;
 
 void VelCtrl_Init(void);            /* 主循环初始化（FPGA_IO_Init之后） */
 void VelCtrl_1msIsr(void);          /* 仅1ms中断上下文，FPGA服务之后调用 */
-int  VelCtrl_SetTarget(float dps);  /* 设定目标速度（±VEL_CTRL_TARGET_LIMIT，带斜坡） */
+int  VelCtrl_SetTarget(float dps);  /* CH2目标速度（带斜坡） */
 void VelCtrl_SetTargetFast(float dps);  /* 设定目标速度（无斜坡直达，位置环用） */
 int VelCtrl_SetAcceleration(float dps2); /* 速度模式加速度；不改变位置规划参数。 */
 int  VelCtrl_SetPid(float kp, float ki, float kd);  /* 在线改PID */
@@ -120,13 +123,13 @@ void VelCtrl_1msIsrAxis(uint8_t axis);
 void VelCtrl_SetOutputHoldAxis(uint8_t axis, uint8_t hold);
 /* ISR-only position hold: freeze I without clearing bias, disabling DAC or P/D. */
 void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold);
-/* ISR-only, CH0 legacy PI terminal candidate. Width is in deg/s, not volts.
+/* ISR-only terminal correction for the legacy PID core. Width is in deg/s.
  * Zero restores normal I; no integral state or output is reset by this API. */
 void VelCtrl_SetIntegralDeadbandAxis(uint8_t axis, float width_dps);
 /* ISR-only candidate: release I slowly inside the existing half-arcsecond band.
  * Position writer must request it anew after each terminal command. */
 void VelCtrl_SetTerminalReleaseAxis(uint8_t axis, uint8_t request);
-/* ISR-only CH0 terminal stall hint: -1/0/+1 position correction direction. */
+/* ISR-only terminal stall hint: -1/0/+1 position correction direction. */
 void VelCtrl_SetBiasRecoveryAxis(uint8_t axis, int8_t direction);
 int VelCtrl_SetTargetAxis(uint8_t axis, float dps);
 void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps);
@@ -138,7 +141,7 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en);
 void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st);
 
 #define VEL_CTRL_DEF_JERK_DPS3 10.0f
-/* Shape=0 legacy linear; shape=1 jerk limited. CH0 defaults 1, CH2 defaults 0. */
+/* Shape=0 linear; shape=1 jerk limited. Cascaded axes default to shape=1. */
 typedef struct {
     /* lpf_alpha<0 is average window ms; 0 is legacy 10ms; (0,1] is IIR; >1 is PLL rad/s. */
     float kp,ki,kd,acceleration,jerk,lpf_alpha,i_limit;

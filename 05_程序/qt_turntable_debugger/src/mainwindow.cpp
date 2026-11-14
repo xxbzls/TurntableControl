@@ -44,7 +44,7 @@ const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中�
 }
 MainWindow::MainWindow(QWidget *parent):QMainWindow(parent) {
     setWindowTitle(QStringLiteral("转台调试台 · 20261107 实时控制·显示平均分离版"));resize(1560,1080);
-    m_axes[2].rateShape=0;m_clock.start();m_localTargets.fill(NaN);m_samples.reserve(65000);buildUi();refreshPorts();changeProfile();
+    m_clock.start();m_localTargets.fill(NaN);m_samples.reserve(65000);buildUi();refreshPorts();changeProfile();
     m_uiTimer.setInterval(33);connect(&m_uiTimer,&QTimer::timeout,this,&MainWindow::updateUi);m_uiTimer.start();
     m_demoTimer.setInterval(10);connect(&m_demoTimer,&QTimer::timeout,this,&MainWindow::demoTick);
     m_txTimer.setSingleShot(true);m_txTimer.setInterval(1200);
@@ -491,7 +491,7 @@ void MainWindow::refreshDebugView(){
         const QStringList errors={QStringLiteral("无"),QStringLiteral("轴未实现"),QStringLiteral("参数非法"),QStringLiteral("指令未实现"),QStringLiteral("未使能/编码器无有效反馈"),QStringLiteral("队列满"),QStringLiteral("运行期编码器配置不支持"),QStringLiteral("位置运动中拒绝换指令"),QStringLiteral("初始化未就绪"),QStringLiteral("切换模式前需停车"),QStringLiteral("CH0输出接线未确认"),QStringLiteral("采样忙/需退出闭环"),QStringLiteral("采样中参数锁定"),QStringLiteral("采样ID/轴不匹配"),QStringLiteral("PID Flash写入失败"),QStringLiteral("PID Flash分区/芯片不支持"),QStringLiteral("直驱试验拒绝旧位置PID/Flash保存"),QStringLiteral("直驱试验保护触发，CH0已停机")};
         m_debugLabel->setText(QStringLiteral("%1 | 设备tick=%2ms | 调试序号=%3 | zone=%4（0串级纠偏/1微步/2积分保持/3位置直驱候选）| busy=%5 | 到位=%6 | 使能=%7 | 看门狗=%8\n采样序号=%9 | 编码器状态=0x%10 | 错误帧=%11 | 最近拒绝原因=%12 | 拒绝计数低字节=%13")
             .arg(axis).arg(d.tick).arg(d.sequence).arg(d.zone).arg(d.busy).arg(d.inPosition).arg(d.enabled).arg(d.watchdog).arg(d.sampleSequence)
-            .arg(d.encoderStatus,4,16,QChar('0')).arg(d.encoderErrors).arg(d.lastError<errors.size()?errors[d.lastError]:QString::number(d.lastError)).arg(d.rejectedLowByte));
+            .arg(d.encoderStatus,4,16,QChar('0')).arg(d.encoderErrors).arg(d.lastError<errors.size()?errors[d.lastError]:tt::rejectionCodeText(d.lastError)).arg(d.rejectedLowByte));
     }
     refreshPlanningReadback();
 }
@@ -689,6 +689,8 @@ bool MainWindow::motionReady(int axis,QString *why)const{
         *why=QStringLiteral("未发送运动：CH%1闭环反馈缺失或已超时，请等待新鲜状态反馈后重新操作；指令未缓存。").arg(axis);return false;}
     if(m_feedbackGeneration<m_axes[axis].requiredFeedbackGeneration||!(m_latest.status[axis]&0x20)){
         *why=QStringLiteral("未发送运动：尚未收到CH%1已闭环的新反馈；使能提交不代表已执行，请确认反馈后重新操作，指令未缓存。").arg(axis);return false;}
+    if(m_latest.status[axis]&0x80){
+        *why=QStringLiteral("未发送运动：CH%1反馈报警，请先检查本轴状态。").arg(axis);return false;}
     return true;
 }
 bool MainWindow::directPositionCandidate(int axis)const{
@@ -794,8 +796,12 @@ QWidget *MainWindow::buildRateTestTab(){
         if(send(tt::buildMotionParameter(m_selectedAxis+1,6,m_rateJerk->value(),&error),axisNames[m_selectedAxis]+QStringLiteral(" 速度jerk")))
             send(tt::buildMotionParameter(m_selectedAxis+1,7,m_rateShape->currentIndex(),&error),axisNames[m_selectedAxis]+QStringLiteral(" 速度斜坡方式"));
     });
-    auto *note=new QLabel(QStringLiteral("CH0上电默认S曲线，CH2默认原直线斜坡。输入框是待发送值，以D4实际回读为准。两种斜坡对比时保持PID、目标速度和加速度一致。"));note->setWordWrap(true);l->addWidget(note);
-    m_captureMode=new QComboBox;m_captureMode->addItems({QStringLiteral("手动冻结：保留最近2.048s"),QStringLiteral("自动：斜坡结束后再采1.024s")});m_captureMode->setCurrentIndex(1);l->addWidget(m_captureMode);
+    auto *note=new QLabel(QStringLiteral("斜坡选项为待发送值，主板当前方式以 D4 实际回读为准。对比两种斜坡时保持 PID、目标速度和加速度一致。"));note->setWordWrap(true);l->addWidget(note);
+    m_captureMode=new QComboBox;
+    m_captureMode->addItem(QStringLiteral("手动冻结：保留最近2.048s"),tt::CaptureManual);
+    m_captureMode->addItem(QStringLiteral("自动：斜坡结束后再采1.024s"),tt::CaptureRateSettled);
+    m_captureMode->addItem(QStringLiteral("自动：CH0 保持异常（连续到位10秒后，残差超过0.6角秒或掉标）"),tt::CaptureCh0Hold);
+    m_captureMode->setCurrentIndex(1);l->addWidget(m_captureMode);
     m_captureStatus=new QLabel;m_captureStatus->setObjectName("captureStatus");m_captureStatus->setWordWrap(true);l->addWidget(m_captureStatus);
     auto *arm=button(QStringLiteral("准备采样当前轴（不启动运动）"),l);connect(arm,&QPushButton::clicked,this,[this]{captureAction(0);});
     auto *freeze=button(QStringLiteral("冻结当前轴采样"),l);connect(freeze,&QPushButton::clicked,this,[this]{captureAction(1);});
@@ -823,7 +829,7 @@ void MainWindow::refreshRateTest(){
         .arg(axisNames[m_selectedAxis],fresh?QStringLiteral("主板实际回读"):QStringLiteral("回读超时/已断开，仅历史值")).arg(d.revision).arg(d.tick)
         .arg(display(d.value[0])).arg(display(d.value[1])).arg(display(d.value[2])).arg(display(d.value[3])).arg(display(d.value[4])).arg(display(d.value[5]))
         .arg(display(d.value[6])).arg(display(d.value[7])).arg(d.shape?QStringLiteral("S曲线"):QStringLiteral("直线斜坡"))
-        .arg(measurement).arg(display(d.value[13])).arg(display(d.value[9])).arg(display(d.value[10])).arg(display(d.value[11])).arg(display(d.value[12])).arg(d.lastError));
+        .arg(measurement).arg(display(d.value[13])).arg(display(d.value[9])).arg(display(d.value[10])).arg(display(d.value[11])).arg(display(d.value[12])).arg(tt::rejectionCodeText(d.lastError)));
     if(s.lastActual<0)m_pidActual->setText(QStringLiteral("实际PID：等待D4回读（输入框为待发送值）"));
     else {int base=m_pidLoop->currentIndex()==0?0:3;m_pidActual->setText(QStringLiteral("%1 实际PID%2：P=%3，I=%4，D=%5").arg(axisNames[m_selectedAxis],fresh?QString():QStringLiteral("（历史）")).arg(display(d.value[base])).arg(display(d.value[base+1])).arg(display(d.value[base+2])));}
     m_actualValues->setStyleSheet(fresh?"color:#176b50":"color:#a54d28");
@@ -898,7 +904,9 @@ void MainWindow::captureAction(int op){
     if(m_exporting){log(QStringLiteral("导出中，先取消导出再操作采样。"));return;}
     if(profile()!=tt::Profile::Document||s.lastActual<0||m_clock.nsecsElapsed()/1e9-s.lastActual>2){log(QStringLiteral("需要新鲜的D4回读才能操作采样。"));return;}
     if(op!=0&&(d.captureAxis!=m_selectedAxis||!d.captureState)){log(QStringLiteral("当前轴没有可操作的采样；请查看采样轴。"));return;}
-    send(tt::buildCaptureCommand(m_selectedAxis+1,op,d.captureId,0,m_captureMode->currentIndex()),axisNames[m_selectedAxis]+QStringLiteral(" D5采样操作 %1").arg(op));
+    const int mode=op==0?m_captureMode->currentData().toInt():tt::CaptureManual;
+    if(mode==tt::CaptureCh0Hold&&m_selectedAxis!=0){log(QStringLiteral("请切到方位 CH0，再准备保持异常采样。"));return;}
+    send(tt::buildCaptureCommand(m_selectedAxis+1,op,d.captureId,0,mode),axisNames[m_selectedAxis]+QStringLiteral(" D5采样操作 %1").arg(op));
 }
 bool MainWindow::startCaptureExport(const QString &path){
     if(m_exporting)return false;const auto &s=m_axes[m_selectedAxis];const auto &d=s.actual;
