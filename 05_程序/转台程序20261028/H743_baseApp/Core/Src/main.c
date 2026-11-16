@@ -26,7 +26,6 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
 #include "../../Core/App/app_task/app_task.h"
 
 /* USER CODE END Includes */
@@ -71,6 +70,7 @@ static void MPU_Config_FMC(void);
 int main(void)
 {
   /* USER CODE BEGIN 1 */
+  App_Watchdog_StartBoot();
 
   /* USER CODE END 1 */
 
@@ -196,6 +196,20 @@ void SystemClock_Config(void)
 
 /* USER CODE BEGIN 4 */
 
+/* 仅依赖MCU片内寄存器。复位前禁止执行任何可能重新置高使能的控制代码。 */
+void App_FaultSafeState(void)
+{
+  __disable_irq();
+  /* 确保GPIOC可写。若尚未初始化为输出，此写入先清使能脚的输出锁存。 */
+  RCC->AHB4ENR |= RCC_AHB4ENR_GPIOCEN;
+  (void)RCC->AHB4ENR;
+  GPIOC->BSRR = (uint32_t)(F_INNER_ENABLE_OUT_Pin | F_MID_ENABLE_OUT_Pin | F_OUTER_ENABLE_OUT_Pin) << 16;
+  __DSB();
+  for (;;) {
+    __NOP();
+  }
+}
+
 /* FMC is a register-mapped peripheral, not normal cacheable SRAM.  Mark the
  * complete Bank1 window as non-cacheable/non-bufferable Device memory so the
  * Cortex-M7 cannot speculate, combine, or retain accesses to FPGA registers. */
@@ -230,11 +244,7 @@ static void MPU_Config_FMC(void)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-    /* User can add his own implementation to report the HAL error return state */
-    __disable_irq();
-    while (1)
-    {
-    }
+  App_FaultSafeState();
   /* USER CODE END Error_Handler_Debug */
 }
 

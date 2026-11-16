@@ -55,8 +55,9 @@ void functionCycle(){
     PosCtrl_1msIsr(velocityMode==0u&&status().enabled?1u:0u);
     Binary_AfterControl(velocityMode);
 }
-void axesFunctionCycle(){
-    ++appTick;for(uint8_t axis=0;axis<3;++axis)++axisEncoder(axis).sample_seq;
+void axesFunctionCycle(int heldAxis=-1){
+    ++appTick;
+    for(uint8_t axis=0;axis<3;++axis)if(axis!=heldAxis)++axisEncoder(axis).sample_seq;
     Binary_BeforeControlAxes();VelCtrl_1msIsrAxis(0);VelCtrl_1msIsrAxis(2);
     for(uint8_t axis:{uint8_t(0),uint8_t(2)})
         PosCtrl_1msIsrAxis(axis,Binary_VelocityMode(axis)==0u&&axisStatus(axis).enabled?1u:0u);
@@ -106,6 +107,7 @@ void forceRequest(int direction){
 }
 extern "C" {
 uint8_t FPGA_IO_Ready(void){return fpgaReady?1:0;}
+uint8_t FPGA_IO_Fault(void){return 0;}
 void HAL_GPIO_WritePin(void *port,uint16_t pin,GPIO_PinState state){
     if(port==F_INNER_ENABLE_OUT_GPIO_Port&&pin==F_INNER_ENABLE_OUT_Pin)enablePin0=state;
     else if(port==F_OUTER_ENABLE_OUT_GPIO_Port&&pin==F_OUTER_ENABLE_OUT_Pin)enablePin=state;
@@ -119,6 +121,7 @@ uint16_t Uart_rxData_get(int,uint8_t *bytes,uint16_t size){
 int Uart_tx_busy(int){return 0;}
 void Uart_send(int,uint8_t *bytes,uint16_t size){uartTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);}
 uint32_t App_Timer1_GetTick(void){return appTick;}
+void App_Watchdog_ReportMainProgress(void){}
 int FPGA_IO_DAC_Set(uint8_t channel,uint16_t code){if(channel!=0&&channel!=2){invalidHardwareWrite=true;return -1;}dacCodes[channel]=code;++dacWrites[channel];return 0;}
 void FPGA_IO_DAC_WriteIsr(uint8_t channel,uint16_t code){if(channel!=0&&channel!=2){invalidHardwareWrite=true;return;}dacCodes[channel]=code;++dacWrites[channel];}
 }
@@ -149,6 +152,21 @@ private slots:
         receiveControl(tt::buildPidStorage(1,1,123,0));Binary_BeforeControlAxes();Binary_AfterControlAxes();
         tt::Parser parser;bool rejected=false;for(const auto &p:parser.feed(uartTx))if(p.kind==tt::Packet::Storage){QCOMPARE(p.storage.result,quint8(2));rejected=true;}
         QVERIFY(rejected);appTick+=2;Binary_PersistenceTask();QCOMPARE(pid_mock_erases,0u);
+    }
+
+    void overflowingVelocityPidDisablesBeforeDacClamps(){
+        for(uint8_t axis:{uint8_t(0),uint8_t(2)}){
+            tickAxis(axis);
+            QCOMPARE(VelCtrl_EnableAxis(axis,1),0);
+            tickAxis(axis);tickAxis(axis);
+            QCOMPARE(axisStatus(axis).enabled,uint8_t(1));
+            QCOMPARE(VelCtrl_SetPidAxis(axis,std::numeric_limits<float>::max(),0,0),0);
+            VelCtrl_SetTargetFastAxis(axis,4.0f);
+            tickAxis(axis);
+            QCOMPARE(axisStatus(axis).enabled,uint8_t(0));
+            QCOMPARE(axisStatus(axis).watchdog,uint8_t(1));
+            QCOMPARE(dacCodes[axis],uint16_t(0x8000u));
+        }
     }
 
     void ch0OneArcsecondArrival_data(){
@@ -242,7 +260,7 @@ private slots:
         QCOMPARE(dacWrites[2]-writes,100u); // The velocity loop remains the DAC writer at arrival.
         // The release window can unwind 2 mV in 100 ms while retaining load bias.
         QVERIFY(std::abs(axisStatus(2).out_v-.12f)<.003f);
-        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]<32767u : dacCodes[2]>32767u);
+        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]<32768u : dacCodes[2]>32768u);
         QCOMPARE(axisStatus(0).out_v,0.f);
     }
 #endif
@@ -446,14 +464,16 @@ private slots:
         QVERIFY(axisStatus(0).out_v>before.i_candidate);
     }
     void ch0OpposingBiasRecoveryIsBoundedAndModeScoped(){
+        tickBoth();
         for(uint8_t axis:{uint8_t(0),uint8_t(2)}){
-            VelCtrl_SetPidAxis(axis,.4f,.44f,0);VelCtrl_EnableAxis(axis,1);
+            VelCtrl_SetPidAxis(axis,.4f,.44f,0);QCOMPARE(VelCtrl_EnableAxis(axis,1),0);
             tickAxis(axis);tickAxis(axis);VelCtrl_SetTargetFastAxis(axis,-.1f);
+            QCOMPARE(axisStatus(axis).enabled,uint8_t(1));
             for(int i=0;i<5000;++i)tickAxis(axis);
             VelCtrl_SetTargetFastAxis(axis,0);
         }
         VelCtrl_Diagnostics_t a,b,c;VelCtrl_GetDiagnosticsAxis(0,&a);
-        VelCtrl_SetBiasRecoveryAxis(0,1);VelCtrl_SetBiasRecoveryAxis(2,1);
+        VelCtrl_SetBiasRecoveryAxis(0,1);
         VelCtrl_GetDiagnosticsAxis(2,&c);
         for(int i=0;i<500;++i)tickBoth();
         VelCtrl_GetDiagnosticsAxis(0,&b);
@@ -740,7 +760,7 @@ private slots:
         VelCtrl_SetTargetAxis(0,-3);
         for(int n=0;n<2800;++n){if(n==300)VelCtrl_SetTargetAxis(0,1);tickBoth();trace.append(axisStatus(0).target_ramp);}
         QVERIFY(trace.bounded(10,10,10));QCOMPARE(axisStatus(0).target_ramp,1.f);
-        VelCtrl_EnableAxis(0,0);QCOMPARE(axisStatus(0).target_ramp,0.f);QCOMPARE(enablePin0,GPIO_PIN_RESET);tickBoth();QCOMPARE(dacCodes[0],uint16_t(32767));
+        VelCtrl_EnableAxis(0,0);QCOMPARE(axisStatus(0).target_ramp,0.f);QCOMPARE(enablePin0,GPIO_PIN_RESET);tickBoth();QCOMPARE(dacCodes[0],uint16_t(32768));
         QCOMPARE(axisStatus(2).enabled,uint8_t(0));
     }
     void actualParametersAndAutomaticCaptureEndToEnd(){
@@ -939,7 +959,7 @@ private slots:
         functionCycle();QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(enablePin,GPIO_PIN_SET);
         // The rate frame was consumed while enable was pending. It must stay
         // rejected instead of being retained and replayed when enable finishes.
-        for(int i=0;i<60;++i){functionCycle();QCOMPARE(status().target_set,0.f);QCOMPARE(status().target_ramp,0.f);}
+        for(int i=0;i<110;++i){functionCycle();QCOMPARE(status().target_set,0.f);QCOMPARE(status().target_ramp,0.f);}
         QCOMPARE(latestBinaryError(),4);
         receiveControl(controlFrame(0x69,10,10));functionCycle();
         QCOMPARE(velocityMode,uint8_t(1));QCOMPARE(status().target_set,10.f);
@@ -962,7 +982,7 @@ private slots:
         receiveControl(controlFrame(0x69,2,10));functionCycle();
         QCOMPARE(velocityMode,uint8_t(1));QCOMPARE(status().target_set,2.f);
         QCOMPARE(positionStatus().active,uint8_t(0));
-        for(int i=0;i<60;++i)functionCycle();QCOMPARE(latestBinaryError(),0);
+        for(int i=0;i<110;++i)functionCycle();QCOMPARE(latestBinaryError(),0);
     }
     void zeroVelocityRecoversStationaryPositionResidualWithoutRelayCycle(){
         std::array<tt::AxisCommand,3> a;setAxisAngle(0,90);a[0]={0x64,0,0};receiveControl(axesControlFrame(a));for(int i=0;i<5;++i)axesFunctionCycle();
@@ -981,7 +1001,7 @@ private slots:
         receiveControl(controlFrame(0x69,2,10));functionCycle();
         QCOMPARE(velocityMode,uint8_t(0));QCOMPARE(positionStatus().target,1.f);
         double angle=0.;
-        for(int i=0;i<60;++i){angle+=status().target_ramp*.001;setAngle(angle);functionCycle();}
+        for(int i=0;i<110;++i){angle+=status().target_ramp*.001;setAngle(angle);functionCycle();}
         QCOMPARE(latestBinaryError(),7);
         bool terminal=false;
         for(int i=0;i<30000;++i){
@@ -1000,12 +1020,12 @@ private slots:
         QVERIFY(std::abs(status().vel_dps)<.1f);
         receiveControl(controlFrame(0x69,2,10));functionCycle();
         QCOMPARE(velocityMode,uint8_t(1));QCOMPARE(status().target_set,2.f);
-        for(int i=0;i<60;++i)functionCycle();QCOMPARE(latestBinaryError(),0);
+        for(int i=0;i<110;++i)functionCycle();QCOMPARE(latestBinaryError(),0);
     }
     void binaryInitializationFailureNeverEnables(){
         fpgaReady=false;Binary_Init();
         receiveControl(controlFrame(0x64)+controlFrame(0x69,10,10));
-        for(int i=0;i<60;++i){functionCycle();QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);}
+        for(int i=0;i<110;++i){functionCycle();QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(status().target_ramp,0.f);}
         QCOMPARE(enablePin,GPIO_PIN_RESET);QCOMPARE(status().target_set,0.f);QCOMPARE(latestBinaryError(),8);
         receiveControl(controlFrame(0x64));for(int i=0;i<60;++i)functionCycle();
         QCOMPARE(status().enabled,uint8_t(0));QCOMPARE(enablePin,GPIO_PIN_RESET);
@@ -1020,7 +1040,7 @@ private slots:
     void axesStartDisabledWithSeparateOutputs(){
         QCOMPARE(axisStatus(0).enabled,uint8_t(0));QCOMPARE(status().enabled,uint8_t(0));
         QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(enablePin,GPIO_PIN_RESET);
-        QCOMPARE(dacCodes[0],uint16_t(32767));QCOMPARE(dacCodes[2],uint16_t(32767));
+        QCOMPARE(dacCodes[0],uint16_t(32768));QCOMPARE(dacCodes[2],uint16_t(32768));
         QCOMPARE(dacWrites[0],1u);QCOMPARE(dacWrites[2],1u);QCOMPARE(dacWrites[1],0u);
         QCOMPARE(axisPositionStatus(0).acc,10.f);QCOMPARE(positionStatus().acc,10.f);
     }
@@ -1039,11 +1059,11 @@ private slots:
         QVERIFY(std::abs(a.target_ramp-1.01f)<.00001f);QVERIFY(std::abs(b.target_ramp+2.02f)<.00001f);
         QVERIFY(std::abs(a.out_v-.25f*a.target_ramp)<.000001f);
         QVERIFY(std::abs(b.out_v-.1f*b.target_ramp)<.000001f);
-        QVERIFY(dacCodes[0]>32767u);
-        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]>32767u : dacCodes[2]<32767u);
+        QVERIFY(dacCodes[0]>32768u);
+        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]>32768u : dacCodes[2]<32768u);
         const auto code2=dacCodes[2];const auto writes2=dacWrites[2];
         QCOMPARE(VelCtrl_EnableAxis(0,0),0);tickAxis(0);
-        QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(dacCodes[0],uint16_t(32767));
+        QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(dacCodes[0],uint16_t(32768));
         QCOMPARE(enablePin,GPIO_PIN_SET);QCOMPARE(dacCodes[2],code2);QCOMPARE(dacWrites[2],writes2);
         QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(status().target_set,-4.f);QCOMPARE(status().target_ramp,b.target_ramp);
         tickBoth();QVERIFY(status().target_ramp<b.target_ramp);QCOMPARE(axisStatus(0).target_ramp,0.f);
@@ -1066,7 +1086,7 @@ private slots:
         const auto writes0=dacWrites[0];VelCtrl_SetOutputHoldAxis(0,1);tickBoth();
         QCOMPARE(axisStatus(0).out_v,0.f);QCOMPARE(axisStatus(0).target_ramp,0.f);QCOMPARE(dacWrites[0],writes0);
         QVERIFY(std::abs(status().out_v-.044f)<.000001f);
-        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]<32767u : dacCodes[2]>32767u);
+        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]<32768u : dacCodes[2]>32768u);
         VelCtrl_SetOutputHoldAxis(0,0);tickBoth();
         QVERIFY(std::abs(axisStatus(0).out_v-.003f)<.000001f);QVERIFY(std::abs(status().out_v-.046f)<.000001f);
     }
@@ -1226,12 +1246,12 @@ private slots:
             QCOMPARE(axisStatus(other).enabled,uint8_t(1));QCOMPARE(axisStatus(other).watchdog,uint8_t(0));
         }
         QCOMPARE(axisStatus(uint8_t(frozen)).enabled,uint8_t(0));QCOMPARE(axisStatus(uint8_t(frozen)).watchdog,uint8_t(1));
-        QCOMPARE(axisStatus(uint8_t(frozen)).target_ramp,0.f);QCOMPARE(dacCodes[frozen],uint16_t(32767));
+        QCOMPARE(axisStatus(uint8_t(frozen)).target_ramp,0.f);QCOMPARE(dacCodes[frozen],uint16_t(32768));
         QCOMPARE(frozen==0?enablePin0:enablePin,GPIO_PIN_RESET);
         QCOMPARE(other==0?enablePin0:enablePin,GPIO_PIN_SET);
-        QCOMPARE(axisStatus(other).target_ramp,other==0?3.f:-4.f);QVERIFY(dacCodes[other]!=32767u);
+        QCOMPARE(axisStatus(other).target_ramp,other==0?3.f:-4.f);QVERIFY(dacCodes[other]!=32768u);
         for(int i=0;i<20;++i){++axisEncoder(other).sample_seq;VelCtrl_1msIsrAxis(0);VelCtrl_1msIsrAxis(2);}
-        QCOMPARE(axisStatus(other).enabled,uint8_t(1));QVERIFY(dacCodes[other]!=32767u);
+        QCOMPARE(axisStatus(other).enabled,uint8_t(1));QVERIFY(dacCodes[other]!=32768u);
     }
     void ch2CommandsAboveFiveRemainIndependentOfCh0(){
         std::array<tt::AxisCommand,3> commands{};
@@ -1274,6 +1294,61 @@ private slots:
         QVERIFY(status().target_ramp>5.f);
     }
 
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    void synchronizedFeedbackHoldsOutputAndTrajectory_data(){
+        QTest::addColumn<int>("axis");
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP
+        QTest::newRow("CH0")<<0;
+#endif
+#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+        QTest::newRow("CH2")<<2;
+#endif
+    }
+    void synchronizedFeedbackHoldsOutputAndTrajectory(){
+        QFETCH(int,axis);
+        const auto channel=uint8_t(axis);
+        auto &sample=axisEncoder(channel);
+        std::array<tt::AxisCommand,3> commands{};
+        commands[axis]={0x64,0,0};
+        receiveControl(axesControlFrame(commands));
+        axesFunctionCycle();axesFunctionCycle();
+        QCOMPARE(axisStatus(channel).enabled,uint8_t(1));
+        commands[axis]={0x61,5,1};
+        receiveControl(axesControlFrame(commands));
+        for(int i=0;i<100;++i)axesFunctionCycle();
+        const auto positionBefore=axisPositionStatus(channel);
+        const auto outputBefore=dacCodes[axis];
+        const auto writesBefore=dacWrites[axis];
+        const auto rampBefore=axisStatus(channel).target_ramp;
+        sample.status=0x13;
+        sample.online=0;
+        axesFunctionCycle(axis);axesFunctionCycle(axis);
+        QCOMPARE(axisStatus(channel).enabled,uint8_t(1));
+        QCOMPARE(dacCodes[axis],outputBefore);
+        QCOMPARE(dacWrites[axis],writesBefore);
+        QCOMPARE(axisStatus(channel).target_ramp,rampBefore);
+        QCOMPARE(axisPositionStatus(channel).ref_pos,positionBefore.ref_pos);
+        QCOMPARE(axisPositionStatus(channel).in_position,positionBefore.in_position);
+        sample.status=0x0b;
+        sample.online=1;
+        axesFunctionCycle();
+        QCOMPARE(axisStatus(channel).enabled,uint8_t(1));
+        VelCtrl_Diagnostics_t diagnostics{};
+        VelCtrl_GetDiagnosticsAxis(channel,&diagnostics);
+        QCOMPARE(diagnostics.sample_delta,uint16_t(3));
+        QVERIFY(dacWrites[axis]>writesBefore);
+
+        // The first returning frame advances FPGA seq by one, but 21 ms have elapsed.
+        const auto writesAfterRecovery=dacWrites[axis];
+        for(int i=0;i<20;++i)axesFunctionCycle(axis);
+        QCOMPARE(dacWrites[axis],writesAfterRecovery);
+        QCOMPARE(axisStatus(channel).enabled,uint8_t(1));
+        axesFunctionCycle();
+        QCOMPARE(axisStatus(channel).enabled,uint8_t(0));
+        QCOMPARE(axisStatus(channel).watchdog,uint8_t(1));
+        QCOMPARE(dacCodes[axis],uint16_t(0x8000u));
+    }
+#endif
 #if FPGA_IO_CH2_SYNC_CLOSED_LOOP
     void ch2RejectsInvalidFeedbackAndRequiresFreshReenable(){
         std::array<tt::AxisCommand,3> commands{};
@@ -1284,10 +1359,15 @@ private slots:
         QCOMPARE(status().enabled,uint8_t(1));
         QCOMPARE(axisStatus(0).enabled,uint8_t(1));
 
-        encoder.status=0x13; // Historically online, latest frame failed CRC.
-        axesFunctionCycle();
+        encoder.status=0x13;
+        encoder.online=0;
+        for(unsigned i=1;i<VEL_CTRL_BAD_FRAME_LIMIT;++i){
+            axesFunctionCycle(2);
+            QCOMPARE(status().enabled,uint8_t(1));
+        }
+        axesFunctionCycle(2);
         QCOMPARE(status().enabled,uint8_t(0));
-        QCOMPARE(dacCodes[2],uint16_t(32767));
+        QCOMPARE(dacCodes[2],uint16_t(32768));
         QCOMPARE(enablePin,GPIO_PIN_RESET);
         QCOMPARE(axisStatus(0).enabled,uint8_t(1));
         const auto target=status().target_set;
@@ -1297,6 +1377,7 @@ private slots:
         QCOMPARE(status().target_set,target);
 
         encoder.status=0x0b;
+        encoder.online=1;
         axesFunctionCycle();
         QCOMPARE(status().enabled,uint8_t(0)); // Valid feedback cannot auto-rearm.
         commands[2]={0x64,0,0};
@@ -1422,7 +1503,7 @@ private slots:
         PosCtrl_1msIsrAxis(2,0);VelCtrl_SetTarget(-1);
         for(int i=0;i<20;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);}
         QCOMPARE(axisStatus(0).target_ramp,0.f);QVERIFY(status().target_ramp<0.f);
-        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]>32767u : dacCodes[2]<32767u);
+        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]>32768u : dacCodes[2]<32768u);
         QCOMPARE(axisPositionStatus(0).zone,uint8_t(2));
     }
     void legacyInitializationAndSettersKeepCh0State(){
@@ -1443,15 +1524,15 @@ private slots:
         a[0].opcode=a[2].opcode=0x69;a[0].p1=10;a[0].p2=10;a[2].p1=-5;a[2].p2=20;
         receiveControl(axesControlFrame(a));for(int i=0;i<250;++i)axesFunctionCycle();
         QCOMPARE(axisStatus(0).target_set,10.f);QCOMPARE(status().target_set,-5.f);
-        QVERIFY(axisStatus(0).target_ramp>0);QVERIFY(status().target_ramp<0);QVERIFY(dacCodes[0]>32767u);
-        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]>32767u : dacCodes[2]<32767u);
+        QVERIFY(axisStatus(0).target_ramp>0);QVERIFY(status().target_ramp<0);QVERIFY(dacCodes[0]>32768u);
+        QVERIFY(FPGA_IO_CH2_REVERSE_DAC ? dacCodes[2]>32768u : dacCodes[2]<32768u);
         a={};a[0].opcode=0x62;const auto stop=axesControlFrame(a);
         a={};a[2].opcode=0x69;a[2].p1=-4;a[2].p2=20;
         receiveControl(stop+axesControlFrame(a));axesFunctionCycle();
-        QCOMPARE(axisStatus(0).enabled,uint8_t(0));QCOMPARE(axisStatus(0).target_set,0.f);QCOMPARE(dacCodes[0],uint16_t(32767));QCOMPARE(enablePin0,GPIO_PIN_RESET);
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));QCOMPARE(axisStatus(0).target_set,0.f);QCOMPARE(dacCodes[0],uint16_t(32768));QCOMPARE(enablePin0,GPIO_PIN_RESET);
         QCOMPARE(status().enabled,uint8_t(1));QCOMPARE(status().target_set,-4.f);QCOMPARE(enablePin,GPIO_PIN_SET);
         const auto before=status().target_ramp;for(int i=0;i<20;++i)axesFunctionCycle();
-        QVERIFY(status().target_ramp<before);QCOMPARE(axisStatus(0).target_ramp,0.f);
+        QVERIFY(std::abs(status().target_ramp+4.f)<std::abs(before+4.f));QCOMPARE(axisStatus(0).target_ramp,0.f);
     }
     void unsupportedAxisCannotWriteEitherOutput(){
         const auto writes0=dacWrites[0],writes2=dacWrites[2];

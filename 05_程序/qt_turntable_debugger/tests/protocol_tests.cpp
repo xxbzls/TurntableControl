@@ -15,6 +15,7 @@ private slots:
     void controlContracts();
     void controlNegativeEncoding();
     void controlBounds();
+    void fixedPidKnownVector();
     void encoderKnownVector();
     void encoderValidation();
     void legacyMixedStream();
@@ -28,16 +29,18 @@ private slots:
     void debugSwitchRateBounds();
 };
 void ProtocolTests::documentKnownVector(){
-    // 独立手写字段：CH0=1°, CH1=-1°, CH2=180°；非编码器往返自证。
-    QByteArray b=QByteArray::fromHex("a5a500006031a0");
-    b+=QByteArray::fromHex("000186a0fffe79600112a880");
-    b+=QByteArray::fromHex("00030d40fffcf2c000000000");
-    b+=QByteArray::fromHex("00000064000000c8ffffff9c");
-    QCOMPARE(b.size(),43);b.append(char(tt::sum(b,0,43)));
+    // Independent wire vector, including the checksum and negative I32 fields.
+    const auto b=QByteArray::fromHex("a5a500006031a0"
+                                    "a08601006079feff80a81201"
+                                    "400d0300c0f2fcff00000000"
+                                    "64000000c80000009cffffff75");
+    QCOMPARE(b.size(),44);
     tt::Parser p;const auto r=p.feed(b);QCOMPARE(r.size(),1);const auto t=r[0].telemetry;
     QCOMPARE(t.position[0],1.0);QCOMPARE(t.position[1],-1.0);QCOMPARE(t.position[2],180.0);
-    QCOMPARE(t.velocity[0],2.0);QCOMPARE(t.velocity[1],-2.0);QCOMPARE(t.auxiliary[2],-.001);
+    QCOMPARE(t.velocity[0],2.0);QCOMPARE(t.velocity[1],-2.0);QCOMPARE(t.velocity[2],0.0);
+    QCOMPARE(t.auxiliary[0],.001);QCOMPARE(t.auxiliary[1],.002);QCOMPARE(t.auxiliary[2],-.001);
     QVERIFY(t.hasStatus);QCOMPARE(t.status[2],quint8(0xa0));
+    QCOMPARE(tt::demoFeedback(tt::Profile::Document,t),b);
 }
 void ProtocolTests::documentFragmentation(){
     tt::Telemetry t;t.position={{1,2,3}};const auto b=tt::demoFeedback(tt::Profile::Document,t);
@@ -75,19 +78,25 @@ void ProtocolTests::controlContracts(){
     QString e;std::array<tt::AxisCommand,3>a;tt::ControlContract c;
     QVERIFY(tt::buildControl(a,c,&e).isEmpty());QVERIFY(!e.isEmpty());c.length=32;QVERIFY(tt::buildControl(a,c,&e).isEmpty());c.negative=tt::NegativeEncoding::TwosComplement;
     a[2].opcode=0x61;a[2].p1=10;
-    auto b=tt::buildControl(a,c,&e);QCOMPARE(b.size(),32);QCOMPARE(b.mid(21,4),QByteArray::fromHex("000f4240"));QCOMPARE(quint8(b.at(31)),tt::sum(b,0,31));
+    auto b=tt::buildControl(a,c,&e);QCOMPARE(b.size(),32);QCOMPARE(b.mid(21,4),QByteArray::fromHex("40420f00"));QCOMPARE(quint8(b.at(31)),tt::sum(b,0,31));
     QCOMPARE(quint8(b.at(2)),quint8(0x00));QCOMPARE(quint8(b.at(11)),quint8(0x00));QCOMPARE(quint8(b.at(20)),quint8(0x61));
     c.length=35;b=tt::buildControl(a,c,&e);QCOMPARE(b.size(),35);QCOMPARE(b.mid(29,5),QByteArray(5,0));QCOMPARE(quint8(b.at(34)),tt::sum(b,0,34));
 }
 void ProtocolTests::controlNegativeEncoding(){
     QString e;std::array<tt::AxisCommand,3>a;a[0].opcode=0x69;a[0].p2=-10;tt::ControlContract c;c.length=32;c.negative=tt::NegativeEncoding::OnesComplement;
-    QCOMPARE(tt::buildControl(a,c,&e).mid(7,4),QByteArray::fromHex("fff0bdbf")); // 原文例子
-    c.negative=tt::NegativeEncoding::TwosComplement;QCOMPARE(tt::buildControl(a,c,&e).mid(7,4),QByteArray::fromHex("fff0bdc0"));
+    QCOMPARE(tt::buildControl(a,c,&e).mid(7,4),QByteArray::fromHex("bfbdf0ff"));
+    c.negative=tt::NegativeEncoding::TwosComplement;QCOMPARE(tt::buildControl(a,c,&e).mid(7,4),QByteArray::fromHex("c0bdf0ff"));
 }
 void ProtocolTests::controlBounds(){
     QString e;std::array<tt::AxisCommand,3>a;tt::ControlContract c;c.length=32;c.negative=tt::NegativeEncoding::TwosComplement;
     a[1].p1=std::numeric_limits<double>::quiet_NaN();QVERIFY(tt::buildControl(a,c,&e).isEmpty());a[1].p1=30000;QVERIFY(tt::buildControl(a,c,&e).isEmpty());
-    a[1].p1=.00001;auto b=tt::buildControl(a,c,&e);QCOMPARE(b.mid(12,4),QByteArray::fromHex("00000001"));a[1].opcode=0xff;QVERIFY(tt::buildControl(a,c,&e).isEmpty());
+    a[1].p1=.00001;auto b=tt::buildControl(a,c,&e);QCOMPARE(b.mid(12,4),QByteArray::fromHex("01000000"));a[1].opcode=0xff;QVERIFY(tt::buildControl(a,c,&e).isEmpty());
+}
+void ProtocolTests::fixedPidKnownVector(){
+    QString error;
+    const auto expected=QByteArray::fromHex("a5a5c60118000302d20400002e16000006120f0000000025");
+    QCOMPARE(tt::buildPid(3,false,12.34,56.78,9876.54,&error),expected);
+    QVERIFY(error.isEmpty());
 }
 void ProtocolTests::encoderKnownVector(){
     QString e;const auto b=tt::buildEncoderConfig(2,3,25,24,50000,true,&e);QCOMPARE(b.size(),20);QVERIFY(e.isEmpty());
@@ -99,10 +108,18 @@ void ProtocolTests::encoderValidation(){QString e;
     QVERIFY(tt::buildEncoderConfig(0,3,25,24,0,true,&e).isEmpty());QVERIFY(!tt::buildEncoderConfig(0,3,25,24,0,false,&e).isEmpty());
 }
 void ProtocolTests::legacyMixedStream(){
-    tt::Telemetry t;t.position={{1,2,3}};t.velocity[2]=-2.5;t.positionTarget=3.0002;t.counter=100;
-    const auto b=tt::demoFeedback(tt::Profile::H743,t);tt::Parser p(tt::Profile::H743);QVector<tt::Packet> r;
+    tt::Telemetry t;t.position={{1,2,3}};t.velocity[2]=-2.5;t.auxiliary[2]=-.125;
+    t.speedCommand=1.25;t.positionTarget=3.5;t.counter=100;t.din=5;t.encoderErrors=9;
+    // Legacy stream is still little-endian float32, ending with an Inf marker.
+    const auto b=QByteArray::fromHex("0000803f00000040000040400000c8420000a0400000a03f"
+                                    "000020c0000000be00006040000010410000807f");
+    QCOMPARE(tt::demoFeedback(tt::Profile::H743,t),b);
+    tt::Parser p(tt::Profile::H743);QVector<tt::Packet> r;
     const QByteArray mixed=b+"OK\r\n"+b+"PMOT,vmax=10.0,zone=1\r\n";
     for(char c:mixed)r+=p.feed(QByteArray(1,c));QCOMPARE(r.size(),4);QCOMPARE(r[1].text,QString("OK"));QCOMPARE(r[2].telemetry.velocity[2],-2.5);
+    QCOMPARE(r[0].telemetry.speedCommand,1.25);QCOMPARE(r[0].telemetry.auxiliary[2],-.125);
+    QCOMPARE(r[0].telemetry.positionTarget,3.5);QCOMPARE(r[0].telemetry.counter,quint32(100));
+    QCOMPARE(r[0].telemetry.din,quint32(5));QCOMPARE(r[0].telemetry.encoderErrors,quint32(9));
     QVERIFY(!r[0].telemetry.hasVelocity[0]);QVERIFY(r[0].telemetry.hasVelocity[2]);QCOMPARE(p.stats().textLines,quint64(2));
 }
 void ProtocolTests::legacyCounterWrapAndReset(){

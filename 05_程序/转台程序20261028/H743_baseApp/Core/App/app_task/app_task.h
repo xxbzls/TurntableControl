@@ -27,6 +27,8 @@
 void App_Task_Init(void);
 /* 由主循环反复调用，用户业务调度入口。 */
 void App_Task(void);
+/* 仅由主循环发布任务进展，供TIM1的看门狗检查使用。 */
+void App_Watchdog_ReportMainProgress(void);
 
 /* TIM1 1ms节拍：自HAL_TIM_Base_Start_IT起累计的毫秒数。 */
 uint32_t App_Timer1_GetTick(void);

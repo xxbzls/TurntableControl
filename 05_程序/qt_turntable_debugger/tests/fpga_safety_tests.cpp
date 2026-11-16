@@ -6,7 +6,9 @@ extern "C" {
 }
 namespace {
 std::array<uint16_t,256> registers;
+std::array<uint32_t,256> registerWrites;
 uint32_t milliseconds,reads,writes,interruptMask;
+bool forceDoutStatus;
 #if FPGA_IO_CH0_SYNC_DIAG
 uint32_t ch0Triggers, snapshotReadsAtTrigger;
 uint16_t ch0Configuration;
@@ -16,8 +18,15 @@ constexpr uint16_t ch2Control = FPGA_REG_ENC0_CONTROL + 2 * FPGA_REG_ENC_CHANNEL
 uint32_t ch2Triggers, snapshotReadsAtCh2Trigger;
 uint16_t ch2Configuration;
 #endif
+void updateDoutStatus(){
+    if (forceDoutStatus) return;
+    const bool enabled = (registers[FPGA_REG_GLOBAL_CONTROL] & FPGA_GLOBAL_CONTROL_DOUT_ENABLE) != 0u;
+    registers[FPGA_REG_DOUT_STATUS] = enabled ? FPGA_DOUT_STATUS_GLOBAL_ENABLE : FPGA_DOUT_STATUS_SAFE_ACTIVE;
+}
 void healthyRegisters(){
     registers.fill(0);milliseconds=reads=writes=interruptMask=0;
+    registerWrites.fill(0);
+    forceDoutStatus = false;
 #if FPGA_IO_CH0_SYNC_DIAG
     ch0Triggers = snapshotReadsAtTrigger = ch0Configuration = 0;
 #endif
@@ -28,6 +37,7 @@ void healthyRegisters(){
     registers[FPGA_REG_FPGA_VERSION]=FPGA_FPGA_VERSION_VALUE;
     registers[FPGA_REG_REGMAP_VERSION]=FPGA_REGMAP_VERSION_VALUE;
     registers[FPGA_REG_GLOBAL_STATUS]=FPGA_GLOBAL_STATUS_READY;
+    updateDoutStatus();
     registers[FPGA_REG_DOUT_APPLIED]=FPGA_DOUT_DEFAULT_SAFE_VALUE;
     for(int a=0;a<3;++a)registers[FPGA_REG_DAC0_VALUE_APPLIED+a*4]=FPGA_DAC_DEFAULT_SAFE_CODE;
 }
@@ -59,7 +69,9 @@ void TT_TestFPGAWrite(uint16_t address,uint16_t value){
     }
 #endif
     ++writes;
+    ++registerWrites.at(address);
     registers.at(address) = value;
+    if (address == FPGA_REG_GLOBAL_CONTROL) updateDoutStatus();
 }
 uint32_t HAL_GetTick(){return milliseconds;}
 void HAL_Delay(uint32_t duration){milliseconds+=duration;}
@@ -130,6 +142,137 @@ private slots:
         registers[FPGA_REG_DAC_GLOBAL_STATUS]=1u<<2;QVERIFY(FPGA_IO_Init()!=0);
         healthyRegisters();QCOMPARE(FPGA_IO_Init(),0);QCOMPARE(FPGA_IO_Ready(),uint8_t(1));QCOMPARE(FPGA_IO_InitErrors(),uint8_t(0));
     }
+    void startupGlobalErrorRequestsSafetyBeforeRoutineWrites(){
+        registers[FPGA_REG_GLOBAL_ERROR] = FPGA_GLOBAL_ERROR_INVALID_WRITE;
+        QCOMPARE(FPGA_IO_Init(), int(FPGA_IO_ERR_GLOBAL));
+        QCOMPARE(FPGA_IO_FaultReason(), uint8_t(FPGA_IO_FAULT_GLOBAL_ERROR));
+        QCOMPARE(FPGA_IO_GlobalError(), uint16_t(FPGA_GLOBAL_ERROR_INVALID_WRITE));
+        QCOMPARE(FPGA_IO_Ready(), uint8_t(0));
+        QVERIFY(registers[FPGA_REG_DAC_GLOBAL_CONTROL] & FPGA_DAC_SAFE_REQUEST);
+        QVERIFY(!(registers[FPGA_REG_GLOBAL_CONTROL] & FPGA_GLOBAL_CONTROL_DOUT_ENABLE));
+        QCOMPARE(registerWrites[FPGA_REG_DAC0_VALUE_SHADOW], uint32_t(0));
+        QCOMPARE(registerWrites[FPGA_REG_DAC2_VALUE_SHADOW], uint32_t(0));
+        assertNoRuntimeBusAccess();
+    }
+    void startupDoutErrorInhibitsService(){
+        forceDoutStatus = true;
+        registers[FPGA_REG_DOUT_STATUS] = FPGA_DOUT_STATUS_GLOBAL_ENABLE | FPGA_DOUT_STATUS_ERROR_ACTIVE;
+        QCOMPARE(FPGA_IO_Init(), int(FPGA_IO_ERR_DOUT));
+        QCOMPARE(FPGA_IO_FaultReason(), uint8_t(FPGA_IO_FAULT_DOUT_STATUS));
+        QCOMPARE(FPGA_IO_Ready(), uint8_t(0));
+        QVERIFY(registers[FPGA_REG_DAC_GLOBAL_CONTROL] & FPGA_DAC_SAFE_REQUEST);
+        QVERIFY(!(registers[FPGA_REG_GLOBAL_CONTROL] & FPGA_GLOBAL_CONTROL_DOUT_ENABLE));
+        assertNoRuntimeBusAccess();
+    }
+    void commandedDoutDisableAndReenableDoNotLatch(){
+        QCOMPARE(FPGA_IO_Init(), 0);
+        FPGA_IO_DOUT_Enable(0);
+        FPGA_IO_1msIsrService();
+        FPGA_IO_1msIsrService();
+        QCOMPARE(FPGA_IO_DOUT_SafeActive(), uint8_t(1));
+        QCOMPARE(FPGA_IO_Fault(), uint8_t(0));
+        FPGA_IO_DOUT_Enable(1);
+        FPGA_IO_1msIsrService();
+        FPGA_IO_1msIsrService();
+        QCOMPARE(FPGA_IO_DOUT_SafeActive(), uint8_t(0));
+        QCOMPARE(FPGA_IO_Fault(), uint8_t(0));
+        QVERIFY(registers[FPGA_REG_GLOBAL_CONTROL] & FPGA_GLOBAL_CONTROL_DOUT_ENABLE);
+    }
+    void runtimeFaultCancelsPendingOutputs_data(){
+        QTest::addColumn<quint16>("globalError");
+        QTest::addColumn<quint16>("doutStatus");
+        QTest::addColumn<quint8>("reason");
+        QTest::newRow("global-error") << quint16(FPGA_GLOBAL_ERROR_INVALID_WRITE)
+            << quint16(FPGA_DOUT_STATUS_GLOBAL_ENABLE) << quint8(FPGA_IO_FAULT_GLOBAL_ERROR);
+        QTest::newRow("unexpected-safe") << quint16(0)
+            << quint16(FPGA_DOUT_STATUS_SAFE_ACTIVE) << quint8(FPGA_IO_FAULT_DOUT_STATUS);
+        QTest::newRow("dout-error") << quint16(0)
+            << quint16(FPGA_DOUT_STATUS_GLOBAL_ENABLE | FPGA_DOUT_STATUS_ERROR_ACTIVE)
+            << quint8(FPGA_IO_FAULT_DOUT_STATUS);
+        QTest::newRow("both-errors") << quint16(FPGA_GLOBAL_ERROR_INVALID_WRITE)
+            << quint16(FPGA_DOUT_STATUS_ERROR_ACTIVE | FPGA_DOUT_STATUS_SAFE_ACTIVE)
+            << quint8(FPGA_IO_FAULT_GLOBAL_ERROR | FPGA_IO_FAULT_DOUT_STATUS);
+    }
+    void runtimeFaultCancelsPendingOutputs(){
+        QFETCH(quint16, globalError);
+        QFETCH(quint16, doutStatus);
+        QFETCH(quint8, reason);
+        QCOMPARE(FPGA_IO_Init(), 0);
+        const uint16_t queuedDacCode = FPGA_IO_CH0_SYNC_DIAG_ONLY ? FPGA_DAC_DEFAULT_SAFE_CODE : 0x3210u;
+        QCOMPARE(FPGA_IO_DAC_Set(0, queuedDacCode), 0);
+        QCOMPARE(FPGA_IO_DAC_Set(2, queuedDacCode), 0);
+        FPGA_IO_DOUT_Set(FPGA_DOUT_VALID_MASK, 0u);
+        FPGA_IO_DOUT_Enable(1);
+        const auto beforeFault = registerWrites;
+
+        forceDoutStatus = true;
+        registers[FPGA_REG_GLOBAL_ERROR] = globalError;
+        registers[FPGA_REG_DOUT_STATUS] = doutStatus;
+        FPGA_IO_1msIsrService();
+        QCOMPARE(FPGA_IO_Fault(), uint8_t(1));
+        QCOMPARE(FPGA_IO_FaultReason(), uint8_t(reason));
+        QCOMPARE(FPGA_IO_GlobalError(), uint16_t(globalError));
+        QCOMPARE(registers[FPGA_REG_DAC_GLOBAL_CONTROL], uint16_t(FPGA_DAC_GLOBAL_ENABLE |
+            FPGA_DAC_AUTO_REFRESH_ENABLE | FPGA_DAC_SAFE_REQUEST));
+        QVERIFY(!(registers[FPGA_REG_GLOBAL_CONTROL] & FPGA_GLOBAL_CONTROL_DOUT_ENABLE));
+        QCOMPARE(registers[FPGA_REG_DOUT_SAFE_VALUE], uint16_t(FPGA_DOUT_DEFAULT_SAFE_VALUE));
+        QCOMPARE(registerWrites[FPGA_REG_GLOBAL_CONTROL], beforeFault[FPGA_REG_GLOBAL_CONTROL] + 1u);
+        QCOMPARE(registerWrites[FPGA_REG_DOUT_VALUE], beforeFault[FPGA_REG_DOUT_VALUE]);
+        for (const auto address : {FPGA_REG_DAC0_VALUE_SHADOW, FPGA_REG_DAC1_VALUE_SHADOW, FPGA_REG_DAC2_VALUE_SHADOW}) {
+            QCOMPARE(registerWrites[address], beforeFault[address]);
+        }
+
+        forceDoutStatus = false;
+        updateDoutStatus();
+        registers[FPGA_REG_GLOBAL_ERROR] = 0;
+        registers[FPGA_REG_DIN_ACTIVE] = 0x05u;
+        const auto latched = registerWrites;
+        QCOMPARE(FPGA_IO_DAC_Set(0, queuedDacCode), -1);
+        FPGA_IO_DAC_WriteIsr(2, queuedDacCode);
+        FPGA_IO_DOUT_Set(FPGA_DOUT_VALID_MASK, 0u);
+        FPGA_IO_DOUT_Enable(1);
+        FPGA_IO_1msIsrService();
+        QCOMPARE(FPGA_IO_GlobalError(), uint16_t(0));
+        QCOMPARE(FPGA_IO_FaultReason(), uint8_t(reason));
+        QCOMPARE(FPGA_IO_DIN_Level(), uint8_t(0x05u));
+        for (const auto address : {FPGA_REG_DAC0_VALUE_SHADOW, FPGA_REG_DAC1_VALUE_SHADOW,
+                                   FPGA_REG_DAC2_VALUE_SHADOW, FPGA_REG_DOUT_VALUE,
+                                   FPGA_REG_GLOBAL_CONTROL, FPGA_REG_DAC_GLOBAL_CONTROL}) {
+            QCOMPARE(registerWrites[address], latched[address]);
+        }
+
+        healthyRegisters();
+        QCOMPARE(FPGA_IO_Init(), 0);
+        QCOMPARE(FPGA_IO_FaultReason(), uint8_t(0));
+        QCOMPARE(FPGA_IO_DAC_Set(0, queuedDacCode), 0);
+        FPGA_IO_1msIsrService();
+        QCOMPARE(registers[FPGA_REG_DAC0_VALUE_SHADOW], queuedDacCode);
+    }
+    void ch0RejectsBadFrameAndKeepsLastAcceptedPosition(){
+        QCOMPARE(FPGA_IO_Init(), 0);
+        const auto publish = [](uint16_t window, uint16_t seq, uint16_t position, uint16_t status) {
+            const int base = FPGA_REG_ENC_AUTO_WINDOW_BASE;
+            registers[base] = position;
+            registers[base + 2] = seq;
+            registers[base + 3] = status;
+            registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | window;
+            FPGA_IO_1msIsrService();
+        };
+        publish(1u, 0u, 1000u, 0x0003u);
+        QVERIFY(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(0)));
+        QCOMPARE(FPGA_IO_ENC_Position(0), uint32_t(0));
+        publish(2u, 0u, 1001u, 0x000bu);
+        QVERIFY(FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(0)));
+        QCOMPARE(FPGA_IO_ENC_Position(0), uint32_t(1001));
+        publish(3u, 1u, 2000u, 0x001bu);
+        QVERIFY(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(0)));
+        QCOMPARE(FPGA_IO_ENC_Position(0), uint32_t(1001));
+        QCOMPARE(FPGA_IO_ENC_Data(0)->sample_seq, uint16_t(0));
+        publish(4u, 1u, 1002u, 0x000bu);
+        QVERIFY(FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(0)));
+        QCOMPARE(FPGA_IO_ENC_Position(0), uint32_t(1002));
+        QCOMPARE(FPGA_IO_ENC_Data(0)->sample_seq, uint16_t(1));
+    }
     void ch2CommitsOnlyFreshValidCalibratedSamples(){
         QCOMPARE(FPGA_IO_Init(), 0);
         const auto publish = [](uint16_t window, uint16_t seq, uint32_t ch2Raw, uint16_t ch2Status) {
@@ -186,7 +329,7 @@ private slots:
         const auto readsBeforeTick = reads;
         FPGA_IO_1msIsrService();
         QCOMPARE(ch2Triggers, uint32_t(2));
-        QCOMPARE(snapshotReadsAtCh2Trigger - readsBeforeTick, uint32_t(17));
+        QCOMPARE(snapshotReadsAtCh2Trigger - readsBeforeTick, uint32_t(19));
         QCOMPARE(FPGA_IO_ENC_Data(2)->sample_seq, uint16_t(0xffffu));
         publish(2u, 0u);
         FPGA_IO_1msIsrService();
@@ -209,7 +352,7 @@ private slots:
         const auto readsBeforeTick = reads;
         FPGA_IO_1msIsrService();
         QCOMPARE(ch0Triggers, uint32_t(2));
-        QCOMPARE(snapshotReadsAtTrigger - readsBeforeTick, uint32_t(17));
+        QCOMPARE(snapshotReadsAtTrigger - readsBeforeTick, uint32_t(19));
         QCOMPARE(FPGA_IO_ENC_Data(0)->sample_seq, uint16_t(0xffffu));
         registers[FPGA_REG_ENC_AUTO_WINDOW_BASE + 2] = 0u;
         registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | 2u;

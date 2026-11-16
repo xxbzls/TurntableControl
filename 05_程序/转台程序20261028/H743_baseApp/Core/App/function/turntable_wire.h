@@ -5,8 +5,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* 参考F:\ThreeAxisTurntable：32字节控制、大端INT32补码、1e-5单位。
- * D0～D3为本项目明确新增的调试扩展，定义见Qt项目README。 */
+/* 串口多字节数值使用小端。32字节控制帧的P1/P2为INT32补码，单位1e-5。
+ * D0～D7为本项目调试扩展，定义见Qt项目的协议说明。 */
 #ifndef TT_BINARY_PROTOCOL
 #define TT_BINARY_PROTOCOL 1
 #endif
@@ -86,7 +86,6 @@ typedef struct {
 void TT_EncodeDisplay(uint8_t out[TT_DISPLAY_SIZE],const TT_Display *data);
 void TT_EncodeDebug(uint8_t out[TT_DEBUG_SIZE],const TT_Debug *data);
 void TT_EncodeDebugAxis(uint8_t out[TT_DEBUG_AXIS_SIZE],const TT_Debug *data,uint8_t axis);
-uint32_t TT_ReadBE32(const uint8_t *p);
 #ifdef __cplusplus
 }
 #endif

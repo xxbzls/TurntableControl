@@ -13,3 +13,4 @@ uint16_t Uart_rxData_get(int uart,uint8_t *bytes,uint16_t size);
 int Uart_tx_busy(int uart);
 void Uart_send(int uart,uint8_t *bytes,uint16_t size);
 uint32_t App_Timer1_GetTick(void);
+void App_Watchdog_ReportMainProgress(void);

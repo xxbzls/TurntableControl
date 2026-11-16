@@ -2,13 +2,16 @@
 #include <string.h>
 #include <math.h>
 
-uint32_t TT_ReadBE32(const uint8_t *p){return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];}
-static void put_be32(uint8_t *p,uint32_t v){p[0]=(uint8_t)(v>>24);p[1]=(uint8_t)(v>>16);p[2]=(uint8_t)(v>>8);p[3]=(uint8_t)v;}
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 static void put_le16(uint8_t *p,uint16_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 static void put_le32(uint8_t *p,uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}
 static void put_float(uint8_t *p,float f){uint32_t u;memcpy(&u,&f,4);put_le32(p,u);}
-static float read_scaled(const uint8_t *p){uint32_t u=TT_ReadBE32(p);int64_t v=(u&0x80000000u)?(int64_t)u-0x100000000LL:(int64_t)u;return (float)((double)v/100000.0);}
-static float read_float(const uint8_t *p){uint32_t u=(uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);float f;memcpy(&f,&u,4);return f;}
+static float read_scaled(const uint8_t *p){uint32_t u=read_le32(p);int64_t v=(u&0x80000000u)?(int64_t)u-0x100000000LL:(int64_t)u;return (float)((double)v/100000.0);}
+static float read_float(const uint8_t *p){uint32_t u=read_le32(p);float f;memcpy(&f,&u,4);return f;}
 static uint8_t sum(const uint8_t *p,unsigned begin,unsigned end){uint8_t v=0;unsigned i;for(i=begin;i<end;++i)v=(uint8_t)(v+p[i]);return v;}
 static int opcode(uint8_t c){return c==0||c==0x61||c==0x62||c==0x63||c==0x64||c==0x65||c==0x67||c==0x68||c==0x69||c==0x70;}
 static void drop(TT_Parser *p){if(p->size){--p->size;memmove(p->data,p->data+1,p->size);++p->discarded;}}
@@ -33,17 +36,17 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
             e->kind=0;for(i=0;i<3;++i){unsigned b=2+i*9;e->command[i].opcode=p->data[b];e->command[i].p1=read_scaled(p->data+b+1);e->command[i].p2=read_scaled(p->data+b+5);}
         }else{
             if(p->data[3]!=1||p->data[4]!=length||p->data[5]!=0){drop(p);continue;}
-            if(id==0xc6||id==0xd3){e->axis=p->data[6];e->selector=p->data[7];for(i=0;i<3;++i)e->pid[i]=id==0xc6?(float)((double)TT_ReadBE32(p->data+8+i*4)/100.0):read_float(p->data+8+i*4);}
+            if(id==0xc6||id==0xd3){e->axis=p->data[6];e->selector=p->data[7];for(i=0;i<3;++i)e->pid[i]=id==0xc6?(float)((double)read_le32(p->data+8+i*4)/100.0):read_float(p->data+8+i*4);}
             else if(id==0xd1){e->axis=p->data[6];e->selector=p->data[7];e->value=read_float(p->data+8);if(!isfinite(e->value)){drop(p);continue;}}
             else if(id==0xd2){e->enabled=p->data[6];e->rate=p->data[7];e->selector=p->data[8];if((e->selector!=0u&&e->selector!=0xd7u)||p->data[9]||p->data[10]){drop(p);continue;}}
             else if(id==0xd4){e->axis=p->data[6];e->selector=p->data[7];}
             else if(id==0xd6){e->axis=p->data[6];e->selector=p->data[7];
-                e->storage_token=(uint32_t)p->data[8]|((uint32_t)p->data[9]<<8)|((uint32_t)p->data[10]<<16)|((uint32_t)p->data[11]<<24);
-                e->storage_revision=(uint32_t)p->data[12]|((uint32_t)p->data[13]<<8)|((uint32_t)p->data[14]<<16)|((uint32_t)p->data[15]<<24);
+                e->storage_token=read_le32(p->data+8);
+                e->storage_revision=read_le32(p->data+12);
                 if(p->data[16]||p->data[17]||p->data[18]){drop(p);continue;}
             }
             else if(id==0xd5){e->axis=p->data[6];e->selector=p->data[7];
-                e->capture_id=(uint32_t)p->data[8]|((uint32_t)p->data[9]<<8)|((uint32_t)p->data[10]<<16)|((uint32_t)p->data[11]<<24);
+                e->capture_id=read_le32(p->data+8);
                 e->capture_index=(uint16_t)(p->data[12]|((uint16_t)p->data[13]<<8));e->capture_mode=p->data[14];
                 if(p->data[15]||p->data[16]||p->data[17]||p->data[18]){drop(p);continue;}
             }
@@ -53,7 +56,7 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
     }
 }
 void TT_EncodeFeedback(uint8_t out[TT_FEEDBACK_SIZE],const TT_Feedback *d){unsigned i;memset(out,0,44);out[0]=out[1]=0xa5;
-    for(i=0;i<3;++i){out[4+i]=d->status[i];put_be32(out+7+i*4,d->position[i]);put_be32(out+19+i*4,(uint32_t)d->mean_velocity[i]);put_be32(out+31+i*4,(uint32_t)d->auxiliary[i]);}
+    for(i=0;i<3;++i){out[4+i]=d->status[i];put_le32(out+7+i*4,d->position[i]);put_le32(out+19+i*4,(uint32_t)d->mean_velocity[i]);put_le32(out+31+i*4,(uint32_t)d->auxiliary[i]);}
     out[43]=sum(out,0,43);
 }
 void TT_EncodeDebug(uint8_t out[TT_DEBUG_SIZE],const TT_Debug *d){unsigned i;memset(out,0,TT_DEBUG_SIZE);out[0]=out[1]=0xa5;out[2]=0xd0;out[3]=2;put_le16(out+4,TT_DEBUG_SIZE);

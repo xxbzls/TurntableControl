@@ -53,6 +53,10 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+/* main入口启动独立看门狗，覆盖外设初始化。 */
+void App_Watchdog_StartBoot(void);
+/* 关中断、撤销驱动使能并停住，等待已启动的IWDG复位。 */
+__NO_RETURN void App_FaultSafeState(void);
 
 /* USER CODE END EFP */
 

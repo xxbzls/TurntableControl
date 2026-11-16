@@ -82,6 +82,14 @@
 #define VEL_CTRL_TARGET_LIMIT      2000.0f    /* 目标速度限幅（°/s） */
 #define VEL_CTRL_DEF_ACC_DPS2      10.0f      /* 默认速度模式加速度（°/s²）；1ms指令增量0.01°/s */
 #define VEL_CTRL_WD_FREEZE_MS      100u       /* 编码器seq冻结此时长→看门狗停机 */
+/* 同步闭环轴运行中连续无效反馈拍数达到此值→反馈故障停机；1=单帧即停。
+ * 被容忍的坏帧不进入闭环：保持上次DAC输出，暂停两环与轨迹状态。 */
+#ifndef VEL_CTRL_BAD_FRAME_LIMIT
+#define VEL_CTRL_BAD_FRAME_LIMIT   3u
+#endif
+#if VEL_CTRL_BAD_FRAME_LIMIT < 1u || VEL_CTRL_BAD_FRAME_LIMIT > 20u
+#error VEL_CTRL_BAD_FRAME_LIMIT_must_be_between_1_and_20
+#endif
 #define VEL_CTRL_EN_PENDING_MS     2u         /* 使能时序：0V等2拍再置轴使能 */
 #define VEL_CTRL_ENABLE_FEEDBACK_INVALID (-2) /* 同步闭环缺少可用的编码器反馈 */
 
@@ -120,6 +128,14 @@ void VelCtrl_GetStatus(VelCtrl_Status_t *st);
  * Existing APIs above remain fixed CH2 compatibility wrappers. */
 void VelCtrl_InitAxis(uint8_t axis);
 void VelCtrl_1msIsrAxis(uint8_t axis);
+/* 在速度环前检查本拍反馈能否用于控制。未启用同步的轴沿用原行为。 */
+uint8_t VelCtrl_FeedbackFreshAxis(uint8_t axis);
+/* 在速度环后查询本拍是否保持了上次DAC输出，位置环应暂停更新。 */
+uint8_t VelCtrl_FeedbackHeldAxis(uint8_t axis);
+/* 在速度环后查询本拍有效测速跨越的时间（ms）。0表示未计算新速度。 */
+uint16_t VelCtrl_FeedbackSpanMsAxis(uint8_t axis);
+/* 仅控制ISR：锁存故障、撤使能并写安全DAC码。 */
+void VelCtrl_StopFaultAxis(uint8_t axis);
 void VelCtrl_SetOutputHoldAxis(uint8_t axis, uint8_t hold);
 /* ISR-only position hold: freeze I without clearing bias, disabling DAC or P/D. */
 void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold);
@@ -149,7 +165,7 @@ typedef struct {
 } VelCtrl_Config_t;
 typedef struct {
     float raw_velocity,p_term,i_candidate,d_term,unclamped,command_acceleration;
-    uint16_t sample_delta; /* Seq delta used in this speed calculation; 0 if no update. */
+    uint16_t sample_delta; /* Effective interval used for this speed calculation (ms), or 0. */
     uint8_t bias_recovery; /* 1 only when the bounded extra unwind was applied. */
     uint8_t terminal_brake; /* Marker of the command consumed THIS PID cycle. */
     uint8_t terminal_integral; /* I-command dead zone consumed THIS PID cycle. */

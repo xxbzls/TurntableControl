@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+using std::isfinite;
 #include "protocol.h"
 extern "C" {
 #include "pos_direct.h"
@@ -26,6 +27,7 @@ void cycle(bool positionMode){
 }
 extern "C" {
 uint8_t FPGA_IO_Ready(void){return 1;}
+uint8_t FPGA_IO_Fault(void){return 0;}
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t ch){return &encoders[ch];}
 int FPGA_IO_DAC_Set(uint8_t ch,uint16_t code){codes[ch]=code;++writes[ch];return 0;}
 void FPGA_IO_DAC_WriteIsr(uint8_t ch,uint16_t code){codes[ch]=code;++writes[ch];}
@@ -218,7 +220,7 @@ private slots:
         VelCtrl_EnableAxis(0,1);cycle(true);cycle(true);PosCtrl_SetTargetPosAxis(0,181);
         for(int k=0;k<3000&&state0().enabled;++k)cycle(true);
         QCOMPARE(state0().enabled,uint8_t(0));QCOMPARE(enable0,GPIO_PIN_RESET);
-        QCOMPARE(codes[0],uint16_t(32767));QCOMPARE(writes[2],0u);
+        QCOMPARE(codes[0],uint16_t(32768));QCOMPARE(writes[2],0u);
         PosDirect_State d;PosCtrl_GetDirectDiagnosticsAxis(0,&d);QCOMPARE(d.fault,uint8_t(4));
     }
 };

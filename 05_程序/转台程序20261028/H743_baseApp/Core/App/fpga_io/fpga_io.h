@@ -113,7 +113,7 @@ typedef struct {
     uint16_t error_count;   /* 错误帧计数（0xFFFF饱和） */
     uint16_t window_seq;    /* 本批数据来自0x90窗口的哪个发布序号（15位） */
     uint8_t  new_sample;    /* 1=该路自身sample_seq变化且尚未被FPGA_IO_ENC_Data()读取 */
-    uint8_t  online;        /* 历史有效状态位；CH2在故障后由下一笔新有效帧恢复 */
+    uint8_t  online;        /* 历史有效状态位；CH0/CH2在故障后由下一笔新有效帧恢复 */
 } FPGA_IO_Enc_t;
 
 static inline int FPGA_IO_ENC_StatusValid(uint16_t status)
@@ -128,6 +128,24 @@ static inline int FPGA_IO_ENC_FeedbackValid(const FPGA_IO_Enc_t *sample)
     return sample != 0 && sample->online && FPGA_IO_ENC_StatusValid(sample->status);
 }
 
+/* 由TIM1中断同步触发采样并用于闭环的轴：每个控制拍都要求反馈有效，
+ * 不能只靠sample_seq冻结看门狗。 */
+static inline int FPGA_IO_ENC_SyncClosedLoop(uint8_t ch)
+{
+    return (ch == 0u && FPGA_IO_CH0_SYNC_CLOSED_LOOP) ||
+           (ch == 2u && FPGA_IO_CH2_SYNC_CLOSED_LOOP);
+}
+
+/* GLOBAL_ERROR中命中此掩码的位视为运行期故障：两轴停机并禁止使能。 */
+#ifndef FPGA_IO_GLOBAL_ERROR_STOP_MASK
+#define FPGA_IO_GLOBAL_ERROR_STOP_MASK 0xFFFFu
+#endif
+#define FPGA_IO_FAULT_GLOBAL_ERROR (1u << 0)
+#define FPGA_IO_FAULT_DOUT_STATUS  (1u << 1)
+/* 输出联锁在每个1ms控制拍开始检查，触发后保持安全输出，重新上电初始化才解锁。 */
+uint8_t FPGA_IO_Fault(void);
+uint8_t FPGA_IO_FaultReason(void); /* 已锁存的 FPGA_IO_FAULT_xxx 按位或 */
+
 /*---------------------------------------------------------------------------
  * 初始化与周期服务
  *---------------------------------------------------------------------------*/
@@ -137,9 +155,8 @@ int      FPGA_IO_Init(void);
 /* Latched FPGA_IO_ERR_xxx mask; failures inhibit periodic FMC writes and DAC output. */
 uint8_t  FPGA_IO_InitErrors(void);
 
-/* 仅TIM1 1ms中断内调用：执行运行期全部FMC访问——编码器快照、DIN刷新、
- * DOUT安全态/GLOBAL_ERROR/APPLIED低频回读、主循环写请求执行。
- * 全程非阻塞，典型6~7次、最坏约22次访问（20~30us）。 */
+/* 仅TIM1 1ms中断内调用：检查DOUT/GLOBAL_ERROR联锁，再执行写请求，
+ * 更新编码器、DIN和实际输出回读缓存。全程非阻塞。 */
 void     FPGA_IO_1msIsrService(void);
 
 /*---------------------------------------------------------------------------
@@ -155,28 +172,31 @@ uint8_t  FPGA_IO_DIN_TakeFalling(void);
 /*---------------------------------------------------------------------------
  * 2) DOUT：6路输出（低有效硬件，物理1=负载不动作）
  *---------------------------------------------------------------------------*/
-/* 按掩码设置目标电平（请求语义）：提交后ISR在1ms节拍内代写FPGA影子。 */
+/* 按掩码设置目标电平（请求语义）：提交后ISR在1ms节拍内代写FPGA影子。
+ * FPGA初始化失败或输出联锁锁存时忽略请求。 */
 void     FPGA_IO_DOUT_Set(uint8_t mask, uint8_t value);
 /* 软件影子值（ISR侧维护的目标电平缓存） */
 uint8_t  FPGA_IO_DOUT_GetShadow(void);
 /* 回读FPGA实际输出电平（ISR每100ms回读的缓存，bit5:0） */
 uint8_t  FPGA_IO_DOUT_GetApplied(void);
-/* 总使能开关（请求语义）：1=目标值生效；0=硬件立即回安全值0x3F。 */
+/* 总使能开关（请求语义）：1=目标值生效；0=硬件回安全值0x3F。
+ * 主动关闭是正常状态，不能通过此接口解锁输出联锁。 */
 void     FPGA_IO_DOUT_Enable(uint8_t enable);
-/* 1=FPGA当前处于安全态（总使能关/全局错误/复位中；ISR每10ms刷新的缓存） */
+/* FPGA DOUT安全态实际回读（1ms缓存），总使能关闭时正常为1。 */
 uint8_t  FPGA_IO_DOUT_SafeActive(void);
 
 /*---------------------------------------------------------------------------
  * 3) DAC：3路输出（写影子值，≤1ms自动刷新边界生效）
  *---------------------------------------------------------------------------*/
 /* 设置某路输出码值（请求语义）：ch=0/1/2，code为16位DAC码
- * （内部2.5V基准：0x0000=0V，0x8000=1.25V，0xFFFF=2.5V）。返回0成功/-1参数错。
+ * （内部2.5V基准：0x0000=0V，0x8000=1.25V，0xFFFF=2.5V）。返回0已提交，
+ * -1为参数错误或输出禁用。
  * 提交后ISR在1ms节拍内代写影子，实际输出经FPGA刷新边界，合计延迟≤2ms。 */
 int      FPGA_IO_DAC_Set(uint8_t ch, uint16_t code);
 /* 回读某路最近一次完整发送的码值（ISR每100ms回读的缓存） */
 uint16_t FPGA_IO_DAC_GetApplied(uint8_t ch);
-/* ⚠️ 仅1ms中断上下文调用：控制环直写某路DAC影子（不经请求槽），
- * 下一个FPGA刷新边界生效。主循环禁止调用（主循环用FPGA_IO_DAC_Set）。 */
+/* 仅1ms中断上下文调用：联锁允许时直写DAC影子，下一个FPGA刷新边界生效。
+ * 主循环禁止调用（主循环用FPGA_IO_DAC_Set）。 */
 void     FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code);
 
 /*---------------------------------------------------------------------------
@@ -204,8 +224,7 @@ int      FPGA_IO_ENC_Config(uint8_t ch, uint8_t protocol, uint8_t bits,
  *---------------------------------------------------------------------------*/
 /* 1=FPGA_IO_Init全部成功 */
 uint8_t  FPGA_IO_Ready(void);
-/* 最近一次缓存的GLOBAL_ERROR寄存器值（约100ms刷新，不自动清除；
- * 非零时FPGA已自动令DOUT回安全值、DAC发安全码） */
+/* GLOBAL_ERROR最近实际回读（1ms缓存）；故障锁存原因见FPGA_IO_FaultReason。 */
 uint16_t FPGA_IO_GlobalError(void);
 
 #ifdef __cplusplus

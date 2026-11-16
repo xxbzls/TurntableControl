@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+using std::isfinite;
 extern "C" {
 #include "pos_ctrl.h"
 #include "vel_ctrl.h"
@@ -31,6 +32,7 @@ int select(double error,double speed,double governed,double requested,double &ou
 }
 extern "C" {
 uint8_t FPGA_IO_Ready(void){return 1;}
+uint8_t FPGA_IO_Fault(void){return 0;}
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t axis){return &encoders[axis];}
 int FPGA_IO_DAC_Set(uint8_t axis,uint16_t code){codes[axis]=code;++writes[axis];return 0;}
 void FPGA_IO_DAC_WriteIsr(uint8_t axis,uint16_t code){codes[axis]=code;++writes[axis];}
@@ -60,10 +62,13 @@ private slots:
         QCOMPARE(TT_IntegralCommand(-band,band),0.f);
         QCOMPARE(TT_IntegralCommand(.25f,0),.25f);
         for(int k=0;k<10000;++k){
-            const float command=k*0.000001f;
+            // Store the same float input for both signs on x87 hosts.
+            const volatile float sample=k*0.000001f;
+            const float command=sample;
             const float shaped=TT_IntegralCommand(command,band);
             QVERIFY(shaped>=0&&shaped<=command);
-            QCOMPARE(TT_IntegralCommand(-command,band),-shaped);
+            QVERIFY(std::abs(TT_IntegralCommand(-command,band)+shaped)<=
+                    std::numeric_limits<float>::epsilon()*command);
             QVERIFY(std::abs(TT_IntegralCommand(command+1.e-7f,band)-shaped)<1.1e-7f);
         }
     }
@@ -284,7 +289,7 @@ private slots:
     }
     void disablingStillZerosOnlyItsOwnOutput(){
         VelCtrl_EnableAxis(0,1);cycle();cycle();VelCtrl_EnableAxis(0,0);cycle(false);
-        QCOMPARE(codes[0],uint16_t(32767));QCOMPARE(velocity().enabled,uint8_t(0));
+        QCOMPARE(codes[0],uint16_t(32768));QCOMPARE(velocity().enabled,uint8_t(0));
         QCOMPARE(position().terminal_brake_active,uint8_t(0));QCOMPARE(writes[2],0u);
     }
 };

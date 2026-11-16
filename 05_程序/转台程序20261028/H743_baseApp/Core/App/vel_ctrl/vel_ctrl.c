@@ -70,6 +70,9 @@ typedef struct {
     uint16_t average_ms[VEL_CTRL_CH0_AVERAGE_MS], average_elapsed;
     uint8_t average_head, average_count;
     uint16_t wd_seq_now, freeze_ms;
+    uint16_t sample_age_ms; /* Control ticks since the last accepted sample. */
+    uint8_t bad_frame_ms;   /* Consecutive ticks with invalid synchronized feedback. */
+    uint8_t wd_has_seq, feedback_held;
 } VelCtrl_State_t;
 
 #define VEL_CTRL_STATE_INITIALIZER { \
@@ -114,6 +117,7 @@ static void vel_write_enable(uint8_t axis, uint8_t enable)
 static uint16_t vel_volt_to_code(float v)
 {
     int c;
+    if (!isfinite(v) || v == 0.0f) return 0x8000u;
     if (v > VEL_CTRL_OUT_V_LIMIT)  v = VEL_CTRL_OUT_V_LIMIT;
     if (v < -VEL_CTRL_OUT_V_LIMIT) v = -VEL_CTRL_OUT_V_LIMIT;
     c = (int)((v + 5.0f) * 6553.5f);
@@ -148,24 +152,42 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     s->fast_target = 0u;
     s->ramp_velocity = s->ramp_acceleration = 0.0;
     s->terminal_brake_command = 0u;
+    s->feedback_held = 0u;
     memset(&s->diag,0,sizeof(s->diag));
     s->out_v = 0.0f;
     vel_write_enable(axis, 0u);
 }
 
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
+void VelCtrl_StopFaultAxis(uint8_t axis)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0) return;
+
+    vel_stop_internal(axis, s);
+    s->target_set = 0.0f;
+    s->watchdog = 1u;
+    FPGA_IO_DAC_WriteIsr(axis, 0x8000u);
+}
+
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
 /* Called from the control ISR. Never difference across invalid feedback. */
-static void vel_stop_ch2_feedback(VelCtrl_State_t *s, int fpga_ready)
+static void vel_stop_feedback(uint8_t axis, VelCtrl_State_t *s, int fpga_ready)
 {
     if (s->enabled || s->en_pending) {
-        vel_stop_internal(2u, s);
+        vel_stop_internal(axis, s);
         s->target_set = 0.0f;
         s->watchdog = 1u;
     }
     s->vel_first = 1u;
     s->vel_filt = s->diag.raw_velocity = 0.0f;
     s->diag.sample_delta = 0u;
-    if (fpga_ready) FPGA_IO_DAC_WriteIsr(2u, vel_volt_to_code(0.0f));
+    if (axis == 0u) {
+        /* 滑动平均窗口不能把故障前的位移带到恢复后的测速里。 */
+        s->average_head = s->average_count = 0u;
+        s->average_elapsed = 0u;
+        s->average_sum = 0.0;
+    }
+    if (fpga_ready) FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
 }
 #endif
 
@@ -183,6 +205,9 @@ void VelCtrl_InitAxis(uint8_t axis)
     s->average_sum = 0.0;
     s->freeze_ms = 0u;
     s->wd_seq_now = 0u;
+    s->sample_age_ms = 0u;
+    s->bad_frame_ms = 0u;
+    s->wd_has_seq = 0u;
     s->target_set = 0.0f;
     s->target_acceleration = VEL_CTRL_DEF_ACC_DPS2;
     s->jerk = VEL_CTRL_DEF_JERK_DPS3;
@@ -245,13 +270,54 @@ static inline float vel_feedback_alpha(uint8_t axis)
 
 /* 两轴25位模差分处理过零，沿用 sample_seq 每计数1ms的时间基准。
  * CH0按工程配置选择测速，CH2保留原IIR；无新样本时保持上次速度。 */
-static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
+static uint16_t vel_sample_span(uint8_t axis, const VelCtrl_State_t *s,
+                                const FPGA_IO_Enc_t *e, uint16_t sample_age_ms)
 {
     uint16_t dseq = (uint16_t)(e->sample_seq - s->last_seq);
+    /* 错误帧可能不推进FPGA序号，按两个时基中较长的间隔校验和测速。 */
+    if (FPGA_IO_ENC_SyncClosedLoop(axis) && dseq != 0u && sample_age_ms > dseq)
+        dseq = sample_age_ms;
+    return dseq;
+}
+
+static int vel_has_new_sample(const VelCtrl_State_t *s, const FPGA_IO_Enc_t *e)
+{
+    return !s->wd_has_seq || e->sample_seq != s->wd_seq_now;
+}
+
+uint8_t VelCtrl_FeedbackFreshAxis(uint8_t axis)
+{
+    const VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0) return 0u;
+    if (!FPGA_IO_ENC_SyncClosedLoop(axis)) return 1u;
+
+    const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
+    const uint16_t age = s->sample_age_ms == UINT16_MAX ? UINT16_MAX :
+                         (uint16_t)(s->sample_age_ms + 1u);
+    return FPGA_IO_ENC_FeedbackValid(e) && vel_has_new_sample(s, e) &&
+           (s->vel_first || vel_sample_span(axis, s, e, age) <= VEL_CTRL_MAX_SAMPLE_SPAN);
+}
+
+uint8_t VelCtrl_FeedbackHeldAxis(uint8_t axis)
+{
+    const VelCtrl_State_t * const s = vel_state(axis);
+    return s != 0 && s->feedback_held;
+}
+
+uint16_t VelCtrl_FeedbackSpanMsAxis(uint8_t axis)
+{
+    const VelCtrl_State_t * const s = vel_state(axis);
+    return s != 0 ? s->diag.sample_delta : 0u;
+}
+
+static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e,
+                        uint16_t dseq)
+{
     s->diag.sample_delta=dseq<=VEL_CTRL_MAX_SAMPLE_SPAN?dseq:0u; /* Ignore rejected gaps. */
 
     if (s->vel_first != 0u) {
         s->vel_first = 0u;
+        s->sample_age_ms = 0u;
         s->diag.sample_delta=0;
         s->last_seq = e->sample_seq;
         s->last_pos = e->position;
@@ -322,6 +388,7 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
     /* 无效时间基准：仅重建基准不出速度。 */
     s->last_seq = e->sample_seq;
     s->last_pos = e->position;
+    s->sample_age_ms = 0u;
 }
 
 static double vel_command_acc_bound(double distance, double jerk)
@@ -381,6 +448,8 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
 
     const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
     float u = 0.0f;
+    if (s->sample_age_ms < 0xFFFFu) s->sample_age_ms++;
+    s->feedback_held = 0u;
     s->diag.bias_recovery = 0u;
     s->diag.terminal_brake = 0u;
     s->diag.terminal_integral = 0u;
@@ -390,10 +459,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     s->diag.displacement_reconciled = 0u;
 
     if (FPGA_IO_Ready() == 0u) {
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
-        if (axis == 2u) {
-            s->wd_seq_now = e->sample_seq;
-            vel_stop_ch2_feedback(s, 0);
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+        if (FPGA_IO_ENC_SyncClosedLoop(axis)) {
+            vel_stop_feedback(axis, s, 0);
             return;
         }
 #endif
@@ -404,12 +472,28 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         return;
     }
 
-    const int fresh = e->sample_seq != s->wd_seq_now;
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
-    if (axis == 2u && !FPGA_IO_ENC_FeedbackValid(e)) {
-        s->wd_seq_now = e->sample_seq;
-        vel_stop_ch2_feedback(s, 1);
-        return;
+    /* FPGA运行期故障(GLOBAL_ERROR)：停机并锁存watchdog，测速继续供观测。 */
+    if (FPGA_IO_Fault() != 0u && (s->enabled != 0u || s->en_pending != 0u)) {
+        vel_stop_internal(axis, s);
+        s->target_set = 0.0f;
+        s->watchdog = 1u;
+    }
+
+    const int synchronized = FPGA_IO_ENC_SyncClosedLoop(axis);
+    const int valid = !synchronized || FPGA_IO_ENC_FeedbackValid(e);
+    const int fresh = valid && (synchronized ? vel_has_new_sample(s, e) :
+                                           e->sample_seq != s->wd_seq_now);
+    const uint16_t sample_span = fresh ? vel_sample_span(axis, s, e, s->sample_age_ms) : 0u;
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    if (!valid) {
+        if (s->bad_frame_ms < 0xFFu) s->bad_frame_ms++;
+        /* 只有运行中的轴容忍短时坏帧；未使能/使能等待中仍按单帧处理。 */
+        if (s->enabled == 0u || s->bad_frame_ms >= VEL_CTRL_BAD_FRAME_LIMIT) {
+            vel_stop_feedback(axis, s, 1);
+            return;
+        }
+    } else {
+        s->bad_frame_ms = 0u;
     }
 #endif
 
@@ -418,14 +502,20 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         if (s->freeze_ms < 0xFFFFu) s->freeze_ms++;
     } else {
         s->wd_seq_now = e->sample_seq;
+        s->wd_has_seq = 1u;
         s->freeze_ms = 0u;
     }
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
-    if (axis == 2u && (s->freeze_ms >= VEL_CTRL_WD_FREEZE_MS ||
-        (s->vel_first && !fresh) ||
-        (fresh && !s->vel_first &&
-         (uint16_t)(e->sample_seq - s->last_seq) > VEL_CTRL_MAX_SAMPLE_SPAN))) {
-        vel_stop_ch2_feedback(s, 1);
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    if (synchronized && (s->freeze_ms >= VEL_CTRL_WD_FREEZE_MS ||
+        (s->vel_first && !fresh) || (fresh && !s->vel_first &&
+         sample_span > VEL_CTRL_MAX_SAMPLE_SPAN))) {
+        vel_stop_feedback(axis, s, 1);
+        return;
+    }
+    if (synchronized && s->enabled && !fresh) {
+        /* 保留上一次提交的DAC影子值，来源可能是速度环或位置直出。 */
+        s->feedback_held = 1u;
+        s->diag.sample_delta = 0u;
         return;
     }
 #endif
@@ -440,12 +530,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     }
 
     /* 测速（使能与否都测，供STATUS与STREAM观测） */
-    vel_measure(axis, s, e);
+    vel_measure(axis, s, e, sample_span);
 
     /* 使能时序：0V已写，等2拍（≥2个FPGA刷新边界）再置对应轴使能。 */
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
-    /* Wait for a new accepted sample before actually energizing CH2. */
-    const int can_energize = axis != 2u || s->en_pending > 1u || fresh;
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    /* Wait for a new accepted sample before actually energizing the axis. */
+    const int can_energize = !synchronized || s->en_pending > 1u || fresh;
 #else
     const int can_energize = 1;
 #endif
@@ -499,12 +589,15 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         s->diag.terminal_brake=(s->fast_target && s->terminal_brake_command)?1u:0u;
         if(axis==0u && VEL_CTRL_CH0_PID_CORE){
             TT_PIDResult result;
+            if (synchronized && sample_span > 1u && s->pid_memory.ready)
+                s->pid_memory.feedback_last = s->vel_filt;
             if(TT_PIDStep(&s->pid_memory,&s->i,&s->err_last,s->kp,s->ki,s->kd,
                 .001f,s->target_ramp,s->vel_filt,s->out_v,s->i_limit,
                 VEL_CTRL_OUT_V_LIMIT,s->integrator_hold,s->bias_recovery_direction,
                 VEL_CTRL_CH0_BIAS_RECOVERY_VPS,&result)!=0){
-                vel_stop_internal(axis,s);s->watchdog=1u;s->pid_memory.fault=1u;
-                u=0.f; /* Latch the existing stop/fault path; never write NaN to DAC. */
+                VelCtrl_StopFaultAxis(axis);
+                s->pid_memory.fault=1u;
+                return;
             }else{
                 s->diag.p_term=result.p;s->diag.i_candidate=result.i_candidate;
                 s->diag.d_term=result.d;s->diag.unclamped=result.unclamped;
@@ -514,15 +607,17 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         /* PID（1ms）：P+I(clamping抗饱和)+D */
         {
             const int terminal_command = s->fast_target && vel_cascaded_axis(axis);
+            const float derivative_hz = synchronized && sample_span > 1u ?
+                                        1000.0f / (float)sample_span : 1000.0f;
             float err = s->target_ramp - s->vel_filt;
             float p = s->kp * err;
-            float d = s->kd * (err - s->err_last) * 1000.0f;
+            float d = s->kd * (err - s->err_last) * derivative_hz;
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u
             if (vel_cascaded_axis(axis)) {
                 /* Backward-Euler low pass on the error derivative at the 1 ms control tick. */
                 const float weight = 1.0f / (1.0f + (float)VEL_CTRL_CH0_D_FILTER_MS);
                 if (s->derivative_ready != 0u) {
-                    const float error_rate = (err - s->err_last) * 1000.0f;
+                    const float error_rate = (err - s->err_last) * derivative_hz;
                     s->filtered_error_rate += weight * (error_rate - s->filtered_error_rate);
                 }
                 s->derivative_ready = 1u;
@@ -554,6 +649,10 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                 }
                 if(s->integrator_hold)TT_IntegralFeedbackReset(&s->integral_feedback);
                 else {
+                    /* 恢复后的测速使用实际跨越时间。本拍只积分一次，禁止补算
+                     * 已暂停的控制拍，否则会在恢复瞬间集中注入陈旧位移。 */
+                    if (synchronized && sample_span > 1u)
+                        TT_IntegralFeedbackReset(&s->integral_feedback);
                     /* Use the SAME private snapshot already consumed by
                      * vel_measure(), not a second asynchronous encoder read. */
                     const double area=TT_IntegralFeedbackStep(&s->integral_feedback,
@@ -597,6 +696,11 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             }
 
             s->err_last = err;
+            if (!TT_PIDFloatInRange(p) || !TT_PIDFloatInRange(d) ||
+                !TT_PIDFloatInRange(i_new)) {
+                VelCtrl_StopFaultAxis(axis);
+                return;
+            }
             /* 条件积分限幅（位置终段收紧用）：限住积分储能在摩擦死区
              * 里的充放电，消除换向拖尾极限环 */
             if (i_new > s->i_limit)       {i_new = s->i_limit;reset_feedback=1u;}
@@ -610,6 +714,10 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             }
 #endif
             s->diag.p_term=p;s->diag.i_candidate=i_new;s->diag.d_term=d;s->diag.unclamped=u;
+            if (!TT_PIDFloatInRange(u)) {
+                VelCtrl_StopFaultAxis(axis);
+                return;
+            }
             sat = u;
             if (sat > VEL_CTRL_OUT_V_LIMIT) {
                 sat = VEL_CTRL_OUT_V_LIMIT;
@@ -701,7 +809,7 @@ int VelCtrl_SetTargetAxis(uint8_t axis, float dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return -1;
-    if (axis == 2u && !isfinite(dps)) return -1;
+    if (!isfinite(dps)) return -1;
 
     s->fast_target = 0u;
     s->integrator_hold = 0u; /* Explicit rate command must not inherit position I hold. */
@@ -720,7 +828,7 @@ void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return;
-    if (axis == 2u && !isfinite(dps)) dps = 0.0f;
+    if (!isfinite(dps)) dps = 0.0f;
     s->terminal_brake_command = 0u;
     s->integral_deadband = 0.0f;
     s->terminal_release_request = 0u; /* Position writer must opt in for each command. */
@@ -773,6 +881,7 @@ void VelCtrl_SetILimitAxis(uint8_t axis, float lim_v)
     VelCtrl_State_t * const s = vel_state(axis);
     if (s == 0) return;
 
+    if (!isfinite(lim_v)) return;
     if (lim_v < 0.0f) lim_v = 0.0f;
     s->i_limit = lim_v;
 }
@@ -793,7 +902,8 @@ int VelCtrl_SetPidAxis(uint8_t axis, float kp, float ki, float kd)
 #endif
         return 0;
     }
-    if (kp < 0.0f || ki < 0.0f || kd < 0.0f) {
+    if (!isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
+        kp < 0.0f || ki < 0.0f || kd < 0.0f) {
         return -1;
     }
     s->kp = kp;
@@ -818,14 +928,14 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en)
             return -1;
         }
 #endif
-        if (FPGA_IO_Ready() == 0u) {
+        if (FPGA_IO_Ready() == 0u || FPGA_IO_Fault() != 0u) {
             vel_stop_internal(axis, s);
             return -1;
         }
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
-        if (axis == 2u) {
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+        if (FPGA_IO_ENC_SyncClosedLoop(axis)) {
             const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
-            const int fresh = e->sample_seq != s->wd_seq_now;
+            const int fresh = vel_has_new_sample(s, e);
             if (!FPGA_IO_ENC_FeedbackValid(e) ||
                 (!fresh && (s->vel_first || s->freeze_ms >= VEL_CTRL_WD_FREEZE_MS - 1u))) {
                 return VEL_CTRL_ENABLE_FEEDBACK_INVALID;

@@ -5,16 +5,13 @@
 
 namespace tt {
 namespace {
-quint32 readBig(const QByteArray &b, int offset) {
-    return qFromBigEndian<quint32>(reinterpret_cast<const uchar *>(b.constData()+offset));
-}
 double readScaled(const QByteArray &b, int offset) {
-    const quint32 u = readBig(b, offset);
+    const quint32 u = qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(b.constData()+offset));
     const qint64 signedValue = (u & 0x80000000u) ? qint64(u)-0x100000000LL : qint64(u);
     return double(signedValue)/100000.0;
 }
-void putBig(QByteArray &b, int offset, quint32 value) {
-    qToBigEndian<quint32>(value, reinterpret_cast<uchar *>(b.data()+offset));
+void putU32LE(QByteArray &b, int offset, quint32 value) {
+    qToLittleEndian<quint32>(value, reinterpret_cast<uchar *>(b.data()+offset));
 }
 bool scaled(double value, NegativeEncoding encoding, quint32 *out) {
     if (!std::isfinite(value)) return false;
@@ -210,7 +207,7 @@ QByteArray buildControl(const std::array<AxisCommand,3> &commands, const Control
         if(!legal.contains(a.opcode)) return fail(QStringLiteral("未知控制指令标记"));
         if(!scaled(a.p1,c.negative,&p1) || !scaled(a.p2,c.negative,&p2)) return fail(QStringLiteral("参数非有限数或乘100000后超出32位范围"));
         const int offset=2+axis*9; b[offset]=char(a.opcode);
-        putBig(b,offset+1,p1); putBig(b,offset+5,p2);
+        putU32LE(b,offset+1,p1); putU32LE(b,offset+5,p2);
     }
     // 32候选：29..30保留，31校验；35候选：29..33保留，34校验。
     // 35布局只是候选，不宣称来自原文；发送前必须在界面明确确认合同。
@@ -265,7 +262,9 @@ QByteArray buildCaptureCommand(int axis,int op,quint32 id,quint16 index,int mode
     b[14]=char(mode);b[19]=char(sum(b,2,19));return b;
 }
 QString rejectionCodeText(quint8 code) {
-    return code==18?QStringLiteral("18 · CH2超速保护（已撤使能）"):QString::number(code);
+    if(code==8)return QStringLiteral("8 · FPGA未就绪或已触发联锁");
+    if(code==18)return QStringLiteral("18 · CH2超速保护（已撤使能）");
+    return QString::number(code);
 }
 QString statusText(quint8 s) {
     const QStringList modes={QStringLiteral("位置"),QStringLiteral("速率"),QStringLiteral("摇摆"),QStringLiteral("阶跃"),
@@ -286,7 +285,7 @@ QByteArray buildPid(int axis,bool pos,double p,double i,double d,QString *error)
     if(error)error->clear();
     if(axis<1||axis>3||!std::isfinite(p)||!std::isfinite(i)||!std::isfinite(d)||p<0||i<0||d<0||p>10000||i>10000||d>10000){if(error)*error=QStringLiteral("PID轴号或参数越界");return {};}
     QByteArray b(24,0);b[0]=b[1]=char(0xa5);b[2]=char(0xc6);b[3]=1;b[4]=24;b[6]=char(axis);b[7]=pos?1:2;
-    const double values[3]={p,i,d};for(int n=0;n<3;++n){if(std::abs(values[n]*100-std::round(values[n]*100))>1e-6){if(error)*error=QStringLiteral("C6的0.01分辨率不能表达该PID；配套H743可使用D3浮点PID扩展");return {};}putBig(b,8+n*4,quint32(std::round(values[n]*100.0)));}
+    const double values[3]={p,i,d};for(int n=0;n<3;++n){if(std::abs(values[n]*100-std::round(values[n]*100))>1e-6){if(error)*error=QStringLiteral("C6的0.01分辨率不能表达该PID；配套H743可使用D3浮点PID扩展");return {};}putU32LE(b,8+n*4,quint32(std::round(values[n]*100.0)));}
     b[23]=char(sum(b,2,23));return b;
 }
 QByteArray buildFinePid(int axis,bool pos,double p,double i,double d,QString *error){
@@ -311,9 +310,9 @@ QByteArray demoFeedback(Profile p,const Telemetry &t) {
         QByteArray b(44,0);b[0]=char(0xa5);b[1]=char(0xa5);b[2]=char(t.source);
         for(int i=0;i<3;++i) {
             b[4+i]=char(t.status[i]); quint32 u;
-            scaled(t.position[i],NegativeEncoding::TwosComplement,&u);putBig(b,7+i*4,u);
-            scaled(t.velocity[i],NegativeEncoding::TwosComplement,&u);putBig(b,19+i*4,u);
-            scaled(t.auxiliary[i],NegativeEncoding::TwosComplement,&u);putBig(b,31+i*4,u);
+            scaled(t.position[i],NegativeEncoding::TwosComplement,&u);putU32LE(b,7+i*4,u);
+            scaled(t.velocity[i],NegativeEncoding::TwosComplement,&u);putU32LE(b,19+i*4,u);
+            scaled(t.auxiliary[i],NegativeEncoding::TwosComplement,&u);putU32LE(b,31+i*4,u);
         }
         b[43]=char(sum(b,0,43));return b;
     }

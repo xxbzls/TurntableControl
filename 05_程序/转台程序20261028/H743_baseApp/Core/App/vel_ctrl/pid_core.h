@@ -1,5 +1,6 @@
 #ifndef TT_PID_CORE_H
 #define TT_PID_CORE_H
+#include <float.h>
 #include <stdint.h>
 #include <math.h>
 #include <string.h>
@@ -21,6 +22,12 @@ typedef struct {
 } TT_PIDMemory;
 
 typedef struct {float output,p,i_candidate,d,unclamped;uint8_t recovered;} TT_PIDResult;
+
+static inline int TT_PIDFloatInRange(float value)
+{
+    /* Host FPUs may retain excess precision beyond the MCU float range. */
+    return value >= -FLT_MAX && value <= FLT_MAX;
+}
 
 static inline float TT_PIDClamp(float x,float low,float high)
 {return x<low?low:x>high?high:x;}
@@ -64,15 +71,19 @@ static inline int TT_PIDStep(TT_PIDMemory *m,float *i,float *error_last,
             r->recovered=1u;
         }
     }
-    candidate=TT_PIDClamp(candidate,-i_limit,i_limit);raw=p+candidate+d;
-    if(!isfinite(error)||!isfinite(p)||!isfinite(d)||!isfinite(candidate)||!isfinite(raw)){
+    if(!TT_PIDFloatInRange(error)||!TT_PIDFloatInRange(p)||
+       !TT_PIDFloatInRange(d)||!TT_PIDFloatInRange(candidate)){
         m->fault=1u;return -1;
     }
+    candidate=TT_PIDClamp(candidate,-i_limit,i_limit);raw=p+candidate+d;
+    if(!TT_PIDFloatInRange(raw)){m->fault=1u;return -1;}
     accepted=candidate;
     if(ki>0&&!changed&&((raw>out_limit&&candidate>*i)||(raw< -out_limit&&candidate<*i)))
         accepted=TT_PIDClamp(*i,-i_limit,i_limit);
     r->p=p;r->i_candidate=candidate;r->d=d;r->unclamped=raw;
-    r->output=TT_PIDClamp(p+accepted+d,-out_limit,out_limit);
+    const float output=p+accepted+d;
+    if(!TT_PIDFloatInRange(output)){m->fault=1u;return -1;}
+    r->output=TT_PIDClamp(output,-out_limit,out_limit);
     *i=accepted;*error_last=error;m->feedback_last=feedback;
     m->kp_last=kp;m->ki_last=ki;m->kd_last=kd;m->ready=1u;m->fault=0u;
     return 0;

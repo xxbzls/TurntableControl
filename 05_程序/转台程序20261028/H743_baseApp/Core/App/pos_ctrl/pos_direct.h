@@ -1,6 +1,7 @@
 #ifndef POS_DIRECT_H
 #define POS_DIRECT_H
 
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -81,9 +82,12 @@ static inline int PosDirect_Step(PosDirect_State *s,double position_error,
     s->p=s->kp*(float)position_error;
     s->d=s->kd*velocity_error;
     increment=s->ki*(float)position_error*0.001f;
-    candidate=fminf(POS_DIRECT_I_LIMIT_V,fmaxf(-POS_DIRECT_I_LIMIT_V,s->integral+increment));
+    candidate=s->integral+increment;
+    if(!(candidate>=-FLT_MAX&&candidate<=FLT_MAX))return PosDirect_Fail(s);
+    candidate=fminf(POS_DIRECT_I_LIMIT_V,fmaxf(-POS_DIRECT_I_LIMIT_V,candidate));
     raw=s->p+candidate+s->d;
-    if(!isfinite(raw))return PosDirect_Fail(s);
+    if(!(s->p>=-FLT_MAX&&s->p<=FLT_MAX&&s->d>=-FLT_MAX&&s->d<=FLT_MAX&&
+         raw>=-FLT_MAX&&raw<=FLT_MAX))return PosDirect_Fail(s);
     /* Freeze only integration driving an already limited output further out.
      * Opposing error may unwind it. No endpoint clear/freeze or bias-recovery. */
     if((raw>POS_DIRECT_OUT_LIMIT_V&&candidate>s->integral)||

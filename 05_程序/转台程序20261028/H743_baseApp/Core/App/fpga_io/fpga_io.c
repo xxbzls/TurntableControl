@@ -50,7 +50,8 @@ void TT_TestFPGAWrite(uint16_t address, uint16_t value);
 
 static uint8_t  fpga_io_ready;                  /* 1=初始化全部成功（Init后不变） */
 static uint8_t  fpga_io_init_errors = FPGA_IO_ERR_GLOBAL;
-static volatile uint16_t fpga_io_global_error;  /* [ISR] GLOBAL_ERROR缓存(100ms刷新) */
+static volatile uint8_t fpga_io_fault_reason;    /* [ISR] 运行期输出联锁，初始化后只置位 */
+static volatile uint16_t fpga_io_global_error;  /* [ISR] GLOBAL_ERROR缓存(1ms刷新) */
 
 /* DOUT软件影子：[ISR]所有（写请求在ISR内合成并整字写FMC），主循环只读 */
 static volatile uint8_t dout_shadow;
@@ -67,7 +68,8 @@ static uint16_t enc_last_snapshot_seq;
 /* 每路最近一次已搬入缓存的sample_seq：仅当该路序号变化时才置new_sample
  * （0x90窗口是"任一路更新即整包发布"，其余两路只是被重读，不是新样本）。 */
 static uint16_t enc_pub_seq[FPGA_IO_ENC_CH_COUNT];
-static uint8_t enc_ch2_has_sample;
+/* 闭环轴(CH0/CH2)是否已发布过有效样本；CH1仅监视，不使用。 */
+static uint8_t enc_has_sample[FPGA_IO_ENC_CH_COUNT];
 
 #if FPGA_IO_CH0_SYNC_DIAG || FPGA_IO_CH2_SYNC_CLOSED_LOOP
 typedef struct {
@@ -113,11 +115,12 @@ static void fpga_io_enc_sync_diag_tick(volatile FPGA_IO_EncoderSyncDiag_t *diag,
 }
 #endif
 
-/* [ISR]低频回读缓存：DOUT安全态(10ms)、DAC/DOUT实际生效值(100ms)，
+/* [ISR]回读缓存：DOUT安全态(1ms)、DAC/DOUT实际生效值(100ms)，
  * 供主循环零FMC成本查询 */
 static volatile uint8_t  dout_status_cache;
 static volatile uint8_t  dout_applied_cache;
 static volatile uint16_t dac_applied_cache[FPGA_IO_DAC_CH_COUNT];
+static uint8_t dout_expected_enabled;  /* [ISR] 上一拍设置的DOUT总使能，含主动关闭 */
 
 /* 主循环→ISR写请求槽（单生产者单消费者）：主循环填参数后置flag，
  * ISR每周期检查、代为执行、清flag。数据先写、flag后置（__DMB保序）；
@@ -177,6 +180,38 @@ static uint8_t fpga_io_wait_ready(uint32_t timeout_ms)
     return 0u;
 }
 
+static uint8_t fpga_io_read_global_fault(void)
+{
+    fpga_io_global_error = FPGA_FMC_READ(FPGA_REG_GLOBAL_ERROR);
+    return (fpga_io_global_error & FPGA_IO_GLOBAL_ERROR_STOP_MASK) != 0u
+        ? FPGA_IO_FAULT_GLOBAL_ERROR : 0u;
+}
+
+static uint8_t fpga_io_check_output_status(void)
+{
+    const uint8_t expected = dout_expected_enabled ? FPGA_DOUT_STATUS_GLOBAL_ENABLE
+                                                   : FPGA_DOUT_STATUS_SAFE_ACTIVE;
+    uint8_t reason = fpga_io_read_global_fault();
+    dout_status_cache = (uint8_t)(FPGA_FMC_READ(FPGA_REG_DOUT_STATUS) &
+        (FPGA_DOUT_STATUS_GLOBAL_ENABLE | FPGA_DOUT_STATUS_ERROR_ACTIVE | FPGA_DOUT_STATUS_SAFE_ACTIVE));
+    if (dout_status_cache != expected) reason |= FPGA_IO_FAULT_DOUT_STATUS;
+    return reason;
+}
+
+/* 仅在已核对寄存器表后调用。保留DAC发送/自动刷新，强制硬件发0x8000。 */
+static void fpga_io_request_safe_outputs(void)
+{
+    const uint16_t control = FPGA_FMC_READ(FPGA_REG_GLOBAL_CONTROL);
+    FPGA_FMC_WRITE(FPGA_REG_GLOBAL_CONTROL,
+                   (uint16_t)(control & (uint16_t)~FPGA_GLOBAL_CONTROL_DOUT_ENABLE));
+    FPGA_FMC_WRITE(FPGA_REG_DOUT_SAFE_VALUE, FPGA_DOUT_DEFAULT_SAFE_VALUE);
+    FPGA_FMC_WRITE(FPGA_REG_DAC_GLOBAL_CONTROL,
+                   FPGA_DAC_GLOBAL_ENABLE | FPGA_DAC_AUTO_REFRESH_ENABLE | FPGA_DAC_SAFE_REQUEST);
+    __DSB();
+    dout_expected_enabled = 0u;
+    dout_shadow = FPGA_DOUT_DEFAULT_SAFE_VALUE;
+}
+
 /* DOUT安全序列：关总使能→写安全值→写目标值→查全局错误→开总使能→回读验证。
  * 顺序不可调换：配置完成前开总使能会让未知目标值直接上引脚。 */
 static uint8_t fpga_io_dout_init(void)
@@ -192,16 +227,18 @@ static uint8_t fpga_io_dout_init(void)
     __DSB();
 
     /* 存在全局错误时保持总使能关闭，禁止进入工作态。 */
-    if (FPGA_FMC_READ(FPGA_REG_GLOBAL_ERROR) != 0u) {
-        return 0u;
-    }
+    fpga_io_fault_reason |= fpga_io_read_global_fault();
+    if (fpga_io_fault_reason != 0u) return 0u;
 
     control = FPGA_FMC_READ(FPGA_REG_GLOBAL_CONTROL);
     FPGA_FMC_WRITE(FPGA_REG_GLOBAL_CONTROL,
                    (uint16_t)(control | FPGA_GLOBAL_CONTROL_DOUT_ENABLE));
     __DSB();
+    dout_expected_enabled = 1u;
 
-    return (FPGA_FMC_READ(FPGA_REG_DOUT_APPLIED) == FPGA_DOUT_DEFAULT_SAFE_VALUE) ? 1u : 0u;
+    fpga_io_fault_reason |= fpga_io_check_output_status();
+    return fpga_io_fault_reason == 0u &&
+        FPGA_FMC_READ(FPGA_REG_DOUT_APPLIED) == FPGA_DOUT_DEFAULT_SAFE_VALUE;
 }
 
 /* DIN配置：滤波+极性→等1个确认周期→W1C清上电沿→建立软件初态。
@@ -355,8 +392,8 @@ static uint8_t fpga_io_enc_init(void)
         enc_cache[ch].new_sample = 0u;
         enc_cache[ch].online = 0u;
         enc_pub_seq[ch] = 0u;
+        enc_has_sample[ch] = 0u;
     }
-    enc_ch2_has_sample = 0u;
     enc_last_snapshot_seq = 0u;
 
     /* 写0x50=0x0001（SYNC_START）：三路在同一50MHz时钟拍启动首帧采集，
@@ -399,6 +436,10 @@ int FPGA_IO_Init(void)
 
     fpga_io_ready = 0u;
     fpga_io_init_errors = FPGA_IO_ERR_GLOBAL;
+    fpga_io_fault_reason = 0u;
+    fpga_io_global_error = 0u;
+    dout_expected_enabled = 0u;
+    dout_status_cache = 0u;
 
     /* 1. 就绪等待与身份/版本校验；版本不匹配只允许诊断，直接返回。 */
     if (!fpga_io_wait_ready(500u)) {
@@ -408,7 +449,12 @@ int FPGA_IO_Init(void)
         FPGA_FMC_READ(FPGA_REG_REGMAP_VERSION) != FPGA_REGMAP_VERSION_VALUE) {
         return (int)FPGA_IO_ERR_GLOBAL;
     }
-    fpga_io_global_error = FPGA_FMC_READ(FPGA_REG_GLOBAL_ERROR);
+    fpga_io_fault_reason = fpga_io_read_global_fault();
+    if (fpga_io_fault_reason != 0u) {
+        fpga_io_request_safe_outputs();
+        fpga_io_fault_reason |= fpga_io_check_output_status();
+        return (int)FPGA_IO_ERR_GLOBAL;
+    }
 
     /* 2~5. 依次初始化四类功能，顺序有安全要求，单项失败不阻断其余项。 */
     if (!fpga_io_dout_init()) {
@@ -417,23 +463,19 @@ int FPGA_IO_Init(void)
     if (!fpga_io_din_init()) {
         err |= (int)FPGA_IO_ERR_DIN;
     }
-    if (!fpga_io_dac_init()) {
+    if (fpga_io_fault_reason == 0u && !fpga_io_dac_init()) {
         err |= (int)FPGA_IO_ERR_DAC;
     }
     if (!fpga_io_enc_init()) {
         err |= (int)FPGA_IO_ERR_ENC;
     }
 
+    fpga_io_fault_reason |= fpga_io_check_output_status();
+    if (fpga_io_fault_reason & FPGA_IO_FAULT_GLOBAL_ERROR) err |= (int)FPGA_IO_ERR_GLOBAL;
+    if (fpga_io_fault_reason & FPGA_IO_FAULT_DOUT_STATUS) err |= (int)FPGA_IO_ERR_DOUT;
     if (err != 0) {
-        /* The register map is verified here. Restore hardware safe requests
-         * after any module failure; do not touch an incompatible FPGA above. */
-        uint16_t control = FPGA_FMC_READ(FPGA_REG_GLOBAL_CONTROL);
-        FPGA_FMC_WRITE(FPGA_REG_GLOBAL_CONTROL,
-                       control & (uint16_t)~FPGA_GLOBAL_CONTROL_DOUT_ENABLE);
-        FPGA_FMC_WRITE(FPGA_REG_DAC_GLOBAL_CONTROL,
-                       FPGA_DAC_GLOBAL_ENABLE | FPGA_DAC_AUTO_REFRESH_ENABLE |
-                       FPGA_DAC_SAFE_REQUEST);
-        __DSB();
+        fpga_io_request_safe_outputs();
+        fpga_io_fault_reason |= fpga_io_check_output_status();
     }
     fpga_io_init_errors = (uint8_t)err;
     fpga_io_ready = (err == 0) ? 1u : 0u;
@@ -443,7 +485,6 @@ int FPGA_IO_Init(void)
     req_dac_flag = 0u;
     req_dout_flag = 0u;
     req_dout_en_flag = 0u;
-    dout_status_cache = 0u;
     dout_applied_cache = 0u;
     dac_applied_cache[0] = 0u;
     dac_applied_cache[1] = 0u;
@@ -466,10 +507,17 @@ static uint32_t fpga_io_enc_position_count(uint8_t ch, uint32_t raw)
     return raw;
 }
 
-static int fpga_io_ch2_sample_is_new(uint16_t status, uint16_t seq)
+/* CH0方位/CH2横滚的位置进入闭环：无效帧(CRC错/配置错/本帧无效)的位置和
+ * 序号一律不发布，缓存保持上一笔有效值。CH1不参与控制，保持原样。 */
+static int fpga_io_closed_loop_channel(uint8_t ch)
+{
+    return ch == 0u || ch == 2u;
+}
+
+static int fpga_io_sample_is_new(uint8_t ch, uint16_t status, uint16_t seq)
 {
     return FPGA_IO_ENC_StatusValid(status) &&
-           (!enc_ch2_has_sample || seq != enc_cache[2].sample_seq);
+           (!enc_has_sample[ch] || seq != enc_cache[ch].sample_seq);
 }
 
 /* 简化对照版本：读取三路编码器的单圈位置及采集正确性相关信息。
@@ -515,19 +563,19 @@ static void fpga_io_enc_snapshot_service_simple(void)
 
         cache->status = status;
         cache->error_count = error_count;
-        if (ch == 2u ? fpga_io_ch2_sample_is_new(status, seq) :
+        if (fpga_io_closed_loop_channel(ch) ? fpga_io_sample_is_new(ch, status, seq) :
                        ((status & (1u << 3)) != 0u && seq != cache->sample_seq)) {
             const uint32_t raw = (uint32_t)FPGA_FMC_READ(base) |
                                  ((uint32_t)FPGA_FMC_READ((uint16_t)(base + 1u)) << 16);
             cache->position = fpga_io_enc_position_count(ch, raw);
             cache->sample_seq = seq;
             cache->new_sample = 1u;
-            if (ch == 2u) {
-                enc_ch2_has_sample = 1u;
+            if (fpga_io_closed_loop_channel(ch)) {
+                enc_has_sample[ch] = 1u;
                 cache->online = 1u;
             }
         }
-        if (ch == 2u) {
+        if (fpga_io_closed_loop_channel(ch)) {
             if (!FPGA_IO_ENC_StatusValid(status)) cache->online = 0u;
         } else {
             cache->online = (uint8_t)((status & 0x0003u) == 0x0003u);
@@ -602,14 +650,14 @@ static void fpga_io_enc_auto_window_service(void)
             cache->status      = stu[ch];
             cache->error_count = ecu[ch];
             cache->window_seq  = seq;
-            if (ch == 2u) {
+            if (fpga_io_closed_loop_channel(ch)) {
                 /* Fault status is visible immediately. The feedback value always
                  * stays in the calibrated coordinate, including through faults. */
-                if (fpga_io_ch2_sample_is_new(stu[ch], squ[ch])) {
+                if (fpga_io_sample_is_new(ch, stu[ch], squ[ch])) {
                     cache->position = fpga_io_enc_position_count(ch, pos[ch]);
                     cache->sample_seq = squ[ch];
                     cache->new_sample = 1u;
-                    enc_ch2_has_sample = 1u;
+                    enc_has_sample[ch] = 1u;
                     cache->online = 1u;
                 } else if (!FPGA_IO_ENC_StatusValid(stu[ch])) cache->online = 0u;
             } else {
@@ -629,25 +677,11 @@ static void fpga_io_enc_auto_window_service(void)
      *    撕裂值写进缓存污染测速与安全判定。 */
 }
 
-/*=============================================================================
- * 1ms实时服务（仅TIM1 1ms中断上下文调用，见fpga_io.h约束）
- *
- * 运行期全部FMC访问集中于此，典型6~7次、最坏约22次访问（20~30us），
- * 占1ms周期3%以内。执行顺序：先消费主循环写请求（让写尽早进入FPGA），
- * 再做周期读取刷新缓存。
- *============================================================================*/
-void FPGA_IO_1msIsrService(void)
+/* 消费主循环写请求，调用前须检查硬件联锁。 */
+static void fpga_io_apply_output_requests(void)
 {
-    uint16_t rising;
-    uint16_t falling;
-    uint8_t dac_channel;
-
-    /* Initialization failure is latched until reset/reinitialization. */
-    if (fpga_io_ready == 0u) return;
-
-    /* 0. 消费主循环写请求（数据先于flag写入，__DMB保证读取顺序）。 */
     if (req_dac_flag != 0u) {
-        for (dac_channel = 0u; dac_channel < FPGA_IO_DAC_CH_COUNT; ++dac_channel) {
+        for (uint8_t dac_channel = 0u; dac_channel < FPGA_IO_DAC_CH_COUNT; ++dac_channel) {
             if ((req_dac_flag & (1u << dac_channel)) != 0u) {
                 FPGA_FMC_WRITE((uint16_t)(FPGA_REG_DAC0_VALUE_SHADOW +
                                           (uint16_t)dac_channel * 4u), req_dac_code[dac_channel]);
@@ -674,12 +708,35 @@ void FPGA_IO_1msIsrService(void)
         }
         FPGA_FMC_WRITE(FPGA_REG_GLOBAL_CONTROL, control);
         __DSB();
+        dout_expected_enabled = req_dout_en;
         req_dout_en_flag = 0u;
     }
 
     /* 未控制的CH1保持安全码；CH0/CH2不被本服务覆盖。 */
     FPGA_FMC_WRITE(FPGA_REG_DAC1_VALUE_SHADOW, FPGA_DAC_DEFAULT_SAFE_CODE);
     __DSB();
+}
+
+/* 仅TIM1 1ms中断：检查输出联锁、处理写请求、更新输入缓存。 */
+void FPGA_IO_1msIsrService(void)
+{
+    uint16_t rising;
+    uint16_t falling;
+    uint8_t reason;
+
+    /* Initialization failure is latched until reset/reinitialization. */
+    if (fpga_io_ready == 0u) return;
+
+    /* 先检查硬件联锁，再接受本拍的DAC/DOUT写操作或进入控制环。 */
+    reason = fpga_io_check_output_status();
+    if (fpga_io_fault_reason == 0u && reason != 0u) {
+        fpga_io_fault_reason = reason;
+        req_dac_flag = req_dout_flag = req_dout_en_flag = 0u;
+        fpga_io_request_safe_outputs();
+    } else {
+        fpga_io_fault_reason |= reason;
+    }
+    if (fpga_io_fault_reason == 0u) fpga_io_apply_output_requests();
 
     /* 1. 编码器快照读取，更新三路缓存。 */
     fpga_io_enc_auto_window_service();
@@ -710,16 +767,9 @@ void FPGA_IO_1msIsrService(void)
         FPGA_FMC_WRITE(FPGA_REG_DIN_FALLING, falling);
     }
 
-    /* 3. 低频监视与回读：
-     *    每10ms缓存DOUT安全态（电机闭环安全联锁输入）；
-     *    每100ms缓存GLOBAL_ERROR（不自动清错，决策留给业务层）
-     *    及DAC/DOUT实际生效值（主循环零FMC成本回读验证）。 */
+    /* 3. 每100ms缓存DAC/DOUT实际生效值，供主循环查询。 */
     service_cycle++;
-    if ((service_cycle % 10u) == 0u) {
-        dout_status_cache = (uint8_t)(FPGA_FMC_READ(FPGA_REG_DOUT_STATUS) & 0x0007u);
-    }
     if ((service_cycle % 100u) == 0u) {
-        fpga_io_global_error = FPGA_FMC_READ(FPGA_REG_GLOBAL_ERROR);
         dout_applied_cache = (uint8_t)(FPGA_FMC_READ(FPGA_REG_DOUT_APPLIED) &
                                        FPGA_DOUT_VALID_MASK);
         dac_applied_cache[0] = FPGA_FMC_READ(FPGA_REG_DAC0_VALUE_APPLIED);
@@ -766,11 +816,15 @@ uint8_t FPGA_IO_DIN_TakeFalling(void)
  *============================================================================*/
 void FPGA_IO_DOUT_Set(uint8_t mask, uint8_t value)
 {
-    /* 提交写请求：数据先写、flag后置（__DMB保证ISR看到一致的请求）。 */
-    req_dout_mask = (uint8_t)(mask & FPGA_DOUT_VALID_MASK);
-    req_dout_value = (uint8_t)(value & FPGA_DOUT_VALID_MASK);
-    __DMB();
-    req_dout_flag = 1u;
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (fpga_io_ready != 0u && fpga_io_fault_reason == 0u) {
+        req_dout_mask = (uint8_t)(mask & FPGA_DOUT_VALID_MASK);
+        req_dout_value = (uint8_t)(value & FPGA_DOUT_VALID_MASK);
+        __DMB();
+        req_dout_flag = 1u;
+    }
+    __set_PRIMASK(primask);
 }
 
 uint8_t FPGA_IO_DOUT_GetShadow(void)
@@ -785,9 +839,14 @@ uint8_t FPGA_IO_DOUT_GetApplied(void)
 
 void FPGA_IO_DOUT_Enable(uint8_t enable)
 {
-    req_dout_en = (enable != 0u) ? 1u : 0u;
-    __DMB();
-    req_dout_en_flag = 1u;
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (fpga_io_ready != 0u && fpga_io_fault_reason == 0u) {
+        req_dout_en = (enable != 0u) ? 1u : 0u;
+        __DMB();
+        req_dout_en_flag = 1u;
+    }
+    __set_PRIMASK(primask);
 }
 
 uint8_t FPGA_IO_DOUT_SafeActive(void)
@@ -810,6 +869,10 @@ int FPGA_IO_DAC_Set(uint8_t ch, uint16_t code)
     /* 提交写请求：影子值由ISR写入，下一个1ms刷新边界生效（合计延迟≤2ms）。 */
     mask = __get_PRIMASK();
     __disable_irq();
+    if (fpga_io_fault_reason != 0u) {
+        __set_PRIMASK(mask);
+        return -1;
+    }
     req_dac_code[ch] = code;
     __DMB();
     req_dac_flag |= (uint8_t)(1u << ch);
@@ -829,7 +892,7 @@ uint16_t FPGA_IO_DAC_GetApplied(uint8_t ch)
  * 写后下一个FPGA刷新边界（≤1ms）生效。CH0/CH2由各自控制器专写。 */
 void FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code)
 {
-    if (fpga_io_ready == 0u || ch >= FPGA_IO_DAC_CH_COUNT) {
+    if (fpga_io_ready == 0u || fpga_io_fault_reason != 0u || ch >= FPGA_IO_DAC_CH_COUNT) {
         return;
     }
 #if FPGA_IO_CH0_SYNC_DIAG_ONLY
@@ -889,6 +952,16 @@ int FPGA_IO_ENC_Config(uint8_t ch, uint8_t protocol, uint8_t bits,
 uint8_t FPGA_IO_Ready(void)
 {
     return fpga_io_ready;
+}
+
+uint8_t FPGA_IO_Fault(void)
+{
+    return fpga_io_fault_reason != 0u;
+}
+
+uint8_t FPGA_IO_FaultReason(void)
+{
+    return fpga_io_fault_reason;
 }
 
 uint8_t FPGA_IO_InitErrors(void)

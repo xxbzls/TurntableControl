@@ -87,6 +87,12 @@ static uint32_t storage_requested_tick;
 static float storage_pid[6];
 static TT_StorageStatus storage_reply;
 static uint8_t storage_frame[TT_STORAGE_SIZE];
+uint8_t Binary_PersistenceActive(void){return storage_job==2u;}
+
+static uint8_t reported_error(unsigned axis){
+    if(!FPGA_IO_Ready()||FPGA_IO_Fault())return 8u;
+    return axis_state[axis].last_error;
+}
 static void storage_status(uint8_t result){
     PIDStore_Status status;PIDStore_GetStatus(&status);storage_reply.result=result;
     storage_reply.generation=status.generation;storage_reply.boot_generation=status.boot_generation;storage_reply.saved_mask=status.saved_mask;storage_reply.loaded_mask=status.loaded_mask;
@@ -125,10 +131,15 @@ void Binary_PersistenceTask(void){
     /* RX FIFO holds up to 20 x 500B; 64 x 300B drains its full capacity. */
     for(i=0;i<64u&&Uart_rxData_get(UART_RS422_1,bytes,sizeof(bytes));++i){}
     TT_ParserInit(&parser);
-    mask=__get_PRIMASK();__disable_irq();queue_read=queue_write;storage_job=0;storage_busy=0;
+    mask=__get_PRIMASK();__disable_irq();
+    queue_read=queue_write;storage_busy=0;
     storage_status(rc==PID_STORE_OK?0u:rc==PID_STORE_UNCHANGED?1u:rc==PID_STORE_LAYOUT_ERROR?6u:rc==PID_STORE_INVALID?3u:rc<0?2u:4u);
     if(storage_reply.result==4u)reject_axis(storage_reply.axis,14u);else if(storage_reply.result==6u)reject_axis(storage_reply.axis,15u);else axis_state[storage_reply.axis].last_error=0;
-    storage_reply_pending=1;__DMB();__set_PRIMASK(mask);
+    storage_reply_pending=1;
+    /* Refresh main-loop progress before removing the Flash watchdog allowance. */
+    App_Watchdog_ReportMainProgress();
+    storage_job=0;
+    __DMB();__set_PRIMASK(mask);
 }
 
 static void fill_parameters(unsigned a,TT_Parameters *p){
@@ -144,7 +155,7 @@ static void fill_parameters(unsigned a,TT_Parameters *p){
     p->value[3]=pid[0];p->value[4]=pid[1];p->value[5]=pid[2];
     p->value[6]=c.acceleration;p->value[7]=c.jerk;p->value[8]=c.lpf_alpha;
     p->value[9]=q.vmax;p->value[10]=q.acc;p->value[11]=q.dec;p->value[12]=q.jerk;p->value[13]=c.i_limit;
-    p->shape=c.shape;p->enabled=v.enabled;p->last_error=axis_state[a].last_error;
+    p->shape=c.shape;p->enabled=v.enabled;p->last_error=reported_error(a);
     p->capture_state=capture.state;p->capture_count=capture.count;p->capture_id=capture.id;p->capture_axis=capture.state?capture.axis:0xff;
 }
 static int capture_hold_trigger(uint32_t now,const PosCtrl_Status_t *pos,uint32_t raw_position)
@@ -323,10 +334,11 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
     const uint8_t op=c->opcode;const float p1=c->p1,p2=c->p2;
     if(op==0||safe_command(op))return 0;
     if(op!=0x64&&!moving_command(op))return 3u;
-    if(!FPGA_IO_Ready())return 8u;
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
-    if(a==2u&&(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2u))||
-               ((op!=0x64)&&vc->watchdog)))return 4u;
+    if(!FPGA_IO_Ready()||FPGA_IO_Fault())return 8u;
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+    /* Running control may hold the last output. New commands require a usable sample. */
+    if(FPGA_IO_ENC_SyncClosedLoop((uint8_t)a)&&
+       (!VelCtrl_FeedbackFreshAxis((uint8_t)a)||(op!=0x64&&vc->watchdog)))return 4u;
 #endif
     if(op==0x64){
         const FPGA_IO_Enc_t *enc=FPGA_IO_ENC_Data((uint8_t)a);
@@ -396,7 +408,8 @@ void Binary_BeforeControlAxes(void){
     TT_Event e;VelCtrl_Status_t vc[3];PosCtrl_Status_t pc[3];unsigned a;uint8_t stop=urgent_stop_mask;
     urgent_stop_mask=0;
     for(a=0;a<3;++a)if(controlled(a)&&(stop&(1u<<a))){
-        VelCtrl_SetTargetAxis((uint8_t)a,0);VelCtrl_EnableAxis((uint8_t)a,0);axis_state[a].speed_stable_ms=0;axis_state[a].last_error=0;
+        const TT_AxisCommand stop_command={0x62,0.0f,0.0f};
+        apply_command(a,&stop_command,0);
     }
     if(queue_read==queue_write)return;
     e=queue[queue_read];queue_read=(uint8_t)((queue_read+1u)%COMMAND_QUEUE_SIZE);
@@ -442,14 +455,16 @@ void Binary_BeforeControlAxes(void){
 		apply_command(a,&e.command[a],&vc[a]);
 }
 void Binary_BeforeControl(uint8_t *mode){if(mode)axis_state[2].velocity_mode=*mode;Binary_BeforeControlAxes();if(mode)*mode=axis_state[2].velocity_mode;}
-static int32_t scale(float value){double v=round((double)value*100000.0);if(v>2147483647.0)v=2147483647.0;if(v< -2147483648.0)v= -2147483648.0;return (int32_t)v;}
+static int32_t scale(float value){double v;if(!isfinite(value))return 0;v=round((double)value*100000.0);if(v>2147483647.0)v=2147483647.0;if(v< -2147483648.0)v= -2147483648.0;return (int32_t)v;}
 static void after_control(int legacy_debug){
     uint32_t now=App_Timer1_GetTick();unsigned a;VelCtrl_Status_t vc[3];PosCtrl_Status_t pc[3];
     memset(vc,0,sizeof(vc));memset(pc,0,sizeof(pc));if(history_count<1000)++history_count;
     for(a=0;a<3;++a)if(controlled(a)){
         AxisState *s=&axis_state[a];VelCtrl_GetStatusAxis((uint8_t)a,&vc[a]);PosCtrl_GetStatusAxis((uint8_t)a,&pc[a]);
         if(pc[a].direct_fault&&s->last_error!=17u)reject_axis(a,17u);
-        if(s->velocity_mode&&s->motion_mode==1u&&vc[a].enabled&&FPGA_IO_Ready()&&fabsf(vc[a].target_set-vc[a].target_ramp)<=COMMAND_ZERO_DPS&&fabsf(vc[a].target_set-vc[a].vel_dps)<=STOP_SPEED_DPS){if(s->speed_stable_ms<STEADY_TIME_MS)++s->speed_stable_ms;}else s->speed_stable_ms=0;
+        if(!VelCtrl_FeedbackHeldAxis((uint8_t)a)){
+            if(s->velocity_mode&&s->motion_mode==1u&&vc[a].enabled&&FPGA_IO_Ready()&&!FPGA_IO_Fault()&&fabsf(vc[a].target_set-vc[a].target_ramp)<=COMMAND_ZERO_DPS&&fabsf(vc[a].target_set-vc[a].vel_dps)<=STOP_SPEED_DPS){if(s->speed_stable_ms<STEADY_TIME_MS)++s->speed_stable_ms;}else s->speed_stable_ms=0;
+        }
     }
     for(a=0;a<3;++a){
         const FPGA_IO_Enc_t *enc=FPGA_IO_ENC_Data((uint8_t)a);int32_t delta=0;uint32_t modulo=1u<<bits[a];uint16_t ds=(uint16_t)(enc->sample_seq-previous_seq[a]);
@@ -471,9 +486,9 @@ static void after_control(int legacy_debug){
             if(vc[a].enabled&&((s->velocity_mode&&s->speed_stable_ms>=STEADY_TIME_MS)||(!s->velocity_mode&&pc[a].in_position)))feedback.status[a]|=64;
             if(!vc[a].enabled&&fabsf(vc[a].vel_dps)<=.1f){s->motion_mode=9;feedback.status[a]=(feedback.status[a]&0xf0u)|9u;}
         }
-        if(!FPGA_IO_Ready()||!enc->online||freeze_ms[a]>=100||(enc->status&((1u<<4)|(1u<<9)))||(controlled(a)&&vc[a].watchdog))feedback.status[a]|=128;
-#if FPGA_IO_CH2_SYNC_CLOSED_LOOP
-        if(a==2u&&!FPGA_IO_ENC_FeedbackValid(enc))feedback.status[a]|=128;
+        if(!FPGA_IO_Ready()||FPGA_IO_Fault()||!enc->online||freeze_ms[a]>=100||(enc->status&((1u<<4)|(1u<<9)))||(controlled(a)&&vc[a].watchdog))feedback.status[a]|=128;
+#if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
+        if(FPGA_IO_ENC_SyncClosedLoop((uint8_t)a)&&!FPGA_IO_ENC_FeedbackValid(enc))feedback.status[a]|=128;
 #endif
     }
     if(!legacy_debug&&display_enabled)display_sample(now,vc);
@@ -511,7 +526,7 @@ static void after_control(int legacy_debug){
         d.output=FPGA_IO_DAC_Voltage(axis,s->velocity_mode?vc[axis].out_v:pc[axis].out_v);
         d.vmax=pc[axis].vmax;d.acc=pc[axis].acc;d.dec=pc[axis].dec;d.jerk=pc[axis].jerk;
         d.zone=pc[axis].zone;d.busy=pc[axis].profile_busy;d.in_position=pc[axis].in_position;d.watchdog=vc[axis].watchdog;d.enabled=vc[axis].enabled;
-        d.encoder_status=enc->status;d.encoder_errors=enc->error_count;d.sample_sequence=enc->sample_seq;d.last_error=FPGA_IO_Ready()?s->last_error:8u;d.rejected_low_byte=(uint8_t)s->rejected;
+        d.encoder_status=enc->status;d.encoder_errors=enc->error_count;d.sample_sequence=enc->sample_seq;d.last_error=reported_error(axis);d.rejected_low_byte=(uint8_t)s->rejected;
         if(axis==2){TT_EncodeDebug(debug_frame,&d);Uart_send(UART_RS422_1,debug_frame,TT_DEBUG_SIZE);}
         else{TT_EncodeDebugAxis(debug_frame,&d,axis);Uart_send(UART_RS422_1,debug_frame,TT_DEBUG_AXIS_SIZE);}
         next_debug_axis=axis==0?2u:0u;last_debug_tick=now;

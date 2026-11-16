@@ -8,6 +8,7 @@
 #include "pos_ctrl.h"
 #include "../fpga_io/fpga_io.h"
 #include "../vel_ctrl/vel_ctrl.h"
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -86,6 +87,7 @@ uint8_t PosCtrl_DirectAxis(uint8_t axis)
 void PosCtrl_PrepareOutputAxis(uint8_t axis,uint8_t position_mode)
 {
     PosCtrl_State_t *s=pos_state(axis);
+    if (!VelCtrl_FeedbackFreshAxis(axis)) return;
     if (!position_mode) VelCtrl_SetIntegralDeadbandAxis(axis, 0.0f);
     if(s!=0&&PosCtrl_DirectAxis(axis)) {
         VelCtrl_Status_t v;VelCtrl_Config_t c;
@@ -150,6 +152,7 @@ static double pos_encoder_error(double target, uint32_t position)
 static uint16_t pos_volt_to_code(float v)
 {
     int c;
+    if (!isfinite(v) || v == 0.0f) return 0x8000u;
     if (v > 5.0f)  v = 5.0f;
     if (v < -5.0f) v = -5.0f;
     c = (int)((v + 5.0f) * 6553.5f);
@@ -652,6 +655,8 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
 {
     PosCtrl_State_t * const s = pos_state(axis);
     if (s == 0) return;
+    /* Keep planner, arrival timer, arrival flag and the active DAC owner intact. */
+    if (VelCtrl_FeedbackHeldAxis(axis)) return;
     s->terminal_brake_active = 0u;
 
     const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
@@ -786,10 +791,14 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     if ((axis == 0u && POS_CTRL_CH0_PROJECTED_BRAKE_ACTIVE) || ch2_scurve_cascade) {
         const int feedback_valid = ch2_scurve_cascade ? FPGA_IO_ENC_FeedbackValid(e) :
             e->online && !(e->status & ((1u << 4) | (1u << 9)));
-        if (s->phase_idx >= s->phase_count && !vc.watchdog && feedback_valid)
+        if (s->phase_idx >= s->phase_count && !vc.watchdog && feedback_valid) {
+            /* 序号在丢弃坏帧时可能连续，但这批位置不再连续覆盖20个1ms拍。 */
+            if (FPGA_IO_ENC_SyncClosedLoop(axis) && VelCtrl_FeedbackSpanMsAxis(axis) != 1u)
+                s->terminal_index = s->terminal_samples = 0u;
             terminal_motion = pos_terminal_motion(s, e, ch2_scurve_cascade);
-        else
+        } else {
             s->terminal_index = s->terminal_samples = 0u;
+        }
     }
 #endif
     if (terminal_cascade) {
@@ -858,6 +867,13 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
                           wrap180(s->ref_pos_pub - angle);
         float w = s->ref_vel_pub + s->kp * track_err -
                   s->kd * (vc.vel_dps - s->ref_vel_pub);
+        if (!(w >= -FLT_MAX && w <= FLT_MAX)) {
+            VelCtrl_StopFaultAxis(axis);
+            s->out_v = 0.0f;
+            s->still_cnt = 0u;
+            s->in_pos = 0u;
+            return;
+        }
         if (w > vmax) w = vmax;
         if (w < -vmax) w = -vmax;
         /* 微步候选区先经相同jerk限制平滑收速，速度/加速度均归零后

@@ -4,6 +4,7 @@
 #include <QtTest>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QFileDialog>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
@@ -53,6 +54,7 @@ private slots:
     void profilesHaveDifferentFeedback();
     void staleFeedbackVisible();
     void recordsOnlyAvailableFeedback();
+    void csvSaveDialogKeepsUiTimerRunning();
     void debugSeparatesTrackingAndFinalError();
     void nonProtocolParametersAreOptional();
     void standardButtonsSendCombinedProtocolFields();
@@ -66,6 +68,27 @@ private slots:
     void allAxisStopCancelsBothAxesWork();
     void prioritySafetyPreservesPendingFrameBoundaries();
 };
+void GuiTests::csvSaveDialogKeepsUiTimerRunning(){
+    MainWindow w;
+    w.startDemo();
+    w.m_demoTimer.stop();
+    QSignalSpy timer(&w.m_uiTimer,&QTimer::timeout);
+    bool usesQtDialog=false;
+    QTimer::singleShot(250,&w,[&]{
+        if(auto *dialog=w.findChild<QFileDialog *>()){
+            usesQtDialog=dialog->testOption(QFileDialog::DontUseNativeDialog);
+            dialog->reject();
+        }
+    });
+    // Allow a failed assertion to finish on Windows even if the call loses its explicit flag.
+    const bool previous=QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    w.m_record->click();
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs,previous);
+    QVERIFY(usesQtDialog);
+    QVERIFY(timer.count()>=2);
+    QVERIFY(!w.m_csv.isOpen());
+}
 void GuiTests::dashboardSeparatesMotionAndTuning(){
     MainWindow w;QVERIFY(w.m_dashboard);QCOMPARE(w.findChild<QTabWidget *>("dataViews")->currentIndex(),0);
     auto *standard=w.findChild<QWidget *>("standardControlPage");auto *tuning=w.findChild<QWidget *>("tuningPage");
@@ -243,7 +266,7 @@ void GuiTests::sessionContractKeepsSafetyCommandsAvailable(){
     tt::Telemetry t;t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));
     w.m_pos->setValue(90);w.m_vmax->setValue(2);w.m_log->clear();w.sendNumber("PSEL",w.m_pos);
     raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);
-    QCOMPARE(raw.mid(21,4),QByteArray::fromHex("00895440"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("00030d40"));
+    QCOMPARE(raw.mid(21,4),QByteArray::fromHex("40548900"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("400d0300"));
     QVERIFY(!w.m_serial.isOpen());QCOMPARE(w.m_txBytes,quint64(0));QVERIFY(w.m_queue.isEmpty());
     w.disconnectSerial();QVERIFY(!w.m_sessionLocked);
     for(auto *combo:{w.m_profileBox,w.m_length,w.m_negative,w.m_posMap,w.m_velMap})QVERIFY(combo->isEnabled());
@@ -286,9 +309,9 @@ void GuiTests::ch2AllowsCommandsAboveFiveDegreesPerSecond(){
     auto *raw=w.findChild<QPushButton *>("sendRawCommand");
 
     w.m_vmax->setValue(10);w.m_log->clear();w.sendNumber("PSEL",w.m_pos);
-    QCOMPARE(frame().mid(25,4),QByteArray::fromHex("000f4240"));
+    QCOMPARE(frame().mid(25,4),QByteArray::fromHex("40420f00"));
     w.m_vel->setValue(-10);w.m_log->clear();w.sendNumber("VSEL",w.m_vel);
-    QCOMPARE(frame().mid(21,4),QByteArray::fromHex("fff0bdc0"));
+    QCOMPARE(frame().mid(21,4),QByteArray::fromHex("c0bdf0ff"));
 
     for(int opcode:{0x61,0x63,0x69}){
         w.m_rawOpcode[2]->setCurrentIndex(w.m_rawOpcode[2]->findData(opcode));
@@ -297,7 +320,7 @@ void GuiTests::ch2AllowsCommandsAboveFiveDegreesPerSecond(){
         const auto sent=frame();
         QCOMPARE(sent.size(),32);
         QCOMPARE(quint8(sent.at(20)),quint8(opcode));
-        QCOMPARE(sent.mid(opcode==0x69?21:25,4),QByteArray::fromHex("000f4240"));
+        QCOMPARE(sent.mid(opcode==0x69?21:25,4),QByteArray::fromHex("40420f00"));
     }
 
     const auto vmax=tt::buildMotionParameter(3,1,10,nullptr);
@@ -391,9 +414,9 @@ void GuiTests::standardButtonsSendCombinedProtocolFields(){
     for(bool extensions:{false,true}){
         w.m_extensions->setChecked(extensions);w.m_log->clear();pos->click();
         auto raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(20)),quint8(0x61));
-        QCOMPARE(raw.mid(21,4),QByteArray::fromHex("00895440"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("00030d40"));
+        QCOMPARE(raw.mid(21,4),QByteArray::fromHex("40548900"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("400d0300"));
         w.m_log->clear();vel->click();raw=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());QCOMPARE(raw.size(),32);QCOMPARE(quint8(raw.at(20)),quint8(0x69));
-        QCOMPARE(raw.mid(21,4),QByteArray::fromHex("ffff3cb0"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("000493e0"));
+        QCOMPARE(raw.mid(21,4),QByteArray::fromHex("b03cffff"));QCOMPARE(raw.mid(25,4),QByteArray::fromHex("e0930400"));
     }
 }
 void GuiTests::legacyControlsFollowProtocol(){
