@@ -63,15 +63,22 @@
 #define FPGA_IO_CH2_REVERSE_DAC FPGA_IO_CH2_REVERSE_COORDINATE
 #endif
 
+#define FPGA_IO_ENC_CONTROL_POSITION_MASK ((1u << 25) - 1u)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* DAC polarity is calibrated against motion in the configured encoder coordinate. */
-static inline float FPGA_IO_DAC_Voltage(uint8_t ch, float control_voltage)
-{
-    return (ch == 2u && FPGA_IO_CH2_REVERSE_DAC) ? -control_voltage : control_voltage;
-}
+/* Convert control voltage to physical DA voltage, with 0 V unchanged. */
+float FPGA_IO_DAC_Voltage(uint8_t ch, float control_voltage);
+
+/* CH0/CH2 only. Directions: 1=positive, 2=negative; measurement=0 for DA, 1 for encoder.
+ * Read returns 0 for an unsupported axis/selector. The setter returns 1 on success,
+ * including a no-op, and 0 on rejection. Set only in TIM1 with the axis stopped and
+ * disabled. Both directions must have the same parity of changes from build defaults. */
+uint8_t FPGA_IO_DirectionAxis(uint8_t axis, uint8_t measurement);
+uint8_t FPGA_IO_SetDirectionAxis(uint8_t axis, uint8_t measurement, uint8_t direction);
+uint8_t FPGA_IO_DirectionsMatchedAxis(uint8_t axis);
 
 #if FPGA_IO_CH0_SYNC_DIAG || FPGA_IO_CH2_SYNC_CLOSED_LOOP
 typedef struct {
@@ -105,7 +112,7 @@ extern volatile FPGA_IO_EncoderSyncDiag_t fpga_ch2_sync_diag;
  * 新数据唯一判据：sample_seq变化；status为FPGA STATUS寄存器原值
  * （bit0/bit1历史有效标志，bit3最近一帧有效，bit4 CRC错，bit9配置错…）。 */
 typedef struct {
-    uint32_t position;      /* 单圈位置计数（CH2按工程设置扣除机械零位） */
+    uint32_t position;      /* 单圈位置计数（工程标定后，再扣除本次运行的机械零位） */
     uint32_t multiturn;     /* 多圈值（当前FPGA单圈模式下恒为0） */
     uint16_t sample_seq;    /* 有效帧序号，每帧+1回绕 */
     uint16_t status;        /* STATUS寄存器原值 */
@@ -114,7 +121,23 @@ typedef struct {
     uint16_t window_seq;    /* 本批数据来自0x90窗口的哪个发布序号（15位） */
     uint8_t  new_sample;    /* 1=该路自身sample_seq变化且尚未被FPGA_IO_ENC_Data()读取 */
     uint8_t  online;        /* 历史有效状态位；CH0/CH2在故障后由下一笔新有效帧恢复 */
+    uint8_t  direction_reversed; /* 1=本次运行的测角方向相对出厂标定反向 */
+    uint32_t mechanical_zero; /* 本次运行的零位在当前测角方向中的计数 */
 } FPGA_IO_Enc_t;
+
+/* 单圈位置的换向变换，可在工程标定和当前测角坐标之间双向转换。 */
+static inline uint32_t FPGA_IO_ENC_OrientCount(const FPGA_IO_Enc_t *sample, uint32_t position)
+{
+    return sample->direction_reversed ? (0u - position) & FPGA_IO_ENC_CONTROL_POSITION_MASK : position;
+}
+
+/* 工程标定坐标，用于测速历史和按物理角度标定的补偿。 */
+static inline uint32_t FPGA_IO_ENC_BasePosition(const FPGA_IO_Enc_t *sample)
+{
+    const uint32_t position = sample->mechanical_zero == 0u ? sample->position :
+        (sample->position + sample->mechanical_zero) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
+    return FPGA_IO_ENC_OrientCount(sample, position);
+}
 
 static inline int FPGA_IO_ENC_StatusValid(uint16_t status)
 {
@@ -207,6 +230,11 @@ void     FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code);
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t ch);
 /* 便捷取位置值（ch越界返回0） */
 uint32_t FPGA_IO_ENC_Position(uint8_t ch);
+/* 仅在1ms中断采样后调用。CH0/CH2有本拍新有效样本时，将当前位置在RAM中置零。
+ * 返回1表示已置零，返回0保留原零位。调用方应确保该轴停机且无待执行使能。 */
+uint8_t FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t ch);
+/* Boot only, before the first encoder cache publication. */
+uint8_t FPGA_IO_ENC_RestoreMechanicalZero(uint8_t ch,uint32_t offset);
 /* 运行时重新配置某路编码器（FPGA影子+COMMIT提交，auto_enable=1时三路同步重启）。
  * ⚠️ 直接访问FMC，违反运行期"全部FMC访问仅在1ms中断"规则，仅允许在
  * FPGA_IO_Init()流程内使用，运行期禁止调用（如需运行期改配置，须扩展

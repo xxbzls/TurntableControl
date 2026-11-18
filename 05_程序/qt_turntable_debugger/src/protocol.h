@@ -55,6 +55,72 @@ struct PidStorageStatus {
     quint8 axis=0,result=0,savedMask=0,loadedMask=0,busy=0,health=0,slot=255,operation=0,badSlots=0;
     quint32 token=0,generation=0,bootGeneration=0,halError=0,revision=0;
     std::array<double,6> pid{};
+    quint16 format=1;
+    quint8 savedSections=0,loadedSections=0;
+};
+enum class MechanicalZeroResult : quint8 {
+    Success = 0,
+    InvalidAxis = 1,
+    NotStopped = 2,
+    FeedbackInvalid = 3,
+    Busy = 4,
+    LimitsActive = 5
+};
+struct MechanicalZeroAck {
+    quint8 axis=0; // D8 回显 C7 轴号，1=CH0，3=CH2。
+    MechanicalZeroResult result=MechanicalZeroResult::InvalidAxis;
+    quint16 requestId=0;
+};
+enum class AngleLimitOperation : quint8 { Query=0, Apply=1, Disable=2 };
+enum class AngleLimitBound : quint8 { Upper=1, Lower=2 };
+enum class AngleLimitResult : quint8 {
+    Success=0, InvalidAxis=1, InvalidRange=2, NotStopped=3, FeedbackInvalid=4, Busy=5
+};
+enum class AngleLimitAlarm : quint8 { None=0, Lower=1, Upper=2 };
+enum AngleLimitFlag : quint8 { AngleLimitLowerEnabled=1, AngleLimitUpperEnabled=2 };
+struct AngleLimitStatus {
+    quint8 axis=0; // DA 回显 D9 轴号，1=CH0，3=CH2。
+    AngleLimitResult result=AngleLimitResult::InvalidAxis;
+    quint8 flags=0;
+    AngleLimitAlarm alarm=AngleLimitAlarm::None;
+    double lower=0, upper=0;
+    quint16 requestId=0; // 0 表示主板主动上报。
+};
+enum class ProtectionType : quint8 { None=0, PositionError=1, Speed=2, Acceleration=3, Feedback=4 };
+enum class ProtectionResult : quint8 {
+    Success=0, InvalidAxis=1, InvalidRange=2, NotStopped=3, FeedbackInvalid=4, Busy=5
+};
+enum ProtectionFlag : quint8 {
+    ProtectionPositionErrorEnabled=1, ProtectionSpeedEnabled=2, ProtectionAccelerationEnabled=4
+};
+struct ProtectionStatus {
+    quint8 axis=0, flags=0;
+    ProtectionResult result=ProtectionResult::InvalidAxis;
+    ProtectionType alarm=ProtectionType::None;
+    std::array<double,3> threshold{}; // 位置误差、速度、加速度。
+    quint16 requestId=0; // 0 表示 C4 应答或主板主动上报。
+    double tripValue=0; // 触发时的读数，无报警或反馈异常时为 0。
+};
+enum class Direction : quint8 { Unknown=0, Positive=1, Negative=2 };
+enum class DirectionKind : quint8 { Query=0, DaOutput=0xc8, Measurement=0xc9 };
+enum class DirectionResult : quint8 {
+    Success=0, InvalidAxis=1, InvalidDirection=2, NotStopped=3, FeedbackInvalid=4, Busy=5, LimitsActive=6
+};
+struct DirectionStatus {
+    quint8 axis=0; // DE 回显轴号，1=CH0，3=CH2。
+    DirectionResult result=DirectionResult::InvalidAxis;
+    DirectionKind operation=DirectionKind::Query;
+    Direction da=Direction::Unknown, measurement=Direction::Unknown;
+    bool rearmBlocked=false;
+    quint16 requestId=0; // 0 表示装订应答或主板主动上报。
+};
+enum class OvershootState : quint8 { None=0, Tracking=1, Complete=2, Interrupted=3, FeedbackGap=4 };
+struct OvershootStatus {
+    quint8 axis=0; // DF 轴号，1=CH0，3=CH2。
+    OvershootState state=OvershootState::None;
+    quint32 moveId=0;
+    double target=0; // 度，单圈范围 [0,360)。
+    double peakArcseconds=0;
 };
 struct CaptureSample {
     quint32 tick=0,rawPosition=0;
@@ -70,13 +136,18 @@ struct CaptureChunk {
     QVector<CaptureSample> samples;
 };
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot } kind = Text;
     ActualParameters actual;
     PidStorageStatus storage;
     CaptureChunk capture;
     Telemetry telemetry;
     DebugData debug;
     DisplayData display;
+    MechanicalZeroAck mechanicalZero;
+    AngleLimitStatus angleLimit;
+    ProtectionStatus protection;
+    DirectionStatus direction;
+    OvershootStatus overshoot;
     QByteArray raw;
     QString text;
     quint8 parameterId = 0;
@@ -114,6 +185,14 @@ QByteArray buildMotionParameter(int axis,int parameter,double value,QString *err
 QByteArray buildDebugSwitch(bool enabled,int rate);
 QByteArray buildParameterQuery(int axis);
 QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expectedRevision=0);
+QByteArray buildMechanicalZero(int axis,quint16 requestId);
+QByteArray buildAngleLimit(int axis,AngleLimitOperation operation,quint16 requestId,
+                           double lower=0.,double upper=0.);
+QByteArray buildAngleLimitBound(int axis,bool enabled,AngleLimitBound bound,double angle);
+QByteArray buildProtectionThreshold(int axis,bool enabled,ProtectionType type,double value);
+QByteArray buildProtectionQuery(int axis,quint16 requestId);
+QByteArray buildDirectionConfig(int axis,DirectionKind kind,Direction direction);
+QByteArray buildDirectionQuery(int axis,quint16 requestId);
 enum CaptureMode { CaptureManual, CaptureRateSettled, CaptureCh0Hold };
 QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=CaptureRateSettled);
 QString statusText(quint8 status);

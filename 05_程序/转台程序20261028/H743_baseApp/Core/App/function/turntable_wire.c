@@ -7,10 +7,24 @@ static uint32_t read_le32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+static int32_t read_signed_le32(const uint8_t *p)
+{
+    const uint32_t bits=read_le32(p);
+    return (int32_t)((bits&0x80000000u)?(int64_t)bits-0x100000000LL:(int64_t)bits);
+}
+static int32_t read_c3_limit(const uint8_t *p,uint8_t selector)
+{
+    /* Signed phase of one turn. Round toward the permitted travel interval. */
+    const int64_t turn=0x100000000LL;
+    int64_t scaled=(int64_t)read_signed_le32(p)*36000000LL;
+    if(selector==TT_LIMIT_C3_UPPER&&scaled<0)scaled-=turn-1;
+    if(selector==TT_LIMIT_C3_LOWER&&scaled>0)scaled+=turn-1;
+    return (int32_t)(scaled/turn);
+}
 static void put_le16(uint8_t *p,uint16_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 static void put_le32(uint8_t *p,uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}
 static void put_float(uint8_t *p,float f){uint32_t u;memcpy(&u,&f,4);put_le32(p,u);}
-static float read_scaled(const uint8_t *p){uint32_t u=read_le32(p);int64_t v=(u&0x80000000u)?(int64_t)u-0x100000000LL:(int64_t)u;return (float)((double)v/100000.0);}
+static float read_scaled(const uint8_t *p){return (float)((double)read_signed_le32(p)/100000.0);}
 static float read_float(const uint8_t *p){uint32_t u=read_le32(p);float f;memcpy(&f,&u,4);return f;}
 static uint8_t sum(const uint8_t *p,unsigned begin,unsigned end){uint8_t v=0;unsigned i;for(i=begin;i<end;++i)v=(uint8_t)(v+p[i]);return v;}
 static int opcode(uint8_t c){return c==0||c==0x61||c==0x62||c==0x63||c==0x64||c==0x65||c==0x67||c==0x68||c==0x69||c==0x70;}
@@ -25,10 +39,21 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
         if(p->data[0]!=0xa5||p->data[1]!=0xa5){drop(p);continue;}
         if(p->size<3)return 0;
         id=p->data[2];length=opcode(id)?32u:(id==0xc6||id==0xd1||id==0xd3?24u:((id==0xd2||id==0xd4)?12u:((id==0xc1||id==0xd5||id==0xd6)?20u:0u)));
+        if(id==0xc7)length=TT_ZERO_REQUEST_SIZE;
+        if(id==0xc3)length=TT_LIMIT_C3_SIZE;
+        if(id==0xc4)length=TT_PROTECTION_C4_SIZE;
+        if(id==0xd9)length=TT_LIMIT_REQUEST_SIZE;
+        if(id==0xdb)length=TT_PROTECTION_QUERY_SIZE;
+        if(id==0xc8||id==0xc9)length=TT_DIRECTION_CONFIG_SIZE;
+        if(id==0xdd)length=TT_DIRECTION_QUERY_SIZE;
         if(!length){drop(p);continue;}
         if(p->size<length)return 0;
         if(id==0xc1){uint8_t x=0;for(i=2;i<=16;++i)x^=p->data[i];
             if(p->data[3]!=1||p->data[4]!=20||p->data[5]!=0||x!=p->data[17]||p->data[18]!=0xaa||p->data[19]!=0xbb){++p->bad_checksum;drop(p);continue;}
+        }else if(id==0xc3||id==0xc4||id==0xc7){
+            if(sum(p->data,2u,15u)!=p->data[15]){++p->bad_checksum;drop(p);continue;}
+        }else if(id==0xc8||id==0xc9){
+            if(sum(p->data,2u,11u)!=p->data[11]){++p->bad_checksum;drop(p);continue;}
         }else if(sum(p->data,opcode(id)?0u:2u,length-1)!=p->data[length-1]){++p->bad_checksum;drop(p);continue;}
         memset(e,0,sizeof(*e));e->kind=id;
         if(opcode(id)){
@@ -39,6 +64,63 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
             if(id==0xc6||id==0xd3){e->axis=p->data[6];e->selector=p->data[7];for(i=0;i<3;++i)e->pid[i]=id==0xc6?(float)((double)read_le32(p->data+8+i*4)/100.0):read_float(p->data+8+i*4);}
             else if(id==0xd1){e->axis=p->data[6];e->selector=p->data[7];e->value=read_float(p->data+8);if(!isfinite(e->value)){drop(p);continue;}}
             else if(id==0xd2){e->enabled=p->data[6];e->rate=p->data[7];e->selector=p->data[8];if((e->selector!=0u&&e->selector!=0xd7u)||p->data[9]||p->data[10]){drop(p);continue;}}
+            else if(id==0xc3){
+                e->selector=p->data[8];
+                if(p->data[7]>1u||(e->selector!=TT_LIMIT_C3_UPPER&&e->selector!=TT_LIMIT_C3_LOWER)||
+                   p->data[13]||p->data[14]||p->data[16]||p->data[17]||p->data[18]||p->data[19]){
+                    drop(p);continue;
+                }
+                e->axis=p->data[6];e->enabled=p->data[7];
+                const int32_t bound=read_c3_limit(p->data+9,e->selector);
+                if(e->selector==TT_LIMIT_C3_UPPER)e->limit_upper=bound;
+                else e->limit_lower=bound;
+            }
+            else if(id==0xc4){
+                if(p->data[7]>1u||p->data[8]<TT_PROTECTION_POSITION_ERROR||
+                   p->data[8]>TT_PROTECTION_ACCELERATION||p->data[13]||p->data[14]||
+                   p->data[16]||p->data[17]||p->data[18]||p->data[19]){
+                    drop(p);continue;
+                }
+                e->axis=p->data[6];e->enabled=p->data[7];e->selector=p->data[8];
+                e->protection_threshold=read_le32(p->data+9);
+            }
+            else if(id==0xd9){
+                e->axis=p->data[6];e->selector=p->data[7];
+                e->limit_lower=read_signed_le32(p->data+8);
+                e->limit_upper=read_signed_le32(p->data+12);
+                e->limit_request_id=(uint16_t)(p->data[16]|((uint16_t)p->data[17]<<8));
+                if(e->selector>TT_LIMIT_DISABLE||e->limit_request_id==0u||p->data[18]||
+                   (e->selector!=TT_LIMIT_SET&&(e->limit_lower||e->limit_upper))){
+                    drop(p);continue;
+                }
+            }
+            else if(id==0xdb){
+                e->axis=p->data[6];
+                e->protection_request_id=(uint16_t)(p->data[7]|((uint16_t)p->data[8]<<8));
+                if(e->protection_request_id==0u||p->data[9]||p->data[10]){
+                    drop(p);continue;
+                }
+            }
+            else if(id==0xc8||id==0xc9){
+                uint8_t reserved=(uint8_t)(p->data[8]|p->data[9]|p->data[10]);
+                for(i=12u;i<TT_DIRECTION_CONFIG_SIZE;++i)reserved|=p->data[i];
+                if(reserved){drop(p);continue;}
+                e->axis=p->data[6];e->selector=p->data[7];
+            }
+            else if(id==0xdd){
+                e->axis=p->data[6];
+                e->direction_request_id=(uint16_t)(p->data[7]|((uint16_t)p->data[8]<<8));
+                if(!e->direction_request_id||p->data[9]||p->data[10]){drop(p);continue;}
+            }
+            else if(id==0xc7){
+                /* Explicit one-click extension: the numeric field carries a request ID. */
+                if(p->data[7]!=1u||p->data[8]!=1u||p->data[11]||p->data[12]||
+                   p->data[13]!=1u||p->data[14]||p->data[16]||p->data[17]||p->data[18]||p->data[19]){
+                    drop(p);continue;
+                }
+                e->axis=p->data[6];
+                e->zero_request_id=(uint16_t)(p->data[9]|((uint16_t)p->data[10]<<8));
+            }
             else if(id==0xd4){e->axis=p->data[6];e->selector=p->data[7];}
             else if(id==0xd6){e->axis=p->data[6];e->selector=p->data[7];
                 e->storage_token=read_le32(p->data+8);
@@ -98,9 +180,70 @@ unsigned TT_EncodeCapture(uint8_t out[TT_CAPTURE_MAX_FRAME],const TT_Parameters 
 
 void TT_EncodeStorage(uint8_t out[TT_STORAGE_SIZE],const TT_StorageStatus *s){
     unsigned i;memset(out,0,TT_STORAGE_SIZE);out[0]=out[1]=0xa5;out[2]=0xd6;out[3]=2;put_le16(out+4,TT_STORAGE_SIZE);
-    out[6]=s->axis;out[7]=s->result;put_le32(out+8,s->token);put_le32(out+12,s->generation);out[16]=s->saved_mask;out[17]=s->loaded_mask;out[18]=s->busy;out[19]=s->health;out[20]=s->slot;out[21]=s->operation;put_le16(out+22,1);
+    out[6]=s->axis;out[7]=s->result;put_le32(out+8,s->token);put_le32(out+12,s->generation);out[16]=s->saved_mask;out[17]=s->loaded_mask;out[18]=s->busy;out[19]=s->health;out[20]=s->slot;out[21]=s->operation;put_le16(out+22,s->format==2u?2u:1u);
     for(i=0;i<6u;++i)put_float(out+24+i*4,s->pid[i]);
-    put_le32(out+48,s->boot_generation);put_le32(out+52,s->hal_error);put_le32(out+56,s->revision);out[60]=s->bad_slots;out[63]=sum(out,2,63);
+    put_le32(out+48,s->boot_generation);put_le32(out+52,s->hal_error);put_le32(out+56,s->revision);out[60]=s->bad_slots;
+    if(s->format==2u){out[61]=s->saved_sections;out[62]=s->loaded_sections;}
+    out[63]=sum(out,2,63);
+}
+
+void TT_EncodeZeroReply(uint8_t out[TT_ZERO_REPLY_SIZE],const TT_ZeroReply *reply)
+{
+    out[0]=out[1]=0xa5;out[2]=0xd8;out[3]=1;
+    put_le16(out+4,TT_ZERO_REPLY_SIZE);
+    out[6]=reply->axis;out[7]=reply->result;
+    put_le16(out+8,reply->request_id);
+    out[10]=sum(out,2u,10u);
+}
+
+void TT_EncodeLimitReply(uint8_t out[TT_LIMIT_REPLY_SIZE],const TT_LimitReply *reply)
+{
+    memset(out,0,TT_LIMIT_REPLY_SIZE);
+    out[0]=out[1]=0xa5;out[2]=0xda;out[3]=1;
+    put_le16(out+4,TT_LIMIT_REPLY_SIZE);
+    out[6]=reply->axis;out[7]=reply->result;
+    out[8]=reply->flags;out[9]=reply->alarm;
+    put_le32(out+10,(uint32_t)reply->limit_lower);
+    put_le32(out+14,(uint32_t)reply->limit_upper);
+    put_le16(out+18,reply->request_id);
+    out[TT_LIMIT_REPLY_SIZE-1u]=sum(out,2u,TT_LIMIT_REPLY_SIZE-1u);
+}
+
+void TT_EncodeProtectionReply(uint8_t out[TT_PROTECTION_REPLY_SIZE],const TT_ProtectionReply *reply)
+{
+    memset(out,0,TT_PROTECTION_REPLY_SIZE);
+    out[0]=out[1]=0xa5;out[2]=0xdc;out[3]=1;
+    put_le16(out+4,TT_PROTECTION_REPLY_SIZE);
+    out[6]=reply->axis;out[7]=reply->result;
+    out[8]=reply->flags;out[9]=reply->alarm;
+    for(unsigned i=0u;i<3u;++i)put_le32(out+10u+4u*i,reply->threshold[i]);
+    put_le16(out+22,reply->request_id);
+    if(reply->alarm>=TT_PROTECTION_POSITION_ERROR&&reply->alarm<=TT_PROTECTION_ACCELERATION)
+        put_le32(out+24,reply->trip_value);
+    out[TT_PROTECTION_REPLY_SIZE-1u]=sum(out,2u,TT_PROTECTION_REPLY_SIZE-1u);
+}
+
+void TT_EncodeDirectionReply(uint8_t out[TT_DIRECTION_REPLY_SIZE],const TT_DirectionReply *reply)
+{
+    memset(out,0,TT_DIRECTION_REPLY_SIZE);
+    out[0]=out[1]=0xa5;out[2]=0xde;out[3]=1;
+    put_le16(out+4,TT_DIRECTION_REPLY_SIZE);
+    out[6]=reply->axis;out[7]=reply->result;out[8]=reply->operation;
+    out[9]=reply->da;out[10]=reply->measurement;out[11]=reply->rearm_blocked;
+    put_le16(out+12,reply->request_id);
+    out[15]=sum(out,2u,15u);
+}
+
+void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_OvershootReport *report)
+{
+    memset(out,0,TT_OVERSHOOT_REPORT_SIZE);
+    out[0]=out[1]=0xa5;out[2]=0xdf;out[3]=1;
+    put_le16(out+4,TT_OVERSHOOT_REPORT_SIZE);
+    out[6]=report->axis;out[7]=report->state;
+    put_le32(out+8,report->move_id);
+    put_le32(out+12,report->target_1e5);
+    put_le32(out+16,report->peak_1e7);
+    out[23]=sum(out,2u,23u);
 }
 
 void TT_EncodeDisplay(uint8_t out[TT_DISPLAY_SIZE],const TT_Display *d){

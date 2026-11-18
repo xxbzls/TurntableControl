@@ -17,6 +17,7 @@ extern "C" {
 namespace {
 FPGA_IO_Enc_t encoders[3];
 unsigned writes[3];uint16_t codes[3];GPIO_PinState enable0,enable2;
+bool reverseDac0;
 VelCtrl_Status_t state0(){VelCtrl_Status_t s={};VelCtrl_GetStatusAxis(0,&s);return s;}
 void cycle(bool positionMode){
     ++encoders[0].sample_seq;
@@ -29,6 +30,10 @@ extern "C" {
 uint8_t FPGA_IO_Ready(void){return 1;}
 uint8_t FPGA_IO_Fault(void){return 0;}
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t ch){return &encoders[ch];}
+float FPGA_IO_DAC_Voltage(uint8_t ch,float voltage){
+    return (ch==0u&&reverseDac0)||(ch==2u&&FPGA_IO_CH2_REVERSE_DAC)?-voltage:voltage;
+}
+uint8_t FPGA_IO_DirectionsMatchedAxis(uint8_t ch){return ch==2u||(ch==0u&&reverseDac0==bool(encoders[0].direction_reversed));}
 int FPGA_IO_DAC_Set(uint8_t ch,uint16_t code){codes[ch]=code;++writes[ch];return 0;}
 void FPGA_IO_DAC_WriteIsr(uint8_t ch,uint16_t code){codes[ch]=code;++writes[ch];}
 void HAL_GPIO_WritePin(void *,uint16_t pin,GPIO_PinState value){
@@ -42,9 +47,23 @@ class DirectPositionTests:public QObject {
 private slots:
     void init(){
         std::memset(encoders,0,sizeof(encoders));
+        reverseDac0=false;
         for(auto &e:encoders){e.online=1;e.status=11;e.position=POS_CTRL_ENC_MODULO/2;}
         VelCtrl_InitAxis(0);VelCtrl_InitAxis(2);PosCtrl_InitAxis(0);PosCtrl_InitAxis(2);
         std::memset(writes,0,sizeof(writes));
+    }
+    void reversedDirectPositionUsesPhysicalDacSign(){
+        reverseDac0=true;
+        encoders[0].direction_reversed=1u;
+        PosCtrl_SetTargetPosAxis(0,180);
+        QCOMPARE(VelCtrl_EnableAxis(0,1),0);
+        cycle(false);cycle(false);
+        VelCtrl_SeedIntegratorAxis(0,.35f);cycle(false);cycle(true);
+        QVERIFY(state0().out_v>0.f);
+        QVERIFY(codes[0]<uint16_t(0x8000));
+        QCOMPARE(VelCtrl_EnableAxis(0,0),0);
+        cycle(true);
+        QCOMPARE(codes[0],uint16_t(0x8000));
     }
     void independentVoltGains(){
         PosDirect_State s;PosDirect_Init(&s);

@@ -64,12 +64,15 @@ static volatile uint8_t din_falling_cache;
 
 /* ENC缓存与快照流水状态：[ISR]写、主循环读 */
 static FPGA_IO_Enc_t enc_cache[FPGA_IO_ENC_CH_COUNT];
+static volatile uint8_t dac_direction_flips; /* 每路相对工程标定DA方向的反向位。 */
 static uint16_t enc_last_snapshot_seq;
 /* 每路最近一次已搬入缓存的sample_seq：仅当该路序号变化时才置new_sample
  * （0x90窗口是"任一路更新即整包发布"，其余两路只是被重读，不是新样本）。 */
 static uint16_t enc_pub_seq[FPGA_IO_ENC_CH_COUNT];
 /* 闭环轴(CH0/CH2)是否已发布过有效样本；CH1仅监视，不使用。 */
 static uint8_t enc_has_sample[FPGA_IO_ENC_CH_COUNT];
+/* 当前1ms采样服务已发布有效新样本的闭环通道，不随读取缓存而清除。 */
+static uint8_t enc_fresh_mask;
 
 #if FPGA_IO_CH0_SYNC_DIAG || FPGA_IO_CH2_SYNC_CLOSED_LOOP
 typedef struct {
@@ -391,10 +394,13 @@ static uint8_t fpga_io_enc_init(void)
         enc_cache[ch].window_seq = 0u;
         enc_cache[ch].new_sample = 0u;
         enc_cache[ch].online = 0u;
+        enc_cache[ch].direction_reversed = 0u;
+        enc_cache[ch].mechanical_zero = 0u;
         enc_pub_seq[ch] = 0u;
         enc_has_sample[ch] = 0u;
     }
     enc_last_snapshot_seq = 0u;
+    enc_fresh_mask = 0u;
 
     /* 写0x50=0x0001（SYNC_START）：三路在同一50MHz时钟拍启动首帧采集，
      * 并清零公共周期计数器，此后FPGA按REQUEST_PERIOD自动周期触发。 */
@@ -438,6 +444,7 @@ int FPGA_IO_Init(void)
     fpga_io_init_errors = FPGA_IO_ERR_GLOBAL;
     fpga_io_fault_reason = 0u;
     fpga_io_global_error = 0u;
+    dac_direction_flips = 0u;
     dout_expected_enabled = 0u;
     dout_status_cache = 0u;
 
@@ -499,11 +506,13 @@ int FPGA_IO_Init(void)
 static uint32_t fpga_io_enc_position_count(uint8_t ch, uint32_t raw)
 {
     if ((FPGA_IO_CH2_ZERO_COUNT != 0u || FPGA_IO_CH2_REVERSE_COORDINATE) && ch == 2u) {
-        const uint32_t relative = FPGA_IO_CH2_REVERSE_COORDINATE ?
-                                  FPGA_IO_CH2_ZERO_COUNT - raw :
-                                  raw - FPGA_IO_CH2_ZERO_COUNT;
-        return relative & ((1u << 25) - 1u);
+        raw = FPGA_IO_CH2_REVERSE_COORDINATE ? FPGA_IO_CH2_ZERO_COUNT - raw :
+                                              raw - FPGA_IO_CH2_ZERO_COUNT;
+        raw &= FPGA_IO_ENC_CONTROL_POSITION_MASK;
     }
+    raw = FPGA_IO_ENC_OrientCount(&enc_cache[ch], raw);
+    if (enc_cache[ch].mechanical_zero != 0u)
+        return (raw - enc_cache[ch].mechanical_zero) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
     return raw;
 }
 
@@ -572,6 +581,7 @@ static void fpga_io_enc_snapshot_service_simple(void)
             cache->new_sample = 1u;
             if (fpga_io_closed_loop_channel(ch)) {
                 enc_has_sample[ch] = 1u;
+                enc_fresh_mask |= (uint8_t)(1u << ch);
                 cache->online = 1u;
             }
         }
@@ -658,6 +668,7 @@ static void fpga_io_enc_auto_window_service(void)
                     cache->sample_seq = squ[ch];
                     cache->new_sample = 1u;
                     enc_has_sample[ch] = 1u;
+                    enc_fresh_mask |= (uint8_t)(1u << ch);
                     cache->online = 1u;
                 } else if (!FPGA_IO_ENC_StatusValid(stu[ch])) cache->online = 0u;
             } else {
@@ -724,6 +735,7 @@ void FPGA_IO_1msIsrService(void)
     uint16_t falling;
     uint8_t reason;
 
+    enc_fresh_mask = 0u;
     /* Initialization failure is latched until reset/reinitialization. */
     if (fpga_io_ready == 0u) return;
 
@@ -920,6 +932,73 @@ uint32_t FPGA_IO_ENC_Position(uint8_t ch)
         return 0u;
     }
     return enc_cache[ch].position;
+}
+
+static uint8_t dac_direction_reversed(uint8_t axis)
+{
+    const uint8_t reversed = (dac_direction_flips >> axis) & 1u;
+    return reversed ^ (uint8_t)(axis == 2u && FPGA_IO_CH2_REVERSE_DAC);
+}
+
+float FPGA_IO_DAC_Voltage(uint8_t ch, float control_voltage)
+{
+    if (!fpga_io_closed_loop_channel(ch) || !dac_direction_reversed(ch) || control_voltage == 0.0f)
+        return control_voltage;
+    return -control_voltage;
+}
+
+uint8_t FPGA_IO_DirectionAxis(uint8_t axis, uint8_t measurement)
+{
+    if (!fpga_io_closed_loop_channel(axis) || measurement > 1u) return 0u;
+    const uint8_t reversed = measurement ? enc_cache[axis].direction_reversed ^
+        (uint8_t)(axis == 2u && FPGA_IO_CH2_REVERSE_COORDINATE) : dac_direction_reversed(axis);
+    return (uint8_t)(reversed + 1u);
+}
+
+uint8_t FPGA_IO_SetDirectionAxis(uint8_t axis, uint8_t measurement, uint8_t direction)
+{
+    const uint8_t current = FPGA_IO_DirectionAxis(axis, measurement);
+    if (current == 0u || (direction != 1u && direction != 2u) ||
+        fpga_io_ready == 0u || fpga_io_fault_reason != 0u) return 0u;
+    if (direction == current) return 1u;
+
+    if (measurement) {
+        FPGA_IO_Enc_t *sample = &enc_cache[axis];
+        sample->position = (0u - sample->position) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        sample->mechanical_zero = (0u - sample->mechanical_zero) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        sample->direction_reversed ^= 1u;
+    } else {
+        dac_direction_flips ^= (uint8_t)(1u << axis);
+    }
+    return 1u;
+}
+
+uint8_t FPGA_IO_DirectionsMatchedAxis(uint8_t axis)
+{
+    return fpga_io_closed_loop_channel(axis) &&
+           enc_cache[axis].direction_reversed == ((dac_direction_flips >> axis) & 1u);
+}
+
+uint8_t FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t ch)
+{
+    if (!fpga_io_closed_loop_channel(ch) || fpga_io_ready == 0u || fpga_io_fault_reason != 0u ||
+        (enc_fresh_mask & (1u << ch)) == 0u || !FPGA_IO_ENC_FeedbackValid(&enc_cache[ch])) {
+        return 0u;
+    }
+
+    FPGA_IO_Enc_t *sample = &enc_cache[ch];
+    sample->mechanical_zero = (sample->position + sample->mechanical_zero) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
+    sample->position = 0u;
+    return 1u;
+}
+
+uint8_t FPGA_IO_ENC_RestoreMechanicalZero(uint8_t ch,uint32_t offset)
+{
+    if (!fpga_io_closed_loop_channel(ch) || offset > FPGA_IO_ENC_CONTROL_POSITION_MASK ||
+        fpga_io_ready == 0u || fpga_io_fault_reason != 0u || enc_has_sample[ch])
+        return 0u;
+    enc_cache[ch].mechanical_zero = offset;
+    return 1u;
 }
 
 /* ⚠️ 运行期禁止调用：本函数直接访问FMC（配置影子+提交序列），违反

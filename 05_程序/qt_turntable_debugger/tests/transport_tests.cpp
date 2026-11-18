@@ -10,7 +10,8 @@ extern "C" {
 }
 
 namespace {
-uint32_t mask, disables, restores, receiveStarts;
+uint32_t mask, disables, restores, receiveStarts, transmitStarts;
+bool rejectTransmitStart;
 std::function<void()> beforeDisable, duringDisable, duringCounter;
 std::deque<std::function<void()>> pending;
 void deliverPending(){while(!mask&&!pending.empty()){auto f=pending.front();pending.pop_front();f();}}
@@ -41,7 +42,14 @@ uint32_t tt_test_get_primask(){uint32_t saved=mask;if(beforeDisable){auto f=befo
 void tt_test_disable_irq(){mask=1;++disables;if(duringDisable){auto f=duringDisable;duringDisable={};requestIrq(f);}}
 void tt_test_set_primask(uint32_t value){mask=value;++restores;deliverPending();}
 uint32_t tt_test_dma_counter(DMA_HandleTypeDef *dma){uint32_t n=static_cast<DMA_Stream_TypeDef *>(dma->Instance)->NDTR;if(duringCounter){auto f=duringCounter;duringCounter={};requestIrq(f);}return n;}
-int HAL_DMA_Start(DMA_HandleTypeDef *,uint32_t,uint32_t,uint32_t){return 0;}
+int HAL_DMA_Start(DMA_HandleTypeDef *dma,uint32_t,uint32_t,uint32_t length){
+    ++transmitStarts;
+    if(rejectTransmitStart)return HAL_ERROR;
+    auto *stream=static_cast<DMA_Stream_TypeDef *>(dma->Instance);
+    stream->NDTR=length;
+    stream->CR|=DMA_SxCR_EN;
+    return HAL_OK;
+}
 int HAL_UART_Receive_DMA(UART_HandleTypeDef *uart,uint8_t *bytes,uint16_t length){
     ++receiveStarts;uart->hdmarx->rxData=bytes;auto *stream=static_cast<DMA_Stream_TypeDef *>(uart->hdmarx->Instance);stream->NDTR=length;stream->CR|=DMA_SxCR_EN;uart->RxState=HAL_UART_STATE_BUSY_RX;uart->Instance->CR3|=USART_CR3_DMAR;return 0;
 }
@@ -52,6 +60,7 @@ class TransportTests:public QObject {
     Q_OBJECT
 private slots:
     void init(){
+        transmitStarts=0;rejectTransmitStart=false;
         mask=disables=restores=receiveStarts=0;beforeDisable={};duringDisable={};duringCounter={};pending.clear();
         std::memset(tt_test_uart_registers,0,sizeof(tt_test_uart_registers));
         std::memset(rxStreams,0,sizeof(rxStreams));std::memset(txStreams,0,sizeof(txStreams));
@@ -70,7 +79,30 @@ private slots:
     void queueOverflowAndUartErrorsRecover();
     void halStoppedReceiverRestartsAfterError();
     void invalidReadsLeaveDataQueued();
+    void transmitReportsBusyOrDmaFailure();
 };
+void TransportTests::transmitReportsBusyOrDmaFailure(){
+    uint8_t bytes[]={0xa5,0xa5,0xd8};
+    txStreams[0].CR=DMA_SxCR_EN;
+    QCOMPARE(Uart_try_send(Uart1,bytes,sizeof(bytes)),quint8(0));
+    QCOMPARE(transmitStarts,0u);
+
+    txStreams[0].CR=0;
+    rejectTransmitStart=true;
+    QCOMPARE(Uart_try_send(Uart1,bytes,sizeof(bytes)),quint8(0));
+    QCOMPARE(transmitStarts,1u);
+    QCOMPARE(tt_test_uart_registers[0].CR3&USART_CR3_DMAT,0u);
+    QCOMPARE(Uart_tx_busy(Uart1),quint8(0));
+    QCOMPARE(mask,0u);
+
+    rejectTransmitStart=false;
+    QCOMPARE(Uart_try_send(Uart1,bytes,sizeof(bytes)),quint8(1));
+    QCOMPARE(transmitStarts,2u);
+    QCOMPARE(txStreams[0].NDTR,quint32(sizeof(bytes)));
+    QCOMPARE(Uart_tx_busy(Uart1),quint8(1));
+    QVERIFY(tt_test_uart_registers[0].CR3&USART_CR3_DMAT);
+}
+
 void TransportTests::fifoPartialReadAndSlotOwnership(){
     queue2 q;InitQueue2(&q);const auto bytes=pattern(500);auto a=block(bytes);auto b=block(QByteArray("next"));uint8_t out[500];
     QVERIFY(InQueue2(&q,&a,1));QCOMPARE(ReadQueue2(&q,out,300,1),uint16_t(300));QCOMPARE(QByteArray(reinterpret_cast<char *>(out),300),bytes.left(300));

@@ -46,6 +46,8 @@ typedef enum EUartType
 void Uart_TxRx_init(void);
 /* DMA方式发送，bufLen超过USART_MAX_SEND_LEN时截断；上次未发完则本次丢弃 */
 void Uart_send(UartType uartType, uint8_t *buf, uint16_t bufLen);
+/* 返回1表示DMA已启动；忙或启动失败返回0，由调用者决定是否重试。 */
+uint8_t Uart_try_send(UartType uartType, const uint8_t *buf, uint16_t bufLen);
 /* 发送DMA状态：1=忙（上次发送未完成），0=空闲 */
 uint8_t Uart_tx_busy(UartType uartType);
 /* 读取接收块，最多maxBufLen字节；未读尾部留到下次，0表示暂无数据。

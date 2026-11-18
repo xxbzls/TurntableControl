@@ -317,6 +317,165 @@ private slots:
         QCOMPARE(FPGA_IO_ENC_Data(2)->sample_seq, uint16_t(2));
         QVERIFY(FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2)));
     }
+    void mechanicalZeroUsesFreshValidSamples_data(){
+        QTest::addColumn<int>("axis");
+        QTest::newRow("azimuth") << 0;
+        QTest::newRow("roll") << 2;
+    }
+    void mechanicalZeroUsesFreshValidSamples(){
+        QFETCH(int, axis);
+        QCOMPARE(FPGA_IO_Init(), 0);
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(0));
+        constexpr uint32_t mask = FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        const uint32_t step = axis == 2 && FPGA_IO_CH2_REVERSE_COORDINATE ? mask : 1u;
+        const uint32_t origin = axis == 2 ? FPGA_IO_CH2_ZERO_COUNT : 0u;
+        const uint32_t rawAtZero = (origin + 12345u * step) & mask;
+        const uint32_t rawAhead = (rawAtZero + step) & mask;
+        const uint32_t rawBehind = (rawAtZero - step) & mask;
+        const uint8_t other = uint8_t(2 - axis);
+        const auto publish = [axis, other](uint16_t window, uint16_t seq, uint32_t raw,
+                                          uint16_t status) {
+            const int base = FPGA_REG_ENC_AUTO_WINDOW_BASE + 5 * axis;
+            registers[base] = uint16_t(raw);
+            registers[base + 1] = uint16_t(raw >> 16);
+            registers[base + 2] = seq;
+            registers[base + 3] = status;
+            const int otherBase = FPGA_REG_ENC_AUTO_WINDOW_BASE + 5 * other;
+            registers[otherBase] = 4321u;
+            registers[otherBase + 2] = window;
+            registers[otherBase + 3] = 0x000bu;
+            registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | window;
+            FPGA_IO_1msIsrService();
+        };
+
+        publish(1u, 0xffffu, rawAtZero, 0x000bu);
+        const auto *sample = FPGA_IO_ENC_Data(uint8_t(axis));
+        const uint32_t otherPosition = FPGA_IO_ENC_Position(other);
+        const auto readsBefore = reads, writesBefore = writes;
+        QCOMPARE(sample->position, uint32_t(12345));
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(1u), uint8_t(0));
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(1));
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(1));
+        QCOMPARE(reads, readsBefore);
+        QCOMPARE(writes, writesBefore);
+        QCOMPARE(sample->position, uint32_t(0));
+        QCOMPARE(sample->sample_seq, uint16_t(0xffffu));
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), uint32_t(12345));
+        QCOMPARE(FPGA_IO_ENC_Position(other), otherPosition);
+
+        publish(2u, 0u, rawAhead, 0x000bu);
+        QCOMPARE(sample->position, uint32_t(1));
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), uint32_t(12346));
+        publish(3u, 0u, rawBehind, 0x000bu);
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(0));
+        QCOMPARE(sample->position, uint32_t(1));
+        publish(4u, 1u, rawBehind, 0x001bu);
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(0));
+        QCOMPARE(sample->position, uint32_t(1));
+        publish(5u, 1u, rawBehind, 0x000bu);
+        QCOMPARE(sample->position, mask);
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(1));
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), uint32_t(12344));
+
+        healthyRegisters();
+        QCOMPARE(FPGA_IO_Init(), 0);
+        publish(1u, 0u, rawAtZero, 0x000bu);
+        QCOMPARE(FPGA_IO_ENC_Position(uint8_t(axis)), uint32_t(12345));
+    }
+    void runtimeDirectionPreservesCalibratedPositionAndZero_data(){
+        QTest::addColumn<int>("axis");
+        QTest::newRow("azimuth") << 0;
+        QTest::newRow("roll") << 2;
+    }
+    void runtimeDirectionPreservesCalibratedPositionAndZero(){
+        QFETCH(int, axis);
+        QCOMPARE(FPGA_IO_Init(), 0);
+        constexpr uint32_t mask = FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        const uint8_t defaultMeasurement = axis == 2 && FPGA_IO_CH2_REVERSE_COORDINATE ? 2u : 1u;
+        const uint8_t defaultDac = axis == 2 && FPGA_IO_CH2_REVERSE_DAC ? 2u : 1u;
+        const uint8_t other = uint8_t(2 - axis);
+        const uint8_t otherMeasurement = FPGA_IO_DirectionAxis(other, 1u);
+        const uint8_t otherDac = FPGA_IO_DirectionAxis(other, 0u);
+        QCOMPARE(FPGA_IO_DirectionAxis(axis, 1u), defaultMeasurement);
+        QCOMPARE(FPGA_IO_DirectionAxis(axis, 0u), defaultDac);
+        QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(1));
+        QCOMPARE(FPGA_IO_SetDirectionAxis(1u, 1u, 2u), uint8_t(0));
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 2u, 1u), uint8_t(0));
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, 0u), uint8_t(0));
+
+        const uint32_t step = defaultMeasurement == 2u ? mask : 1u;
+        const uint32_t origin = axis == 2 ? FPGA_IO_CH2_ZERO_COUNT : 0u;
+        const auto publish = [axis, step, origin](uint16_t seq, uint32_t baseCount) {
+            const int base = FPGA_REG_ENC_AUTO_WINDOW_BASE + 5 * axis;
+            const uint32_t raw = (origin + step * baseCount) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
+            registers[base] = uint16_t(raw);
+            registers[base + 1] = uint16_t(raw >> 16);
+            registers[base + 2] = seq;
+            registers[base + 3] = 0x000bu;
+            registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | seq;
+            FPGA_IO_1msIsrService();
+        };
+        publish(1u, 100u);
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(axis), uint8_t(1));
+        publish(2u, 101u);
+        const auto *sample = FPGA_IO_ENC_Data(axis);
+        QCOMPARE(sample->position, uint32_t(1));
+
+        const auto readsBefore = reads, writesBefore = writes;
+        const uint8_t reversedMeasurement = uint8_t(3u - defaultMeasurement);
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, reversedMeasurement), uint8_t(1));
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, reversedMeasurement), uint8_t(1));
+        QCOMPARE(FPGA_IO_DirectionAxis(axis, 1u), reversedMeasurement);
+        QCOMPARE(sample->position, mask);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), uint32_t(101));
+        QCOMPARE(sample->sample_seq, uint16_t(2));
+        QVERIFY(FPGA_IO_ENC_FeedbackValid(sample));
+        QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(0));
+        const uint8_t reversedDac = uint8_t(3u - defaultDac);
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 0u, reversedDac), uint8_t(1));
+        QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(1));
+        QCOMPARE(FPGA_IO_DAC_Voltage(axis,1.5f), reversedDac == 2u ? -1.5f : 1.5f);
+        QCOMPARE(FPGA_IO_DAC_Voltage(axis,0.f), 0.f);
+        QCOMPARE(reads, readsBefore);
+        QCOMPARE(writes, writesBefore);
+        QCOMPARE(FPGA_IO_DirectionAxis(other, 1u), otherMeasurement);
+        QCOMPARE(FPGA_IO_DirectionAxis(other, 0u), otherDac);
+
+        publish(3u, 100u);
+        QCOMPARE(sample->position, uint32_t(0));
+        publish(4u, 102u);
+        QCOMPARE(sample->position, mask - 1u);
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(axis), uint8_t(1));
+        publish(5u, 103u);
+        QCOMPARE(sample->position, mask);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), uint32_t(103));
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, defaultMeasurement), uint8_t(1));
+        QCOMPARE(sample->position, uint32_t(1));
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), uint32_t(103));
+
+        healthyRegisters();
+        QCOMPARE(FPGA_IO_Init(), 0);
+        QCOMPARE(FPGA_IO_DirectionAxis(axis, 1u), defaultMeasurement);
+        QCOMPARE(FPGA_IO_DirectionAxis(axis, 0u), defaultDac);
+        QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(1));
+        publish(1u, 103u);
+        QCOMPARE(FPGA_IO_ENC_Position(axis), uint32_t(103));
+
+        healthyRegisters();
+        QCOMPARE(FPGA_IO_Init(), 0);
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 0u, reversedDac), uint8_t(1));
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, reversedMeasurement), uint8_t(1));
+        const uint32_t savedZero = (0u - 102u) & mask;
+        QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(axis, mask + 1u), uint8_t(0));
+        QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(1u, savedZero), uint8_t(0));
+        QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(axis, savedZero), uint8_t(1));
+        publish(1u, 103u);
+        QCOMPARE(FPGA_IO_ENC_Position(axis), mask);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), uint32_t(103));
+        QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(axis, 0u), uint8_t(0));
+        publish(2u, 102u);
+        QCOMPARE(FPGA_IO_ENC_Position(axis), uint32_t(0));
+    }
 #if FPGA_IO_CH2_SYNC_CLOSED_LOOP
     void synchronizedCh2ReadsPreviousFrameBeforeTriggeringNext(){
         QCOMPARE(FPGA_IO_Init(), 0);

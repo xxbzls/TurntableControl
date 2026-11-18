@@ -52,7 +52,7 @@ typedef struct {
     int8_t bias_recovery_direction;
     uint16_t last_seq;
     uint32_t last_pos;
-    uint8_t vel_first;
+    uint8_t vel_first, feedback_reversed;
     float vel_filt;
 #if VEL_CTRL_CH0_PLL_ENABLE
     TT_VelPll pll;
@@ -94,6 +94,12 @@ static VelCtrl_State_t *vel_state(uint8_t axis)
 static inline int vel_cascaded_axis(uint8_t axis)
 {
     return axis == 0u || (axis == 2u && POS_CTRL_CH2_SCURVE_CASCADE_ENABLE);
+}
+
+/* The estimator stays in the commissioned frame; this sign change works both ways. */
+static inline float vel_orient(const VelCtrl_State_t *s, float value)
+{
+    return s->feedback_reversed ? -value : value;
 }
 
 static inline int vel_legacy_terminal_axis(uint8_t axis)
@@ -169,6 +175,19 @@ void VelCtrl_StopFaultAxis(uint8_t axis)
     FPGA_IO_DAC_WriteIsr(axis, 0x8000u);
 }
 
+void VelCtrl_RebaseFeedbackAxis(uint8_t axis)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0 || s->enabled || s->en_pending) return;
+
+    const float raw_velocity = s->diag.raw_velocity;
+    vel_stop_internal(axis, s);
+    s->target_set = 0.0f;
+    s->output_hold = 0u;
+    s->feedback_reversed = FPGA_IO_ENC_Data(axis)->direction_reversed;
+    s->diag.raw_velocity = raw_velocity;
+}
+
 #if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
 /* Called from the control ISR. Never difference across invalid feedback. */
 static void vel_stop_feedback(uint8_t axis, VelCtrl_State_t *s, int fpga_ready)
@@ -199,6 +218,7 @@ void VelCtrl_InitAxis(uint8_t axis)
     vel_stop_internal(axis, s);
     s->watchdog = 0u;
     s->vel_first = 1u;
+    s->feedback_reversed = 0u;
     s->vel_filt = 0.0f;
     s->average_head = s->average_count = 0u;
     s->average_elapsed = 0u;
@@ -320,7 +340,7 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
         s->sample_age_ms = 0u;
         s->diag.sample_delta=0;
         s->last_seq = e->sample_seq;
-        s->last_pos = e->position;
+        s->last_pos = FPGA_IO_ENC_BasePosition(e);
         s->vel_filt = 0.0f;
 #if VEL_CTRL_CH0_PLL_ENABLE
         TT_VelPllReset(&s->pll);
@@ -337,9 +357,11 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
     if (dseq == 0u) {
         return;                                 /* 无新样本：速度保持 */
     }
+    /* 保留工程标定坐标，运行期置零不改变两笔样本间的实际位移。 */
+    const uint32_t position = FPGA_IO_ENC_BasePosition(e);
     if (dseq <= VEL_CTRL_MAX_SAMPLE_SPAN) {
         const float alpha = vel_feedback_alpha(axis);
-        uint32_t umod = (e->position - s->last_pos) & (VEL_CTRL_ENC_MODULO - 1u);
+        uint32_t umod = (position - s->last_pos) & (VEL_CTRL_ENC_MODULO - 1u);
         int32_t  d = (int32_t)umod;
         float    v;
 
@@ -387,7 +409,7 @@ static void vel_measure(uint8_t axis, VelCtrl_State_t *s, const FPGA_IO_Enc_t *e
     }
     /* 无效时间基准：仅重建基准不出速度。 */
     s->last_seq = e->sample_seq;
-    s->last_pos = e->position;
+    s->last_pos = position;
     s->sample_age_ms = 0u;
 }
 
@@ -447,6 +469,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     if (s == 0) return;
 
     const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
+    s->feedback_reversed = e->direction_reversed;
     float u = 0.0f;
     if (s->sample_age_ms < 0xFFFFu) s->sample_age_ms++;
     s->feedback_held = 0u;
@@ -566,6 +589,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     if (s->enabled != 0u) {
         /* 速度模式目标斜坡：每ms变化量=设置的加速度(°/s²)×0.001s。 */
         const float previous_command=s->target_ramp;
+        const float measured_velocity=vel_orient(s,s->vel_filt);
         if(s->shape){
             s->ramp_velocity=vel_command_step(s,s->target_set,VEL_CTRL_TARGET_LIMIT,
                 s->target_acceleration,s->target_acceleration,s->jerk);
@@ -590,9 +614,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         if(axis==0u && VEL_CTRL_CH0_PID_CORE){
             TT_PIDResult result;
             if (synchronized && sample_span > 1u && s->pid_memory.ready)
-                s->pid_memory.feedback_last = s->vel_filt;
+                s->pid_memory.feedback_last = measured_velocity;
             if(TT_PIDStep(&s->pid_memory,&s->i,&s->err_last,s->kp,s->ki,s->kd,
-                .001f,s->target_ramp,s->vel_filt,s->out_v,s->i_limit,
+                .001f,s->target_ramp,measured_velocity,s->out_v,s->i_limit,
                 VEL_CTRL_OUT_V_LIMIT,s->integrator_hold,s->bias_recovery_direction,
                 VEL_CTRL_CH0_BIAS_RECOVERY_VPS,&result)!=0){
                 VelCtrl_StopFaultAxis(axis);
@@ -609,7 +633,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             const int terminal_command = s->fast_target && vel_cascaded_axis(axis);
             const float derivative_hz = synchronized && sample_span > 1u ?
                                         1000.0f / (float)sample_span : 1000.0f;
-            float err = s->target_ramp - s->vel_filt;
+            float err = s->target_ramp - measured_velocity;
             float p = s->kp * err;
             float d = s->kd * (err - s->err_last) * derivative_hz;
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u
@@ -631,9 +655,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
              * Keep -measured_velocity in I so residual motion can unwind travel
              * torque. Opposing position correction keeps its full I action.
              * This is NOT a dead zone on the encoder or total output. */
-            float integral_velocity = s->vel_filt;
+            float integral_velocity = measured_velocity;
 #if VEL_CTRL_CH0_PLL_ENABLE || VEL_CTRL_CH0_TWO_SAMPLE_ENABLE
-            if (axis == 0u) integral_velocity = s->vel_iir;
+            if (axis == 0u) integral_velocity = vel_orient(s,s->vel_iir);
 #endif
             float i_new = s->integrator_hold ? s->i :
                 s->i + s->ki * (i_command - integral_velocity) * 0.001f;
@@ -656,7 +680,8 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                     /* Use the SAME private snapshot already consumed by
                      * vel_measure(), not a second asynchronous encoder read. */
                     const double area=TT_IntegralFeedbackStep(&s->integral_feedback,
-                        s->last_pos,s->last_seq,integral_velocity,vel_feedback_alpha(axis));
+                        FPGA_IO_ENC_OrientCount(e,s->last_pos),s->last_seq,
+                        integral_velocity,vel_feedback_alpha(axis));
                     s->diag.displacement_integral=1u;
                     s->diag.displacement_reconciled=s->integral_feedback.corrected;
                     if(s->integral_feedback.corrected) {
@@ -710,7 +735,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
 #if VEL_CTRL_CH0_ANGLE_FF_ENABLE
             if (axis == 0u && e->online && !(e->status & ((1u << 4) | (1u << 9)))) {
                 const float angle = (float)s->last_pos * (360.0f / (float)VEL_CTRL_ENC_MODULO);
-                u += TT_Ch0AngleFeedforward(angle, s->target_ramp, s->vel_filt);
+                u += vel_orient(s,TT_Ch0AngleFeedforward(angle,vel_orient(s,s->target_ramp),s->vel_filt));
             }
 #endif
             s->diag.p_term=p;s->diag.i_candidate=i_new;s->diag.d_term=d;s->diag.unclamped=u;
@@ -928,7 +953,7 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en)
             return -1;
         }
 #endif
-        if (FPGA_IO_Ready() == 0u || FPGA_IO_Fault() != 0u) {
+        if (FPGA_IO_Ready() == 0u || FPGA_IO_Fault() != 0u || !FPGA_IO_DirectionsMatchedAxis(axis)) {
             vel_stop_internal(axis, s);
             return -1;
         }
@@ -968,7 +993,7 @@ void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st)
     st->watchdog = s->watchdog;
     st->target_set = s->target_set;
     st->target_ramp = s->target_ramp;
-    st->vel_dps = s->vel_filt;
+    st->vel_dps = vel_orient(s,s->vel_filt);
     st->out_v = s->out_v;
 }
 
@@ -1039,7 +1064,8 @@ void VelCtrl_GetConfigAxis(uint8_t axis,VelCtrl_Config_t *cfg){
 #endif
 }
 void VelCtrl_GetDiagnosticsAxis(uint8_t axis,VelCtrl_Diagnostics_t *diag){
-    VelCtrl_State_t *s=vel_state(axis);if(!diag)return;memset(diag,0,sizeof(*diag));if(s)*diag=s->diag;
+    VelCtrl_State_t *s=vel_state(axis);if(!diag)return;memset(diag,0,sizeof(*diag));
+    if(s){*diag=s->diag;diag->raw_velocity=vel_orient(s,s->diag.raw_velocity);}
 }
 int VelCtrl_SetJerkAxis(uint8_t axis,float jerk){
     VelCtrl_State_t *s=vel_state(axis);if(!s||!isfinite(jerk)||jerk<.001f||jerk>10000000.f||s->enabled||s->en_pending)return -1;

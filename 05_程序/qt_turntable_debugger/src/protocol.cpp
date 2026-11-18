@@ -5,6 +5,24 @@
 
 namespace tt {
 namespace {
+constexpr int angleLimitRequestSize=20;
+constexpr int angleLimitStatusSize=24;
+constexpr int protectionQuerySize=12;
+constexpr int protectionStatusSize=32;
+constexpr quint32 protectionThresholdMax=100000; // 0.01 units.
+constexpr int directionConfigSize=20;
+constexpr int directionQuerySize=12;
+constexpr int directionStatusSize=16;
+constexpr int overshootStatusSize=24;
+
+bool validDirection(Direction direction) {
+    return direction==Direction::Positive||direction==Direction::Negative;
+}
+
+bool directionConfigKind(DirectionKind kind) {
+    return kind==DirectionKind::DaOutput||kind==DirectionKind::Measurement;
+}
+
 double readScaled(const QByteArray &b, int offset) {
     const quint32 u = qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(b.constData()+offset));
     const qint64 signedValue = (u & 0x80000000u) ? qint64(u)-0x100000000LL : qint64(u);
@@ -68,6 +86,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             if(header>0) discard(header);
             if(m_buffer.size()<3) break;
             const quint8 type=quint8(m_buffer.at(2));
+            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf;
             int size=type==0xba?75:((type==0 || type==1)?44:0);
             if(type==0xd0){
                 if(m_buffer.size()<6)break;
@@ -79,6 +98,30 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 if(m_buffer.size()<6)break;
                 if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==32)size=32;
             }
+            if(type==0xd8){
+                if(m_buffer.size()<6)break;
+                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==11)size=11;
+            }
+            if(type==0xda){
+                if(m_buffer.size()<6)break;
+                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==angleLimitStatusSize)
+                    size=angleLimitStatusSize;
+            }
+            if(type==0xdc){
+                if(m_buffer.size()<6)break;
+                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==protectionStatusSize)
+                    size=protectionStatusSize;
+            }
+            if(type==0xde){
+                if(m_buffer.size()<6)break;
+                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==directionStatusSize)
+                    size=directionStatusSize;
+            }
+            if(type==0xdf){
+                if(m_buffer.size()<6)break;
+                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==overshootStatusSize)
+                    size=overshootStatusSize;
+            }
             if(type==0xd4||type==0xd5||type==0xd6){
                 if(m_buffer.size()<6)break;
                 const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
@@ -87,11 +130,92 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             if(size==0) { discard(1); continue; }
             if(m_buffer.size()<size) break;
             const QByteArray raw=m_buffer.left(size);
-            if(sum(raw,(type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7)?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
+            if(sum(raw,versioned?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
             // 数据反馈第4字节为保留0，拒绝碰巧校验相等的未知帧。
-            if(type!=0xba && type!=0xd0 && type!=0xd4 && type!=0xd5 && type!=0xd6 && type!=0xd7 && raw.at(3)!=0) { discard(1); continue; }
+            if(type!=0xba && !versioned && raw.at(3)!=0) { discard(1); continue; }
             Packet p; p.raw=raw;
-            if(type==0xd7){
+            if(type==0xdf){
+                auto &d=p.overshoot;
+                const auto *data=reinterpret_cast<const uchar *>(raw.constData());
+                d.axis=data[6];
+                d.state=OvershootState(data[7]);
+                const quint32 target=qFromLittleEndian<quint32>(data+12);
+                if((d.axis!=1&&d.axis!=3)||d.state>OvershootState::FeedbackGap||target>=36000000u||
+                   data[20]!=0||data[21]!=0||data[22]!=0){
+                    discard(1);continue;
+                }
+                d.moveId=qFromLittleEndian<quint32>(data+8);
+                d.target=target/100000.;
+                d.peakArcseconds=qFromLittleEndian<quint32>(data+16)*3600./10000000.;
+                p.kind=Packet::Overshoot;++m_stats.parameterFrames;
+            }else if(type==0xde){
+                auto &d=p.direction;
+                d.axis=quint8(raw[6]);
+                d.result=DirectionResult(quint8(raw[7]));
+                d.operation=DirectionKind(quint8(raw[8]));
+                d.da=Direction(quint8(raw[9]));
+                d.measurement=Direction(quint8(raw[10]));
+                d.rearmBlocked=raw[11]!=0;
+                d.requestId=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+12));
+                const bool knownAxis=d.axis==1||d.axis==3;
+                const bool validSigns=knownAxis?(validDirection(d.da)&&validDirection(d.measurement)):
+                    (d.result==DirectionResult::InvalidAxis&&d.da==Direction::Unknown&&
+                     d.measurement==Direction::Unknown&&!d.rearmBlocked);
+                const bool validOperation=d.operation==DirectionKind::Query||
+                    (directionConfigKind(d.operation)&&d.requestId==0);
+                if(!validSigns||!validOperation||d.result>DirectionResult::LimitsActive||quint8(raw[11])>1||raw[14]!=0){
+                    discard(1);continue;
+                }
+                p.kind=Packet::AxisDirection;++m_stats.parameterFrames;
+            }else if(type==0xdc){
+                auto &d=p.protection;
+                d.axis=quint8(raw[6]);
+                d.result=ProtectionResult(quint8(raw[7]));
+                d.flags=quint8(raw[8]);
+                d.alarm=ProtectionType(quint8(raw[9]));
+                constexpr int allowedFlags=ProtectionPositionErrorEnabled|ProtectionSpeedEnabled|ProtectionAccelerationEnabled;
+                bool valid=d.result<=ProtectionResult::Busy&&d.alarm<=ProtectionType::Feedback&&
+                    !(d.flags&~allowedFlags)&&(d.axis==1||d.axis==3||d.result==ProtectionResult::InvalidAxis)&&
+                    raw[28]==0&&raw[29]==0&&raw[30]==0;
+                for(unsigned i=0;i<d.threshold.size();++i){
+                    const quint32 count=qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+10+4*i));
+                    valid=valid&&count<=protectionThresholdMax;
+                    d.threshold[i]=count/100.;
+                }
+                const quint32 trip=qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+24));
+                if(d.alarm==ProtectionType::None||d.alarm==ProtectionType::Feedback)valid=valid&&trip==0;
+                if(!valid){discard(1);continue;}
+                d.requestId=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+22));
+                d.tripValue=trip/100.;
+                p.kind=Packet::Protection;++m_stats.parameterFrames;
+            }else if(type==0xda){
+                auto &d=p.angleLimit;
+                d.axis=quint8(raw[6]);
+                d.result=AngleLimitResult(quint8(raw[7]));
+                d.flags=quint8(raw[8]);
+                d.alarm=AngleLimitAlarm(quint8(raw[9]));
+                d.lower=readScaled(raw,10);
+                d.upper=readScaled(raw,14);
+                d.requestId=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+18));
+                const int both=AngleLimitLowerEnabled|AngleLimitUpperEnabled;
+                if(d.result>AngleLimitResult::Busy||d.alarm>AngleLimitAlarm::Upper||(d.flags&~both)||
+                   ((d.axis!=1&&d.axis!=3)&&d.result!=AngleLimitResult::InvalidAxis)||
+                   d.lower<=-180.||d.lower>0.||d.upper<0.||d.upper>=180.||
+                   (d.flags==both&&d.lower>=d.upper)||raw[20]!=0||raw[21]!=0||raw[22]!=0){
+                    discard(1);continue;
+                }
+                p.kind=Packet::AngleLimit;++m_stats.parameterFrames;
+            }else if(type==0xd8){
+                auto &d=p.mechanicalZero;
+                d.axis=quint8(raw[6]);
+                d.result=MechanicalZeroResult(quint8(raw[7]));
+                if(d.result>MechanicalZeroResult::LimitsActive||
+                   ((d.axis!=1&&d.axis!=3)&&d.result!=MechanicalZeroResult::InvalidAxis)){
+                    discard(1);continue;
+                }
+                d.requestId=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+8));
+                p.kind=Packet::MechanicalZero;++m_stats.parameterFrames;
+            }else if(type==0xd7){
                 auto u32=[&](int o){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+o));};
                 auto f32=[&](int o){quint32 u=u32(o);float f;std::memcpy(&f,&u,4);return double(f);};
                 auto &d=p.display;d.tick=u32(8);d.sequence=quint8(raw[30]);
@@ -108,7 +232,10 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     auto &d=p.storage;d.axis=quint8(raw[6]);d.result=quint8(raw[7]);d.token=u32(8);d.generation=u32(12);
                     d.savedMask=quint8(raw[16]);d.loadedMask=quint8(raw[17]);d.busy=quint8(raw[18]);d.health=quint8(raw[19]);d.slot=quint8(raw[20]);d.operation=quint8(raw[21]);
                     d.bootGeneration=u32(48);d.halError=u32(52);d.revision=u32(56);d.badSlots=quint8(raw[60]);
-                    valid=valid&&d.result<=6&&!(d.savedMask&~5)&&!(d.loadedMask&~5)&&d.busy<=1&&d.health<=4&&(d.slot<=1||d.slot==255)&&d.operation<=1&&u16(22)==1&&d.badSlots<=3&&raw[61]==0&&raw[62]==0;
+                    d.format=u16(22);d.savedSections=quint8(raw[61]);d.loadedSections=quint8(raw[62]);
+                    const bool scoped=d.format==2;
+                    valid=valid&&(scoped||d.format==1)&&d.result<=(scoped?7:6)&&!(d.savedMask&~5)&&!(d.loadedMask&~5)&&d.busy<=1&&d.health<=4&&(d.slot<=1||d.slot==255)&&d.operation<=(scoped?5:1)&&d.badSlots<=3;
+                    valid=valid&&(scoped?!(d.savedSections&~31)&&!(d.loadedSections&~31):!d.savedSections&&!d.loadedSections);
                     for(int i=0;i<6;++i){d.pid[i]=f32(24+i*4);valid=valid&&std::isfinite(d.pid[i])&&d.pid[i]>=0&&d.pid[i]<=10000;}
                     p.kind=Packet::Storage;
                 }else if(type==0xd4){
@@ -250,9 +377,102 @@ QByteArray buildParameterQuery(int axis){
     if(axis!=1&&axis!=3)return {};QByteArray b(12,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd4);b[3]=1;b[4]=12;b[6]=char(axis);b[11]=char(sum(b,2,11));return b;
 }
 QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expectedRevision){
-    if((axis!=1&&axis!=3)||operation<0||operation>1)return {};
+    if((axis!=1&&axis!=3)||operation<0||operation>5)return {};
     QByteArray b(20,0);b[0]=b[1]=char(0xa5);b[2]=char(0xd6);b[3]=1;b[4]=20;b[6]=char(axis);b[7]=char(operation);
     qToLittleEndian<quint32>(token,reinterpret_cast<uchar *>(b.data()+8));qToLittleEndian<quint32>(expectedRevision,reinterpret_cast<uchar *>(b.data()+12));b[19]=char(sum(b,2,19));return b;
+}
+QByteArray buildMechanicalZero(int axis,quint16 requestId){
+    if(axis!=1&&axis!=3)return {};
+    QByteArray b(20,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xc7);b[3]=1;b[4]=20;
+    b[6]=char(axis);b[7]=1;b[8]=1; // 生效、机械初值设置。
+    qToLittleEndian<quint16>(requestId,reinterpret_cast<uchar *>(b.data()+9));
+    b[13]=1; // 将当前读数设为机械零。
+    b[15]=char(sum(b,2,15));
+    return b;
+}
+QByteArray buildAngleLimit(int axis,AngleLimitOperation operation,quint16 requestId,double lower,double upper){
+    if((axis!=1&&axis!=3)||requestId==0||operation>AngleLimitOperation::Disable)return {};
+    qint32 lowerTicks=0,upperTicks=0;
+    if(operation==AngleLimitOperation::Apply){
+        if(!(lower> -180.&&lower<=0.&&upper>=0.&&upper<180.&&lower<upper))return {};
+        lowerTicks=qint32(std::lround(lower*100000.));
+        upperTicks=qint32(std::lround(upper*100000.));
+        // Quantization must not collapse the interval or move a bound onto ±180°.
+        if(lowerTicks<=-18000000||upperTicks>=18000000||lowerTicks>=upperTicks)return {};
+    }else if(lower!=0.||upper!=0.){
+        return {};
+    }
+    QByteArray b(angleLimitRequestSize,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xd9);b[3]=1;b[4]=angleLimitRequestSize;
+    b[6]=char(axis);b[7]=char(operation);
+    putU32LE(b,8,quint32(lowerTicks));putU32LE(b,12,quint32(upperTicks));
+    qToLittleEndian<quint16>(requestId,reinterpret_cast<uchar *>(b.data()+16));
+    b[19]=char(sum(b,2,19));
+    return b;
+}
+QByteArray buildAngleLimitBound(int axis,bool enabled,AngleLimitBound bound,double angle){
+    const bool lower=bound==AngleLimitBound::Lower;
+    if((axis!=1&&axis!=3)||(!lower&&bound!=AngleLimitBound::Upper))return {};
+
+    quint32 wireAngle=0;
+    if(enabled){
+        if(!(lower?(angle>-180.&&angle<=0.):(angle>=0.&&angle<180.)))return {};
+        const quint64 ticks=quint64(std::lround(std::abs(angle)*100000.));
+        if(ticks>=18000000u)return {};
+        // C3 decodes each bound inward to 1e-5°. Round its wire phase outward
+        // by less than one phase count so the configured angle survives decoding.
+        constexpr quint64 phasePerTurn=quint64(1)<<32;
+        constexpr quint64 ticksPerTurn=36000000u;
+        const quint32 phase=quint32((ticks*phasePerTurn+ticksPerTurn-1u)/ticksPerTurn);
+        wireAngle=lower?0u-phase:phase;
+    }
+    QByteArray b(20,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xc3);b[3]=1;b[4]=20;
+    b[6]=char(axis);b[7]=enabled?1:0;b[8]=char(bound);
+    putU32LE(b,9,wireAngle);
+    b[15]=char(sum(b,2,15));
+    return b;
+}
+QByteArray buildProtectionThreshold(int axis,bool enabled,ProtectionType type,double value){
+    if((axis!=1&&axis!=3)||type<ProtectionType::PositionError||type>ProtectionType::Acceleration)return {};
+    quint32 threshold=0;
+    if(enabled){
+        if(!(value>=0.&&value<=protectionThresholdMax/100.))return {};
+        threshold=quint32(std::lround(value*100.));
+    }
+    QByteArray b(20,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xc4);b[3]=1;b[4]=20;
+    b[6]=char(axis);b[7]=enabled?1:0;b[8]=char(type);
+    putU32LE(b,9,threshold);
+    b[15]=char(sum(b,2,15));
+    return b;
+}
+QByteArray buildProtectionQuery(int axis,quint16 requestId){
+    if((axis!=1&&axis!=3)||requestId==0)return {};
+    QByteArray b(protectionQuerySize,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xdb);b[3]=1;b[4]=protectionQuerySize;
+    b[6]=char(axis);
+    qToLittleEndian<quint16>(requestId,reinterpret_cast<uchar *>(b.data()+7));
+    b[11]=char(sum(b,2,11));
+    return b;
+}
+QByteArray buildDirectionConfig(int axis,DirectionKind kind,Direction direction){
+    if((axis!=1&&axis!=3)||!directionConfigKind(kind)||!validDirection(direction))return {};
+    QByteArray b(directionConfigSize,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(kind);b[3]=1;b[4]=directionConfigSize;
+    b[6]=char(axis);b[7]=char(direction);
+    b[11]=char(sum(b,2,11));
+    return b;
+}
+QByteArray buildDirectionQuery(int axis,quint16 requestId){
+    if((axis!=1&&axis!=3)||requestId==0)return {};
+    QByteArray b(directionQuerySize,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xdd);b[3]=1;b[4]=directionQuerySize;
+    b[6]=char(axis);
+    qToLittleEndian<quint16>(requestId,reinterpret_cast<uchar *>(b.data()+7));
+    b[11]=char(sum(b,2,11));
+    return b;
 }
 QByteArray buildCaptureCommand(int axis,int op,quint32 id,quint16 index,int mode){
     if((axis!=1&&axis!=3)||op<0||op>3||mode<CaptureManual||mode>CaptureCh0Hold||index>=2048)return {};
@@ -264,6 +484,10 @@ QByteArray buildCaptureCommand(int axis,int op,quint32 id,quint16 index,int mode
 QString rejectionCodeText(quint8 code) {
     if(code==8)return QStringLiteral("8 · FPGA未就绪或已触发联锁");
     if(code==18)return QStringLiteral("18 · CH2超速保护（已撤使能）");
+    if(code==19)return QStringLiteral("19 · 本轴角度限位已触发，或已拒绝越界指令");
+    if(code==20)return QStringLiteral("20 · 限位位置反馈中断");
+    if(code==21)return QStringLiteral("21 · 本轴防护已触发，请查看防护报警");
+    if(code==22)return QStringLiteral("22 · DA 与测角方向不匹配，已禁止重新使能");
     return QString::number(code);
 }
 QString statusText(quint8 s) {

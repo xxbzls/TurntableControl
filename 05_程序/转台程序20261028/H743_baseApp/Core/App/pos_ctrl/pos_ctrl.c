@@ -651,6 +651,15 @@ void PosCtrl_InitAxis(uint8_t axis)
     }
 }
 
+void PosCtrl_RebaseFeedbackAxis(uint8_t axis)
+{
+    PosCtrl_State_t * const s = pos_state(axis);
+    if (s == 0) return;
+
+    s->target = wrap360(enc_deg(FPGA_IO_ENC_Data(axis)));
+    PosCtrl_1msIsrAxis(axis, 0u);
+}
+
 void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
 {
     PosCtrl_State_t * const s = pos_state(axis);
@@ -855,7 +864,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         VelCtrl_SetTargetFastAxis(axis,(float)s->ref_vel);
         s->out_v=s->direct.output;
         VelCtrl_PublishExternalOutputAxis(axis,s->out_v);
-        FPGA_IO_DAC_WriteIsr(axis,pos_volt_to_code(s->out_v));
+        FPGA_IO_DAC_WriteIsr(axis,pos_volt_to_code(FPGA_IO_DAC_Voltage(axis,s->out_v)));
     } else if (s->zone == 0u) {
         /* 行程段必须交还DAC给速度内环。此函数运行在VelCtrl_1msIsr之后，
          * 状态对下一拍生效；若仍保持hold=1，速度环不会写DAC，位置无法动。 */
@@ -913,8 +922,9 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
                     /* If the nominal stop would pass the limit, do not wait for
                      * normal position feedback to request zero approach speed. */
                     const double requested = ch2_scurve_cascade && w * terminal_motion > 0.0 ? 0.0 : w;
+                    const double physical_motion = e->direction_reversed ? -terminal_motion : terminal_motion;
                     const double delay = 2.0 * POS_DT +
-                        (axis == 0u ? PosTerminal_BrakingAllowanceSeconds(terminal_motion) : 0.0);
+                        (axis == 0u ? PosTerminal_BrakingAllowanceSeconds(physical_motion) : 0.0);
                     const double predicted_stop = pos_braking_distance(terminal_speed, 0.0, dec, jerk) +
                         terminal_speed * delay +
                         360.0 / POS_CTRL_ENC_MODULO;

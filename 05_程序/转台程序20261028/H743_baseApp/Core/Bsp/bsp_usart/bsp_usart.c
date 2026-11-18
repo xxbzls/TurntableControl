@@ -80,7 +80,7 @@ uint8_t Uart_tx_busy(UartType uartType)
 }
 
 //================================================================
-// Uart_send：DMA方式发送
+// Uart_try_send：DMA方式发送，返回1表示DMA已启动
 // 拷贝到静态缓存后启动DMA立即返回；若上次发送未完成则本次丢弃，
 // 可用 Uart_tx_busy() 轮询等待。
 // 【ISR安全】忙判定+缓存拷贝+DMA启动在PRIMASK临界区内原子完成，
@@ -88,12 +88,13 @@ uint8_t Uart_tx_busy(UartType uartType)
 // 缓存互踩/DMA重启动；代价是临界区最长约数百µs级的中断屏蔽
 // （≤USART_MAX_SEND_LEN一次memcpy）。仍保持"忙则丢弃"语义。
 //================================================================
-void Uart_send(UartType uartType, uint8_t *buf, uint16_t bufLen)
+uint8_t Uart_try_send(UartType uartType, const uint8_t *buf, uint16_t bufLen)
 {
     DMA_HandleTypeDef *hdma;
     uint32_t primask;
+    uint8_t started = 0u;
 
-    if (bufLen == 0 || uartType >= Uart_Number) return;
+    if (buf == NULL || bufLen == 0u || (unsigned)uartType >= Uart_Number) return 0u;
     if (bufLen >= USART_MAX_SEND_LEN)
     {
         bufLen = USART_MAX_SEND_LEN;
@@ -113,12 +114,19 @@ void Uart_send(UartType uartType, uint8_t *buf, uint16_t bufLen)
 
         __HAL_DMA_CLEAR_FLAG(hdma, DMA_FLAG_TCIF0_4);
         hdma->State = HAL_DMA_STATE_READY;
-        HAL_DMA_Start(hdma, (uint32_t)m_txData[uartType],
-                      (uint32_t)&m_uart[uartType]->TDR, bufLen);
+        started = HAL_DMA_Start(hdma, (uint32_t)m_txData[uartType],
+                                (uint32_t)&m_uart[uartType]->TDR, bufLen) == HAL_OK;
         /* HAL_DMA_Start内加了锁但未解锁，手动解锁以便下次调用 */
         __HAL_UNLOCK(hdma);
+        if (!started) CLEAR_BIT(m_huart[uartType]->Instance->CR3, USART_CR3_DMAT);
     }
     __set_PRIMASK(primask);
+    return started;
+}
+
+void Uart_send(UartType uartType, uint8_t *buf, uint16_t bufLen)
+{
+    (void)Uart_try_send(uartType, buf, bufLen);
 }
 
 //================================================================

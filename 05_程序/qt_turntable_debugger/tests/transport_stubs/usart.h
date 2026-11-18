@@ -35,6 +35,8 @@ extern DMA_HandleTypeDef hdma_usart1_tx, hdma_usart2_tx, hdma_usart3_tx, hdma_ua
 #define USART_ICR_PECF USART_ISR_PE
 #define RESET 0u
 #define DMA_FLAG_TCIF0_4 1u
+#define HAL_OK 0
+#define HAL_ERROR 1
 #define HAL_DMA_STATE_READY 0u
 #define HAL_UART_STATE_BUSY_RX 1u
 #define HAL_UART_STATE_READY 0u

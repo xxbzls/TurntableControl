@@ -136,6 +136,8 @@ uint8_t VelCtrl_FeedbackHeldAxis(uint8_t axis);
 uint16_t VelCtrl_FeedbackSpanMsAxis(uint8_t axis);
 /* 仅控制ISR：锁存故障、撤使能并写安全DAC码。 */
 void VelCtrl_StopFaultAxis(uint8_t axis);
+/* 仅控制ISR：置零或换向后清除已停机轴的控制状态，保留物理测速历史。 */
+void VelCtrl_RebaseFeedbackAxis(uint8_t axis);
 void VelCtrl_SetOutputHoldAxis(uint8_t axis, uint8_t hold);
 /* ISR-only position hold: freeze I without clearing bias, disabling DAC or P/D. */
 void VelCtrl_SetIntegratorHoldAxis(uint8_t axis, uint8_t hold);

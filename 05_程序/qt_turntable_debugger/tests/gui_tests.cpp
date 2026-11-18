@@ -5,6 +5,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFileDialog>
+#include <QGroupBox>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
@@ -14,6 +15,7 @@
 #include <QPushButton>
 #include <QTabBar>
 #include <QRegularExpression>
+#include <QtEndian>
 #include <cmath>
 
 class GuiTests:public QObject {
@@ -23,16 +25,24 @@ private slots:
     void displayDoesNotSatisfyMotionFeedbackGate();
     void dashboardSingleTurnAnglesMatchNumeric_data();
     void dashboardSingleTurnAnglesMatchNumeric();
-    void positionPlotDoesNotConnectWrapBoundary();
+    void positionPlotConnectsWrapBoundary();
     void positionPlotFollowsAfterClickOrExpiredHistory();
     void pidStorageCapabilityAndAxisIsolation();
     void pidStorageTimeoutAndSafety();
+    void mechanicalZeroUsesMatchingAxisAndBoardCoordinates();
+    void angleLimitsShowBothAlarmsAndConfirmMatchingAxis();
+    void protectionThresholdsConfirmSelectedAxisAndType();
+    void flashSectionsUseCalibrationAxis();
+    void directionReadbackRebasesOnlyMeasurementAxis();
     void dashboardSeparatesMotionAndTuning();
+    void dashboardShowsDeviceOvershootPerAxis();
+    void workspaceKeepsStopControlsAndOrganizesDiagnostics();
     void dashboardCascadeHoldIsNotMicrostep();
     void dashboardReadbackIsActualAndStaleAware();
     void dashboardVelocityStatisticsExcludeRamps();
     void dashboardStatisticsResetOnChanges();
     void dashboardPositionStatisticsRequireArrival();
+    void dashboardPositionStatisticsKeepLongHoldExtrema();
     void dashboardCountsArrivalDropoutsPerTarget();
     void dashboardDeviceClockAndAxesAreIndependent();
     void dashboardUnknownModeCannotPassStatistics();
@@ -68,6 +78,285 @@ private slots:
     void allAxisStopCancelsBothAxesWork();
     void prioritySafetyPreservesPendingFrameBoundaries();
 };
+void GuiTests::angleLimitsShowBothAlarmsAndConfirmMatchingAxis(){
+    MainWindow w;
+    using Alarm=tt::AngleLimitAlarm;
+    using Bound=tt::AngleLimitBound;
+    QVERIFY(!w.m_applyAngleLimit->isEnabled());
+    w.startDemo();
+    w.m_demoTimer.stop();
+    QCOMPARE(w.m_limitAxis->count(),2);
+    QCOMPARE(w.m_limitBound->count(),2);
+    QCOMPARE(w.m_limitValidity->count(),2);
+    QVERIFY(!w.m_limitAngle->isEnabled());
+    w.m_limitValidity->setCurrentIndex(w.m_limitValidity->findData(true));
+    w.m_limitAngle->setValue(25.);
+    w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(2));
+    QCOMPARE(w.m_selectedAxis,0);
+    QVERIFY(!w.m_limitAngle->isEnabled());
+    w.m_limitBound->setCurrentIndex(w.m_limitBound->findData(int(Bound::Lower)));
+    w.m_limitValidity->setCurrentIndex(w.m_limitValidity->findData(true));
+    QCOMPARE(w.m_limitAngle->maximum(),0.);
+    w.m_limitAngle->setValue(-4.);
+    QCOMPARE(w.m_txBytes,quint64(0));
+    w.m_angleLimitRequestAxis=2;
+    w.m_angleLimitRequestId=0x1234;
+    w.m_angleLimitWriting=true;
+    w.m_requestedLimitBound=Bound::Lower;
+    w.m_requestedLimit={-3.,true};
+    w.m_angleLimitTimer.start();
+
+    tt::AngleLimitStatus data;
+    data.axis=1;
+    data.result=tt::AngleLimitResult::Success;
+    data.flags=tt::AngleLimitLowerEnabled|tt::AngleLimitUpperEnabled;
+    data.lower=-10.;data.upper=20.;data.alarm=Alarm::Upper;data.requestId=0x1234;
+    w.ingestAngleLimit(data);
+    QCOMPARE(w.m_angleLimitRequestAxis,2);
+    QVERIFY(w.m_angleLimitAlarm->text().contains(QStringLiteral("CH0 上限报警")));
+    data.axis=3;data.lower=-3.;data.upper=6.;data.alarm=Alarm::Lower;data.requestId=0;
+    w.ingestAngleLimit(data);
+    QCOMPARE(w.m_angleLimitRequestAxis,2);
+    QCOMPARE(w.m_limitAngle->value(),-4.);
+    QVERIFY(w.m_angleLimitAlarm->text().contains(QStringLiteral("CH2 下限报警")));
+    QVERIFY(w.m_limitReadbacks[0]->text().contains(QStringLiteral("6.00000°")));
+
+    data.requestId=0x1234;
+    w.ingestAngleLimit(data);
+    QCOMPARE(w.m_angleLimitRequestAxis,-1);
+    QVERIFY(!w.m_angleLimitTimer.isActive());
+    QVERIFY(w.m_angleLimitFeedback->text().contains(QStringLiteral("下限已为所设状态")));
+    QCOMPARE(w.m_limitAngle->value(),-4.);
+
+    w.m_angleLimitRequestAxis=2;
+    w.m_angleLimitWriting=false;
+    w.ingestAngleLimit(data);
+    QCOMPARE(w.m_limitAngle->value(),-3.);
+    QCOMPARE(w.m_limitValidity->currentData().toBool(),true);
+    w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(0));
+    w.m_limitBound->setCurrentIndex(w.m_limitBound->findData(int(Bound::Upper)));
+    QCOMPARE(w.m_limitAngle->value(),25.);
+
+    data.alarm=Alarm::None;data.requestId=0;
+    w.ingestAngleLimit(data);
+    QVERIFY(!w.m_angleLimitAlarm->text().contains(QStringLiteral("CH2 下限报警")));
+    QVERIFY(w.m_angleLimitAlarm->text().contains(QStringLiteral("CH0 上限报警")));
+
+    w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(2));
+    w.m_angleLimitRequestAxis=2;
+    w.m_angleLimitWriting=true;
+    w.m_requestedLimitBound=Bound::Lower;
+    w.m_requestedLimit={-3.,false};
+    data.requestId=0x1234;
+    w.ingestAngleLimit(data);
+    QVERIFY(w.m_angleLimitFeedback->text().contains(QStringLiteral("回读与设定不一致")));
+    w.m_angleLimitRequestAxis=2;
+    data.flags=tt::AngleLimitUpperEnabled;data.lower=0.;
+    w.ingestAngleLimit(data);
+    QVERIFY(w.m_angleLimitFeedback->text().contains(QStringLiteral("下限已为所设状态")));
+    QVERIFY(w.m_limitReadbacks[0]->text().contains(QStringLiteral("6.00000°")));
+    QVERIFY(w.m_limitReadbacks[1]->text().contains(QStringLiteral("无效")));
+}
+void GuiTests::protectionThresholdsConfirmSelectedAxisAndType(){
+    MainWindow w;
+    using Type=tt::ProtectionType;
+    using Result=tt::ProtectionResult;
+    QVERIFY(!w.m_applyProtection->isEnabled());
+    w.startDemo();w.m_demoTimer.stop();
+    w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(2));
+    w.m_protectionType->setCurrentIndex(1);
+    w.m_protectionValidity->setCurrentIndex(w.m_protectionValidity->findData(true));
+    w.m_protectionValue->setValue(3.5);
+    QCOMPARE(w.m_protectionValue->suffix(),QStringLiteral(" °/s"));
+    QCOMPARE(w.m_selectedAxis,0);
+    QCOMPARE(w.m_txBytes,quint64(0));
+
+    w.m_protectionRequestAxis=2;w.m_requestedProtection=1;
+    w.m_protectionRequestId=0x7a5;w.m_protectionWriting=true;
+    w.m_requestedProtectionInput={3.5,true};w.m_protectionTimer.start();
+    tt::ProtectionStatus status;
+    status.axis=1;status.flags=tt::ProtectionPositionErrorEnabled;status.threshold[0]=.15;
+    status.result=Result::Success;status.requestId=0x7a5;status.alarm=Type::PositionError;
+    status.tripValue=.32;w.ingestProtection(status);
+    QCOMPARE(w.m_protectionRequestAxis,2);
+    QVERIFY(w.m_protectionAlarm->text().contains(QStringLiteral("CH0 位置误差")));
+
+    status.axis=3;status.requestId=0;status.flags=tt::ProtectionSpeedEnabled|tt::ProtectionAccelerationEnabled;
+    status.threshold={{0.,3.5,9.}};status.alarm=Type::Acceleration;status.tripValue=12.36;
+    w.ingestProtection(status);
+    QCOMPARE(w.m_protectionRequestAxis,2);
+    QVERIFY(w.m_protectionAlarm->text().contains(QStringLiteral("CH2 加速度")));
+    QVERIFY(w.m_protectionAlarm->text().contains(QStringLiteral("12.36")));
+    QVERIFY(w.m_protectionReadbacks[2]->text().contains(QStringLiteral("9.00 °/s²")));
+
+    status.requestId=0x7a5;w.ingestProtection(status);
+    QCOMPARE(w.m_protectionRequestAxis,-1);
+    QVERIFY(!w.m_protectionTimer.isActive());
+    QVERIFY(w.m_protectionFeedback->text().contains(QStringLiteral("速度阈值已为所设状态")));
+    w.m_protectionRequestAxis=2;
+    status.threshold[1]=4.;w.ingestProtection(status);
+    QVERIFY(w.m_protectionFeedback->text().contains(QStringLiteral("回读与设定不一致")));
+    w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(0));
+    QVERIFY(w.m_protectionReadbacks[0]->text().contains(QStringLiteral("0.15 °")));
+    QVERIFY(!w.m_protectionValue->isEnabled());
+}
+void GuiTests::flashSectionsUseCalibrationAxis(){
+    MainWindow w;
+    w.startDemo();w.m_demoTimer.stop();
+    w.m_controlTabs->setCurrentIndex(w.m_angleLimitTabIndex);
+    const std::array<const char *,4> names{{"saveMechanicalZeroFlash","saveAngleLimitsFlash","saveProtectionFlash","saveDirectionsFlash"}};
+    const std::array<int,4> pages{{0,0,1,2}};
+    tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=9;w.ingest(t);
+    for(int axis:{0,2}){
+        tt::ActualParameters a;a.axis=quint8(axis);a.revision=0x12345678u+quint32(axis);
+        w.ingestParameters(a);
+        w.m_pidStores[axis].data.format=2;
+        w.m_pidStores[axis].data.savedSections=0x10;
+        w.m_pidStores[axis].data.loadedSections=0x08;
+        w.m_pidStores[axis].received=w.m_clock.nsecsElapsed()/1e9;
+    }
+    const auto preview=[&]{
+        const auto line=w.m_log->toPlainText().section(QStringLiteral("] "),-1);
+        return QByteArray::fromHex(line.toLatin1());
+    };
+    for(int axis:{2,0}){
+        w.m_axis->setCurrentIndex(2-axis);
+        w.m_p->setValue(42.); // Distinct from the actual PID on either axis.
+        w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(axis));
+        w.refreshPidStorage();
+        QVERIFY(w.m_calibrationFlashStatus->text().contains(QStringLiteral("已保存 DA 与测角方向")));
+        QVERIFY(w.m_calibrationFlashStatus->text().contains(QStringLiteral("本次加载 防护阈值")));
+        w.m_log->clear();w.m_calibrationFlashQuery->click();
+        const auto query=preview();
+        QCOMPARE(query.size(),20);
+        QCOMPARE(quint8(query[6]),quint8(axis+1));
+        QCOMPARE(quint8(query[7]),quint8(0));
+        for(unsigned i=0;i<names.size();++i){
+            auto *page=w.m_calibrationViews->widget(pages[i]);
+            w.m_calibrationViews->setCurrentWidget(page);
+            auto *save=page->findChild<QPushButton *>(names[i]);
+            QVERIFY(save&&save->isEnabled());
+            w.m_log->clear();save->click();
+
+            const auto frame=preview();
+            QCOMPARE(frame.size(),20);
+            QCOMPARE(quint8(frame[2]),quint8(0xd6));
+            QCOMPARE(quint8(frame[6]),quint8(axis+1));
+            QCOMPARE(quint8(frame[7]),quint8(i+2));
+            QCOMPARE(qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(frame.constData()+12)),0x12345678u+quint32(axis));
+            QCOMPARE(w.m_selectedAxis,2-axis);
+            QCOMPARE(w.m_controlTabs->currentIndex(),w.m_angleLimitTabIndex);
+            QCOMPARE(w.m_calibrationViews->currentWidget(),page);
+        }
+    }
+    QCOMPARE(w.m_txBytes,quint64(0)); // Offline preview.
+}
+void GuiTests::directionReadbackRebasesOnlyMeasurementAxis(){
+    MainWindow w;
+    using Sign=tt::Direction;using Kind=tt::DirectionKind;using Result=tt::DirectionResult;
+    w.startDemo();w.m_demoTimer.stop();
+    w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(2));
+    w.m_directionType->setCurrentIndex(1);
+    QCOMPARE(w.m_selectedAxis,0);
+    QCOMPARE(w.m_directionPolarity->currentIndex(),-1);
+    tt::Telemetry input;
+    input.hasStatus=true;input.position={{15.,30.,70.}};
+    w.ingest(input);
+    w.m_pos->setValue(35.);
+    w.ingestDirection({3,Result::Success,Kind::Query,Sign::Positive,Sign::Negative,false,0x11});
+    QVERIFY(w.m_directionReadbacks[0]->text().contains(QStringLiteral("正向")));
+    QVERIFY(w.m_directionReadbacks[1]->text().contains(QStringLiteral("反向")));
+    QCOMPARE(w.m_samples.last().position[2],70.);
+
+    w.m_directionRequestAxis=2;w.m_directionRequestId=0x12;
+    w.m_requestedDirection=Sign::Positive;w.m_directionKind=Kind::Measurement;w.m_directionTimer.start();
+    w.ingestDirection({1,Result::Success,Kind::Query,Sign::Positive,Sign::Positive,false,0x12});
+    w.ingestDirection({3,Result::Success,Kind::Measurement,Sign::Positive,Sign::Positive,true,0});
+    QCOMPARE(w.m_directionRequestAxis,2);
+    QVERIFY(w.m_directionPairStatus->text().contains(QStringLiteral("禁止重新使能")));
+    QVERIFY(std::isnan(w.m_samples.last().position[2]));
+    QCOMPARE(w.m_samples.last().position[0],15.);
+    QCOMPARE(w.m_pos->value(),35.);
+    input.position[2]=290.;w.ingest(input);
+    QCOMPARE(w.m_axes[2].position,290.);
+    w.ingestDirection({3,Result::Success,Kind::Query,Sign::Positive,Sign::Positive,true,0x12});
+    QCOMPARE(w.m_directionRequestAxis,-1);
+    QVERIFY(!w.m_directionTimer.isActive());
+    QVERIFY(w.m_directionFeedback->text().contains(QStringLiteral("所选方向已生效")));
+    QVERIFY(w.m_directionFeedback->text().contains(QStringLiteral("RAM")));
+    w.ingestDirection({3,Result::Success,Kind::DaOutput,Sign::Negative,Sign::Positive,false,0});
+    QVERIFY(w.m_directionPairStatus->text().contains(QStringLiteral("方向配对正常")));
+    QCOMPARE(w.m_samples.last().position[2],290.);
+    QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::mechanicalZeroUsesMatchingAxisAndBoardCoordinates(){
+    MainWindow w;
+    w.m_limitAxis->setCurrentIndex(w.m_limitAxis->findData(2));
+    QVERIFY(!w.m_setMechanicalZero->isEnabled());
+    w.startDemo();
+    w.m_demoTimer.stop();
+    QVERIFY(!w.m_setMechanicalZero->isEnabled());
+
+    tt::Telemetry telemetry;
+    telemetry.hasStatus=true;
+    telemetry.position={{110.,40.,80.}};
+    telemetry.status[0]=0x20;
+    w.ingest(telemetry);
+    w.m_pos->setValue(50.);
+    w.m_axis->setCurrentIndex(2);
+    w.m_pos->setValue(90.);
+    w.m_rawOpcode[2]->setCurrentIndex(w.m_rawOpcode[2]->findData(0x61));
+    w.m_rawP1[2]->setValue(75.);
+    w.m_mechanicalZeroAxis=2;
+    w.m_mechanicalZeroRequestId=0x320f;
+    w.ingestMechanicalZero({3,tt::MechanicalZeroResult::NotStopped,0x320f});
+    QCOMPARE(w.m_mechanicalZeroAxis,-1);
+    QCOMPARE(w.m_pos->value(),90.);
+    QCOMPARE(w.m_rawP1[2]->value(),75.);
+    QCOMPARE(w.m_samples.last().position[2],80.);
+
+    w.m_mechanicalZeroAxis=2;
+    w.m_mechanicalZeroRequestId=0x3210;
+    w.m_mechanicalZeroTimer.start();
+    w.m_axis->setCurrentIndex(0);
+
+    w.ingestMechanicalZero({1,tt::MechanicalZeroResult::Success,0x3210});
+    w.ingestMechanicalZero({3,tt::MechanicalZeroResult::Success,0x3211});
+    QCOMPARE(w.m_mechanicalZeroAxis,2);
+    QCOMPARE(w.m_axes[2].position,90.);
+
+    w.m_axis->setCurrentIndex(2);
+    w.m_log->clear();
+    w.sendBinaryAction(0x64,0,0,QStringLiteral("使能"));
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("等待机械零位确认")));
+    w.m_log->clear();
+    w.sendBinaryAction(0x65,0,0,QStringLiteral("开环"));
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("预览TX")));
+    w.m_axis->setCurrentIndex(0);
+
+    w.ingestMechanicalZero({3,tt::MechanicalZeroResult::Success,0x3210});
+    QCOMPARE(w.m_mechanicalZeroAxis,-1);
+    QVERIFY(!w.m_mechanicalZeroTimer.isActive());
+    QCOMPARE(w.m_pos->value(),50.);
+    QCOMPARE(w.m_samples.last().position[0],110.);
+    QVERIFY(std::isnan(w.m_samples.last().position[2]));
+    QVERIFY(std::isnan(w.m_displayNumbers[2].position()));
+    w.m_axis->setCurrentIndex(2);
+    QCOMPARE(w.m_pos->value(),0.);
+    QCOMPARE(w.m_rawP1[2]->value(),0.);
+    QVERIFY(w.m_mechanicalZeroStatus->text().contains(QStringLiteral("主板已将当前位置设为机械零位")));
+    QVERIFY(w.m_mechanicalZeroStatus->text().contains(QStringLiteral("RAM")));
+
+    telemetry.position[2]=0.;
+    telemetry.status[2]=0x20;
+    w.ingest(telemetry);
+    QCOMPARE(w.m_displayNumbers[2].position(),0.);
+    w.m_pos->setValue(10.);
+    w.m_log->clear();
+    w.sendNumber("PSEL",w.m_pos);
+    const auto frame=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());
+    QCOMPARE(frame.mid(20,5),QByteArray::fromHex("6140420f00"));
+}
 void GuiTests::csvSaveDialogKeepsUiTimerRunning(){
     MainWindow w;
     w.startDemo();
@@ -101,6 +390,88 @@ void GuiTests::dashboardSeparatesMotionAndTuning(){
     w.m_pidLoop->setCurrentIndex(1);QVERIFY(!w.m_i->isEnabled());w.m_pidLoop->setCurrentIndex(0);QVERIFY(w.m_i->isEnabled());
     w.findChild<QTabWidget *>("motionTaskTabs")->setCurrentIndex(1);w.m_axisTabs->setCurrentIndex(1);
     QVERIFY(!w.m_log->toPlainText().contains("TX"));QVERIFY(!w.m_serial.isOpen());
+}
+void GuiTests::dashboardShowsDeviceOvershootPerAxis(){
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();
+    auto *dashboard=w.m_dashboard;
+    auto *value=dashboard->findChild<QLabel *>("dashboardOvershootValue");
+    auto *info=dashboard->findChild<QLabel *>("dashboardOvershootInfo");
+    auto *card=dashboard->findChild<QWidget *>("dashboardOvershootCard");
+    QCOMPARE(value->text(),QStringLiteral("—"));
+    using State=tt::OvershootState;
+    auto report=[&](int wireAxis,State state,quint32 move,quint32 peak){
+        auto frame=QByteArray::fromHex("a5a5df011800")+QByteArray(18,0);
+        frame[6]=char(wireAxis);frame[7]=char(state);
+        auto *bytes=reinterpret_cast<uchar *>(frame.data());
+        qToLittleEndian<quint32>(move,bytes+8);
+        qToLittleEndian<quint32>(10000000u,bytes+12);
+        qToLittleEndian<quint32>(peak,bytes+16);
+        frame[23]=char(tt::sum(frame,2,23));w.receive(frame);w.updateUi();
+    };
+    report(1,State::Complete,7,8000);
+    report(3,State::Tracking,12,2500);
+    QCOMPARE(value->text(),QStringLiteral("2.880"));
+    QCOMPARE(info->text(),QStringLiteral("已锁定"));
+    QVERIFY(card->toolTip().contains(QStringLiteral("100.00000°")));
+    QVERIFY(!w.m_haveFeedback);
+    QCOMPARE(w.m_feedbackGeneration,quint64(0));
+    w.m_axisTabs->setCurrentIndex(1);
+    QCOMPARE(value->text(),QStringLiteral("0.900"));
+    QCOMPARE(info->text(),QStringLiteral("统计中"));
+    report(3,State::FeedbackGap,12,3000);
+    QCOMPARE(value->text(),QStringLiteral("1.080"));
+    QCOMPARE(info->text(),QStringLiteral("反馈中断"));
+    dashboard->refresh(dashboard->m_axes[2].lastOvershoot+3.,true);
+    QVERIFY(info->text().contains(QStringLiteral("历史")));
+    report(3,State::None,13,0);
+    QCOMPARE(value->text(),QStringLiteral("—"));
+    w.m_axisTabs->setCurrentIndex(0);
+    QCOMPARE(value->text(),QStringLiteral("2.880"));
+    dashboard->setTask(1);QVERIFY(card->isHidden());
+    dashboard->setTask(0);QVERIFY(!card->isHidden());
+}
+void GuiTests::workspaceKeepsStopControlsAndOrganizesDiagnostics(){
+    MainWindow w;
+    w.resize(1366,768);
+    w.show();
+    auto *controls=w.findChild<QTabWidget *>("controlTabs");
+    auto *views=w.findChild<QTabWidget *>("dataViews");
+    auto *stop=w.findChild<QPushButton *>("stopCommand");
+    auto *current=w.findChild<QPushButton *>("stopCurrentAxisCommand");
+    auto *calibration=w.findChild<QWidget *>("angleLimitPage");
+    auto *tuning=w.findChild<QWidget *>("tuningPage");
+    auto *capture=w.findChild<QWidget *>("rateTestPage");
+    QVERIFY(calibration->isAncestorOf(w.m_setMechanicalZero));
+    QVERIFY(calibration->isAncestorOf(w.m_limitAxis));
+    QVERIFY(tuning->isAncestorOf(w.m_rateShape));
+    QVERIFY(capture->isAncestorOf(w.m_captureMode));
+    QVERIFY(!controls->isAncestorOf(stop));
+    for(int page=0;page<controls->count();++page){
+        controls->setCurrentIndex(page);
+        QVERIFY(stop->isVisibleTo(&w));
+        QVERIFY(current->isVisibleTo(&w));
+    }
+    w.m_axisTabs->setCurrentIndex(1);
+    QVERIFY(current->text().contains(QStringLiteral("CH2")));
+    QCOMPARE(w.m_limitAxis->currentData().toInt(),0);
+    QCOMPARE(w.m_txBytes,quint64(0));
+    auto *diagnosticChoice=w.findChild<QComboBox *>("diagnosticViewChoice");
+    views->setCurrentIndex(1);
+    diagnosticChoice->setCurrentIndex(1);
+    QVERIFY(w.m_feedback->isVisibleTo(&w));
+    diagnosticChoice->setCurrentIndex(0);
+    QVERIFY(w.m_planningGroup->isVisibleTo(&w));
+
+    views->setCurrentIndex(0);
+    auto *parameters=w.findChild<QWidget *>("dashboardParameterBody");
+    auto *da=w.findChild<QWidget *>("dashboardDaPlot");
+    QVERIFY(parameters->isHidden());
+    QVERIFY(da->isHidden());
+    w.findChild<QAbstractButton *>("dashboardParameterDisclosure")->click();
+    QVERIFY(!parameters->isHidden());
+    w.findChild<QCheckBox *>("dashboardShowDa")->setChecked(true);
+    QVERIFY(!da->isHidden());
+    QCOMPARE(w.m_txBytes,quint64(0));
 }
 void GuiTests::dashboardReadbackIsActualAndStaleAware(){
     DebugDashboard dashboard;auto *table=dashboard.findChild<QTableWidget *>("dashboardActualParameters");
@@ -147,22 +518,104 @@ void GuiTests::dashboardStatisticsResetOnChanges(){
     d.tick=5;dashboard.ingestDebug(d,7.6);dashboard.refresh(7.6,true);QCOMPARE(stats->item(0,3)->text(),QStringLiteral("—"));
 }
 void GuiTests::dashboardPositionStatisticsRequireArrival(){
-    DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=0x20;tt::DebugData d;d.axis=0;d.enabled=1;d.target=10;d.referencePosition=10;
-    d.rawPosition[0]=quint32(std::llround((10.-.0002)*33554432./360.));
-    for(int i=0;i<5;++i){dashboard.ingestTelemetry(t,i*.05);d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
-    dashboard.refresh(.2,true);auto *stats=dashboard.findChild<QTableWidget *>("dashboardStatistics");QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
-    d.inPosition=1;for(int i=5;i<9;++i){dashboard.ingestTelemetry(t,i*.05);d.tick=i*50;dashboard.ingestDebug(d,i*.05);}
-    dashboard.refresh(.4,true);QVERIFY(std::abs(stats->item(0,0)->text().toDouble()-.0002)<.000012);
-    d.inPosition=0;d.tick=450;dashboard.ingestDebug(d,.45);dashboard.refresh(.45,true);QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+    DebugDashboard dashboard;
+    tt::Telemetry status;status.hasStatus=true;status.status[0]=0x20;
+    tt::DebugData d;d.axis=0;d.enabled=1;d.target=d.referencePosition=10;
+    const auto sample=[&](quint32 tick,bool arrived,double error,quint16 encoderStatus=0x0b){
+        d.tick=tick;d.sampleSequence=quint16(tick);d.inPosition=arrived;
+        d.encoderStatus=encoderStatus;
+        d.rawPosition[0]=quint32(std::llround((d.target-error)*33554432./360.));
+        dashboard.ingestTelemetry(status,tick*.001);
+        dashboard.ingestDebug(d,tick*.001);
+    };
+    auto *stats=dashboard.findChild<QTableWidget *>("dashboardStatistics");
+    auto *note=dashboard.findChild<QLabel *>("dashboardStatisticsNote");
+    sample(100,false,.005);
+    dashboard.refresh(.1,true);
+    QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+
+    for(quint32 tick=1000;tick<=10900;tick+=100)sample(tick,true,.0002);
+    sample(11000,true,.005,0x1b); // CRC fault must not finish qualification.
+    for(quint32 tick=11100;tick<=21000;tick+=100)sample(tick,true,.0002);
+    dashboard.refresh(21,true);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,quint64(0));
+    QCOMPARE(stats->item(0,0)->text(),QStringLiteral("—"));
+    QVERIFY(note->text().contains(QStringLiteral("连续到位 10 秒")));
+
+    sample(21100,true,.00015);
+    dashboard.refresh(21.1,true);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,quint64(1));
+    QVERIFY(note->text().contains(QStringLiteral("累计 1 点")));
+    QVERIFY(std::abs(stats->item(0,0)->text().toDouble()-.00015)<.000006);
+    sample(21200,false,.0008);
+    dashboard.refresh(21.2,true);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,quint64(2));
+    QVERIFY(note->text().contains(QStringLiteral("累计 2 点")));
+    QVERIFY(std::abs(stats->item(0,3)->text().toDouble()-.0008)<.000006);
+}
+void GuiTests::dashboardPositionStatisticsKeepLongHoldExtrema(){
+    DebugDashboard dashboard;
+    tt::Telemetry status;status.hasStatus=true;status.status[0]=status.status[2]=0x20;
+    tt::DebugData d;d.axis=0;d.enabled=1;d.encoderStatus=0x0b;d.target=10;
+    tt::OvershootStatus motion;motion.axis=1;motion.state=tt::OvershootState::Complete;
+    motion.target=10;motion.moveId=1;
+    dashboard.ingestOvershoot(motion,0);
+    const auto sample=[&](quint32 tick,double error){
+        d.tick=tick;d.sampleSequence=quint16(tick);
+        d.rawPosition[d.axis]=quint32(std::llround((d.target-error)*33554432./360.));
+        dashboard.ingestTelemetry(status,tick*.001);
+        dashboard.ingestDebug(d,tick*.001);
+    };
+    for(int i=1;i<=2200;++i){
+        d.inPosition=i!=4&&i!=108;
+        sample(i*100,i==4?-.005:i==108?-.0008:.00002);
+    }
+    constexpr quint64 qualifiedCount=2200-105+1;
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,qualifiedCount);
+    tt::ActualParameters parameters;parameters.axis=0;parameters.revision=1;
+    dashboard.ingestParameters(parameters,220);
+    d.inPosition=0;d.encoderStatus=0x1b;sample(220100,.005);
+    dashboard.refresh(221,false);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,qualifiedCount);
+    d.encoderStatus=0x0b;sample(222000,.00002);
+    dashboard.refresh(222,true);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,qualifiedCount+1);
+    QVERIFY(quint64(dashboard.m_axes[0].rows.size())<qualifiedCount+1);
+    QVERIFY(std::abs(dashboard.m_statistics->item(0,3)->text().toDouble()-.0008)<.000006);
+    QVERIFY(dashboard.m_statisticsNote->text().contains(QStringLiteral("累计 %1 点").arg(qualifiedCount+1)));
+
+    // A valid raw count of zero is a normal CH2 position, and CH0 keeps its totals.
+    d.axis=2;d.target=0;d.inPosition=1;
+    for(quint32 tick=222010;tick<=232010;tick+=100)sample(tick,0);
+    QCOMPARE(dashboard.m_axes[2].positionStatistics.count,quint64(1));
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,qualifiedCount+1);
+
+    d.axis=0;d.target=10;
+    motion.moveId=2;dashboard.ingestOvershoot(motion,232.02);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,quint64(0));
+    for(quint32 tick=232100;tick<=237100;tick+=100)sample(tick,.00002);
+    motion.moveId=3;dashboard.ingestOvershoot(motion,237.11);
+    for(quint32 tick=237200;tick<=247100;tick+=100)sample(tick,.00002);
+    dashboard.refresh(247.1,true);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,quint64(0));
+    QVERIFY(dashboard.m_statisticsNote->text().contains(QStringLiteral("连续到位 10 秒")));
+    sample(247200,.00002);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,quint64(1));
+
+    d.target=11;d.busy=1;d.inPosition=0;sample(247300,.004);
+    QCOMPARE(dashboard.m_axes[0].positionStatistics.count,quint64(0));
+    QCOMPARE(dashboard.m_axes[2].positionStatistics.count,quint64(1));
 }
 void GuiTests::dashboardCountsArrivalDropoutsPerTarget(){
     DebugDashboard dashboard;
     auto *count=dashboard.findChild<QLabel *>("dashboardPositionDropouts");
     QVERIFY(count);
     tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=0x20;
-    tt::DebugData d;d.axis=0;d.enabled=1;d.target=40;
+    tt::DebugData d;d.axis=0;d.enabled=1;d.encoderStatus=0x0b;d.target=40;
     auto sample=[&](quint32 tick,bool arrived){
-        d.tick=tick;d.inPosition=arrived;
+        d.tick=tick;d.sampleSequence=quint16(tick);d.inPosition=arrived;
+        const double measured=d.target+(arrived?.0001:.0008);
+        d.rawPosition[0]=quint32(std::llround(measured*33554432./360.));
         dashboard.ingestTelemetry(t,tick*.001);
         dashboard.ingestDebug(d,tick*.001);
         dashboard.refresh(tick*.001,true);
@@ -527,12 +980,18 @@ void GuiTests::prioritySafetyKeepsOtherAxisWork(){
         const auto ownParameter=tt::buildMotionParameter(axis+1,2,5,&error),otherParameter=tt::buildMotionParameter(other+1,2,6,&error);
         const auto ownFinePid=tt::buildFinePid(axis+1,false,.001,.02,0,&error),otherFinePid=tt::buildFinePid(other+1,false,.003,.04,0,&error);
         const auto ownPid=tt::buildPid(axis+1,true,5,0,15,&error),otherPid=tt::buildPid(other+1,true,6,0,16,&error);
+        const auto ownProtection=tt::buildProtectionThreshold(axis+1,false,tt::ProtectionType::Speed,0.);
+        const auto otherProtection=tt::buildProtectionThreshold(other+1,true,tt::ProtectionType::Acceleration,8.);
+        const auto verifyProtection=tt::buildProtectionQuery(axis+1,1);
+        const auto ownDirection=tt::buildDirectionConfig(axis+1,tt::DirectionKind::Measurement,tt::Direction::Negative);
+        const auto otherDirection=tt::buildDirectionConfig(other+1,tt::DirectionKind::DaOutput,tt::Direction::Positive);
+        const auto verifyDirection=tt::buildDirectionQuery(axis+1,1);
         const auto global=tt::buildDebugSwitch(true,20);
-        for(const auto &frame:QList<QByteArray>{otherParameter,ownParameter,mixed,ownControl,otherControl,ownFinePid,otherFinePid,ownPid,otherPid,global})
+        for(const auto &frame:QList<QByteArray>{otherParameter,ownParameter,mixed,ownControl,otherControl,ownFinePid,otherFinePid,ownPid,otherPid,global,ownProtection,otherProtection,verifyProtection,ownDirection,otherDirection,verifyDirection})
             QVERIFY(w.queueTx(frame,QStringLiteral("待发送工作"),false));
         commands={};commands[axis].opcode=opcode;const auto urgent=tt::buildControl(commands,w.contract(),&error);
         QVERIFY(w.queueTx(urgent,QStringLiteral("当前轴停车/开环"),true));
-        const QList<QByteArray> expected={urgent,otherParameter,otherControl,otherControl,otherFinePid,otherPid,global};
+        const QList<QByteArray> expected={urgent,otherParameter,otherControl,otherControl,otherFinePid,otherPid,global,otherProtection,verifyProtection,otherDirection,verifyDirection};
         QCOMPARE(w.m_queue.size(),expected.size());for(int n=0;n<expected.size();++n)QCOMPARE(w.m_queue.at(n).bytes,expected[n]);
         QCOMPARE(quint8(w.m_queue.at(2).bytes.at(31)),tt::sum(w.m_queue.at(2).bytes,0,31));
         w.m_queue.clear();for(int n=0;n<32;++n)QVERIFY(w.queueTx(otherParameter,QStringLiteral("另一轴的满队列"),false));
@@ -583,25 +1042,58 @@ void GuiTests::prioritySafetyPreservesPendingFrameBoundaries(){
 }
 
 void GuiTests::pidStorageCapabilityAndAxisIsolation(){
-    MainWindow w;w.startDemo();w.m_demoTimer.stop();QVERIFY(!w.m_pidStoreSave->isEnabled());
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();
+    QCOMPARE(w.m_pidStoreSave->text(),QStringLiteral("保存本轴 PID 到 Flash"));
+    QVERIFY(!w.m_pidStoreSave->isEnabled());
     tt::ActualParameters a;a.axis=0;a.value[0]=.001;a.value[1]=.02;w.ingestParameters(a);a.axis=2;w.ingestParameters(a);
     tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=9;w.ingest(t);
     w.m_pidStorePending=true;w.m_pidStoreAxis=0;w.m_pidStoreOperation=0;w.m_pidStoreToken=7;
-    tt::PidStorageStatus d;d.token=8;d.axis=0;d.savedMask=1;d.pid[0]=.4;w.ingestPidStorage(d);QVERIFY(w.m_pidStorePending);QVERIFY(!w.m_pidStoreSave->isEnabled());
+    tt::PidStorageStatus d;d.token=8;d.axis=0;d.savedMask=1;d.pid[0]=.4;
+    w.ingestPidStorage(d);QVERIFY(w.m_pidStorePending);
     d.token=7;d.axis=2;w.ingestPidStorage(d);QVERIFY(w.m_pidStorePending);
-    d.axis=0;w.ingestPidStorage(d);QVERIFY(!w.m_pidStorePending);w.refreshPidStorage();QVERIFY(w.m_pidStoreSave->isEnabled());QVERIFY(w.m_pidStoreValues->text().contains("0.400000"));
-    QCOMPARE(w.m_p->value(),.001);w.m_axis->setCurrentIndex(2);QVERIFY(!w.m_pidStoreSave->isEnabled());QVERIFY(w.m_pidStoreValues->text().isEmpty());
-    w.m_axis->setCurrentIndex(0);a.enabled=1;w.ingestParameters(a);w.refreshPidStorage();QVERIFY(!w.m_pidStoreSave->isEnabled());
-    w.m_log->clear();w.requestPidStorage(1);QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("两轴")));QCOMPARE(w.m_txBytes,quint64(0));
+    d.axis=0;d.operation=2;w.ingestPidStorage(d);QVERIFY(w.m_pidStorePending);
+    d.operation=0;w.ingestPidStorage(d);QVERIFY(!w.m_pidStorePending);
+    QVERIFY(w.m_pidStoreQuery->isEnabled());
+    QVERIFY(w.m_calibrationFlashQuery->isEnabled());
+    QVERIFY(!w.m_pidStoreSave->isEnabled());
+    for(auto *save:w.m_calibrationFlashSave)QVERIFY(!save->isEnabled());
+    QVERIFY(w.m_pidStoreValues->text().contains("0.400000"));
+    QVERIFY(w.m_calibrationFlashStatus->text().contains(QStringLiteral("分项保存需要更新主板固件")));
+    w.m_log->clear();w.requestPidStorage(1,0);
+    QVERIFY(!w.m_log->toPlainText().contains(QStringLiteral("预览TX")));
+
+    d.format=2;d.savedSections=1;w.m_pidStorePending=true;w.ingestPidStorage(d);
+    QVERIFY(w.m_pidStoreSave->isEnabled());
+    w.m_p->setValue(.8);w.m_log->clear();w.m_pidStoreSave->click();
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("输入与实际回读不同")));
+    QVERIFY(!w.m_log->toPlainText().contains(QStringLiteral("预览TX")));
+    w.m_p->setValue(.001);w.m_log->clear();w.m_pidStoreSave->click();
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("A5 A5 D6 01 14 00 01 01")));
+
+    w.m_axis->setCurrentIndex(2);QVERIFY(!w.m_pidStoreSave->isEnabled());QVERIFY(w.m_pidStoreValues->text().isEmpty());
+    w.m_axis->setCurrentIndex(0);a.enabled=1;w.ingestParameters(a);w.refreshPidStorage();
+    QVERIFY(!w.m_pidStoreSave->isEnabled());
+    for(auto *save:w.m_calibrationFlashSave)QVERIFY(!save->isEnabled());
+    w.m_log->clear();w.requestPidStorage(1,0);QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("两轴")));
+    QCOMPARE(w.m_txBytes,quint64(0));
 }
 void GuiTests::pidStorageTimeoutAndSafety(){
-    MainWindow w;w.startDemo();w.m_demoTimer.stop();w.m_pidStorePending=true;w.m_pidStoreOperation=1;w.m_pidStoreAxis=0;w.m_pidStoreToken=9;
+    MainWindow w;w.startDemo();w.m_demoTimer.stop();w.m_pidStorePending=true;w.m_pidStoreOperation=4;w.m_pidStoreAxis=0;w.m_pidStoreToken=9;
     QMetaObject::invokeMethod(&w.m_pidStoreTimer,"timeout",Qt::DirectConnection);QVERIFY(w.m_pidStoreUncertain);QVERIFY(!w.m_pidStorePending);
     w.m_log->clear();w.sendBinaryAction(0x64,0,0,"enable");QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("暂不发送")));
     w.m_log->clear();w.sendBinaryAction(0x62,0,0,"stop");QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("预览TX")));
-    tt::PidStorageStatus d;d.token=9;d.axis=0;d.operation=1;d.result=0;d.loadedMask=1;d.savedMask=1;d.generation=2;
-    w.ingestPidStorage(d);QVERIFY(!w.m_pidStoreUncertain);QVERIFY(w.m_pidStoreStatus->text().contains(QStringLiteral("从Flash加载")));
-    w.m_pidStorePending=true;w.m_pidStoreOperation=1;w.disconnectSerial();QVERIFY(w.m_pidStoreUncertain);QVERIFY(!w.m_pidStorePending);QVERIFY(!w.m_pidStoreTimer.isActive());
+    w.m_log->clear();w.requestPidStorage(0,2);QCOMPARE(w.m_pidStoreToken,quint32(9));
+    QVERIFY(!w.m_log->toPlainText().contains(QStringLiteral("预览TX")));
+
+    tt::PidStorageStatus d;d.token=9;d.axis=0;d.operation=4;d.format=2;d.result=0;
+    d.loadedSections=1;d.savedSections=9;d.generation=2;
+    w.ingestPidStorage(d);QVERIFY(!w.m_pidStoreUncertain);
+    QVERIFY(w.m_pidStoreStatus->text().contains(QStringLiteral("从 Flash 加载")));
+    QVERIFY(w.m_calibrationFlashStatus->text().contains(QStringLiteral("防护阈值 · 保存完成")));
+    d.operation=3;d.result=7;w.m_pidStoreOperation=3;w.m_pidStorePending=true;w.ingestPidStorage(d);
+    QVERIFY(w.m_calibrationFlashStatus->text().contains(QStringLiteral("先保存无效的上下限")));
+    w.m_pidStorePending=true;w.m_pidStoreOperation=5;w.disconnectSerial();
+    QVERIFY(w.m_pidStoreUncertain);QVERIFY(!w.m_pidStorePending);QVERIFY(!w.m_pidStoreTimer.isActive());
 }
 
 
@@ -634,6 +1126,7 @@ void GuiTests::dashboardSingleTurnAnglesMatchNumeric(){
     auto single=[](double value){value=std::fmod(value,360.);return value<0?value+360.:value;};
     tt::Telemetry t;t.hasStatus=true;t.status[axis]=0x20;tt::DebugData d;d.axis=quint8(axis);d.enabled=1;d.target=200;
     bool wrapped=false;
+    double previous=NAN;
     for(int i=0;i<=100;++i){const double unwrapped=direction>0?250.+i*3.1006376:250.-i*4.0993624;
         d.tick=quint32(i*50);d.rawPosition[axis]=quint32(std::llround(single(unwrapped)*33554432./360.))&0x1ffffff;
         d.referencePosition=single(unwrapped-.06376);dashboard.ingestTelemetry(t,i*.05);dashboard.ingestDebug(d,i*.05);dashboard.refresh(i*.05,true);
@@ -642,21 +1135,30 @@ void GuiTests::dashboardSingleTurnAnglesMatchNumeric(){
         QVERIFY(std::abs(dashboard.findChild<QLabel *>("dashboardValue0")->text().toDouble()-dashboard.m_axes[axis].numbers.position())<=.00000051);
         QCOMPARE(p.position[1],d.referencePosition);QCOMPARE(p.position[2],200.);
         QCOMPARE(p.error[0],tt::wrap180(d.referencePosition-measured));QCOMPARE(p.error[1],tt::wrap180(200-measured));
-        wrapped=wrapped||p.breakPositionBefore[0];
+        wrapped=wrapped||std::abs(p.position[0]-previous)>180.;
+        previous=p.position[0];
     }
     QVERIFY(wrapped); // Reproduce both +360 and -360 accumulation cases.
     QVERIFY(std::abs(dashboard.m_axes[axis].plots.last().position[0]-200.06376)<.000006);
     d.tick+=50;d.target=360;d.referencePosition=360;dashboard.ingestDebug(d,5.05);
     QCOMPARE(dashboard.m_axes[axis].plots.last().position[1],0.);QCOMPARE(dashboard.m_axes[axis].plots.last().position[2],0.);
 }
-void GuiTests::positionPlotDoesNotConnectWrapBoundary(){
-    QVector<PlotSample> samples(4);for(int i=0;i<4;++i){samples[i].time=i;samples[i].position[0]=i<2?359:1;}
-    PlotWidget plot(PlotWidget::Position);plot.resize(800,300);plot.setSamples(&samples);plot.setWindow(3);plot.setAxisVisible(1,false);plot.setAxisVisible(2,false);
+void GuiTests::positionPlotConnectsWrapBoundary(){
+    QVector<PlotSample> samples(5);
+    for(int i=0;i<samples.size();++i)samples[i].time=i;
+    PlotWidget plot(PlotWidget::Position);plot.resize(800,300);plot.setSamples(&samples);plot.setWindow(4);plot.setAxisVisible(1,false);plot.setAxisVisible(2,false);
     auto crossings=[&]{QImage image(plot.size(),QImage::Format_RGB32);plot.render(&image);int count=0;
-        // Midpoint of the 359 -> 1 diagonal, inside the plot away from labels.
+        // Midpoint of the 359°/1° segment, away from labels and endpoint buckets.
         const int x=112+(800-133)/2,y=29+(300-29-26)/2;
         for(int dy=-5;dy<=5;++dy)for(int dx=-5;dx<=5;++dx){const QColor c(image.pixel(x+dx,y+dy));if(c.red()<130&&c.green()>180&&c.blue()>210)++count;}return count;};
-    QVERIFY(crossings()>0);samples[2].breakPositionBefore[0]=true;QCOMPARE(crossings(),0);
+    for(bool increasing:{true,false}){
+        for(int i=0;i<samples.size();++i)samples[i].position[0]=(i<2)==increasing?359.:1.;
+        samples[2].position[0]=NAN;
+        samples[2].sparse=true; // A mixed-rate row has no actual position for this series.
+        QVERIFY(crossings()>0);
+        samples[2].sparse=false;
+        QCOMPARE(crossings(),0);
+    }
 }
 
 void GuiTests::positionPlotFollowsAfterClickOrExpiredHistory(){

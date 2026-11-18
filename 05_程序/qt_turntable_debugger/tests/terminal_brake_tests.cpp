@@ -34,6 +34,8 @@ extern "C" {
 uint8_t FPGA_IO_Ready(void){return 1;}
 uint8_t FPGA_IO_Fault(void){return 0;}
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t axis){return &encoders[axis];}
+float FPGA_IO_DAC_Voltage(uint8_t axis,float voltage){return axis==2u&&FPGA_IO_CH2_REVERSE_DAC?-voltage:voltage;}
+uint8_t FPGA_IO_DirectionsMatchedAxis(uint8_t axis){return axis==0u||axis==2u;}
 int FPGA_IO_DAC_Set(uint8_t axis,uint16_t code){codes[axis]=code;++writes[axis];return 0;}
 void FPGA_IO_DAC_WriteIsr(uint8_t axis,uint16_t code){codes[axis]=code;++writes[axis];}
 void HAL_GPIO_WritePin(void *,uint16_t,GPIO_PinState){}

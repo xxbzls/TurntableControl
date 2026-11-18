@@ -183,6 +183,8 @@ void PosCtrl_ResetPosStat(void);
  * Existing APIs above remain fixed CH2 compatibility wrappers. */
 void PosCtrl_InitAxis(uint8_t axis);
 void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active);
+/* 仅控制ISR：置零或换向后将已停机轴的目标和规划参考对齐到当前位置。 */
+void PosCtrl_RebaseFeedbackAxis(uint8_t axis);
 void PosCtrl_SetTargetPosAxis(uint8_t axis, float deg);
 int PosCtrl_SetPidPAxis(uint8_t axis, float kp, float ki, float kd);
 int PosCtrl_SetVMaxAxis(uint8_t axis, float dps);

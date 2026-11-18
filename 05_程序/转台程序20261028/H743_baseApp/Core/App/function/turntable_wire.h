@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 /* 串口多字节数值使用小端。32字节控制帧的P1/P2为INT32补码，单位1e-5。
- * D0～D7为本项目调试扩展，定义见Qt项目的协议说明。 */
+ * D0～DF为本项目调试扩展，定义见Qt项目的协议说明。 */
 #ifndef TT_BINARY_PROTOCOL
 #define TT_BINARY_PROTOCOL 1
 #endif
@@ -20,6 +20,10 @@ typedef struct {
     TT_AxisCommand command[3];
     float value, pid[3];
     uint32_t storage_token,storage_revision;
+    int32_t limit_lower,limit_upper; /* 有符号角度，单位1e-5度。 */
+    uint32_t protection_threshold; /* 保护阈值，单位0.01。 */
+    uint16_t zero_request_id,limit_request_id,protection_request_id;
+    uint16_t direction_request_id;
     uint32_t capture_id;uint16_t capture_index;uint8_t capture_mode;
 } TT_Event;
 typedef struct {
@@ -66,6 +70,7 @@ typedef struct {
     uint32_t token,generation,boot_generation,hal_error,revision;
     float pid[6];
     uint8_t axis,result,saved_mask,loaded_mask,busy,health,slot,operation,bad_slots;
+    uint8_t format,saved_sections,loaded_sections;
 } TT_StorageStatus;
 void TT_EncodeStorage(uint8_t out[TT_STORAGE_SIZE],const TT_StorageStatus *s);
 void TT_EncodeParameters(uint8_t out[TT_PARAM_SIZE],const TT_Parameters *p);
@@ -76,6 +81,81 @@ void TT_ParserInit(TT_Parser *p);
 /* 每字节增量处理；返回1表示产生一条经校验的事件；0表示尚无完整事件。 */
 int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *event);
 void TT_EncodeFeedback(uint8_t out[TT_FEEDBACK_SIZE],const TT_Feedback *data);
+#define TT_ZERO_REQUEST_SIZE 20u
+#define TT_ZERO_REPLY_SIZE 11u
+enum {
+    TT_ZERO_OK, TT_ZERO_INVALID_AXIS, TT_ZERO_NOT_STOPPED, TT_ZERO_INVALID_FEEDBACK,
+    TT_ZERO_BUSY, TT_ZERO_LIMIT_ACTIVE
+};
+typedef struct {
+    uint16_t request_id;
+    uint8_t axis,result; /* Axis echoes the 1-based C7 address. */
+} TT_ZeroReply;
+void TT_EncodeZeroReply(uint8_t out[TT_ZERO_REPLY_SIZE],const TT_ZeroReply *reply);
+#define TT_LIMIT_C3_SIZE 20u
+#define TT_LIMIT_REQUEST_SIZE 20u
+#define TT_LIMIT_REPLY_SIZE 24u
+enum { TT_LIMIT_QUERY, TT_LIMIT_SET, TT_LIMIT_DISABLE };
+enum { TT_LIMIT_LOWER = 1u, TT_LIMIT_UPPER = 2u };
+enum { TT_LIMIT_C3_UPPER = 1u, TT_LIMIT_C3_LOWER = 2u };
+enum { TT_LIMIT_NO_ALARM, TT_LIMIT_LOWER_ALARM, TT_LIMIT_UPPER_ALARM };
+enum {
+    TT_LIMIT_OK, TT_LIMIT_INVALID_AXIS, TT_LIMIT_INVALID_RANGE,
+    TT_LIMIT_NOT_STOPPED, TT_LIMIT_INVALID_FEEDBACK, TT_LIMIT_BUSY
+};
+typedef struct {
+    uint8_t axis,result,flags,alarm;
+    int32_t limit_lower,limit_upper;
+    uint16_t request_id;
+} TT_LimitReply;
+void TT_EncodeLimitReply(uint8_t out[TT_LIMIT_REPLY_SIZE],const TT_LimitReply *reply);
+#define TT_PROTECTION_C4_SIZE 20u
+#define TT_PROTECTION_QUERY_SIZE 12u
+#define TT_PROTECTION_REPLY_SIZE 32u
+#define TT_PROTECTION_THRESHOLD_MAX 100000u
+enum {
+    TT_PROTECTION_NO_ALARM, TT_PROTECTION_POSITION_ERROR, TT_PROTECTION_SPEED,
+    TT_PROTECTION_ACCELERATION, TT_PROTECTION_FEEDBACK_ALARM
+};
+enum {
+    TT_PROTECTION_POSITION_ERROR_ENABLED = 1u << 0,
+    TT_PROTECTION_SPEED_ENABLED = 1u << 1,
+    TT_PROTECTION_ACCELERATION_ENABLED = 1u << 2
+};
+enum {
+    TT_PROTECTION_OK, TT_PROTECTION_INVALID_AXIS, TT_PROTECTION_INVALID_RANGE,
+    TT_PROTECTION_NOT_STOPPED, TT_PROTECTION_INVALID_FEEDBACK, TT_PROTECTION_BUSY
+};
+typedef struct {
+    uint8_t axis,result,flags,alarm;
+    uint32_t threshold[3]; /* 位置误差、速度、加速度，单位0.01。 */
+    uint16_t request_id;
+    uint32_t trip_value; /* 触发时的实测值，单位0.01。无报警或反馈无效时为0。 */
+} TT_ProtectionReply;
+void TT_EncodeProtectionReply(uint8_t out[TT_PROTECTION_REPLY_SIZE],const TT_ProtectionReply *reply);
+#define TT_DIRECTION_CONFIG_SIZE 20u
+#define TT_DIRECTION_QUERY_SIZE 12u
+#define TT_DIRECTION_REPLY_SIZE 16u
+enum {
+    TT_DIRECTION_OK, TT_DIRECTION_INVALID_AXIS, TT_DIRECTION_INVALID_VALUE,
+    TT_DIRECTION_NOT_STOPPED, TT_DIRECTION_INVALID_FEEDBACK, TT_DIRECTION_BUSY,
+    TT_DIRECTION_LIMITS_ACTIVE
+};
+typedef struct {
+    uint8_t axis,result,operation,da,measurement,rearm_blocked;
+    uint16_t request_id;
+} TT_DirectionReply;
+void TT_EncodeDirectionReply(uint8_t out[TT_DIRECTION_REPLY_SIZE],const TT_DirectionReply *reply);
+#define TT_OVERSHOOT_REPORT_SIZE 24u
+enum {
+    TT_OVERSHOOT_NONE, TT_OVERSHOOT_TRACKING, TT_OVERSHOOT_COMPLETE,
+    TT_OVERSHOOT_INTERRUPTED, TT_OVERSHOOT_FEEDBACK_GAP
+};
+typedef struct {
+    uint8_t axis,state; /* Axis uses the 1-based document address. */
+    uint32_t move_id,target_1e5,peak_1e7;
+} TT_OvershootReport;
+void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_OvershootReport *report);
 #define TT_DISPLAY_SIZE 32u
 /* D7 display-only frame: both controlled axes, 100Hz, 10ms means. */
 typedef struct {

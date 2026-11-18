@@ -27,6 +27,7 @@ GPIO_PinState enablePin=GPIO_PIN_RESET;
 GPIO_PinState enablePin0=GPIO_PIN_RESET;
 uint16_t dacCodes[3];
 unsigned dacWrites[3];
+bool dacFlips[3];
 bool invalidHardwareWrite;
 bool fpgaReady=true;
 FPGA_IO_Enc_t &axisEncoder(uint8_t axis){return axis==2?encoder:auxiliaryEncoders[axis];}
@@ -115,11 +116,48 @@ void HAL_GPIO_WritePin(void *port,uint16_t pin,GPIO_PinState state){
 }
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t channel){return channel==2u?&encoder:&auxiliaryEncoders[channel];}
 uint32_t FPGA_IO_ENC_Position(uint8_t channel){return FPGA_IO_ENC_Data(channel)->position;}
+uint8_t FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t){return 0u;}
+uint8_t FPGA_IO_ENC_RestoreMechanicalZero(uint8_t axis,uint32_t offset){
+    if((axis!=0u&&axis!=2u)||offset>FPGA_IO_ENC_CONTROL_POSITION_MASK||!fpgaReady)return 0u;
+    auto &sample=axisEncoder(axis);
+    sample.position=(sample.position+sample.mechanical_zero-offset)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+    sample.mechanical_zero=offset;
+    return 1u;
+}
+uint8_t FPGA_IO_DirectionAxis(uint8_t axis,uint8_t measurement){
+    if((axis!=0u&&axis!=2u)||measurement>1u)return 0u;
+    const bool original=axis==2u&&(measurement?FPGA_IO_CH2_REVERSE_COORDINATE:FPGA_IO_CH2_REVERSE_DAC);
+    const bool flipped=measurement?axisEncoder(axis).direction_reversed:dacFlips[axis];
+    return original!=flipped?2u:1u;
+}
+uint8_t FPGA_IO_SetDirectionAxis(uint8_t axis,uint8_t measurement,uint8_t direction){
+    const uint8_t current=FPGA_IO_DirectionAxis(axis,measurement);
+    if(!fpgaReady||!current||(direction!=1u&&direction!=2u))return 0u;
+    if(direction==current)return 1u;
+    if(!measurement)dacFlips[axis]=!dacFlips[axis];
+    else{
+        auto &e=axisEncoder(axis);
+        e.position=(0u-e.position)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        e.mechanical_zero=(0u-e.mechanical_zero)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        e.direction_reversed^=1u;
+    }
+    return 1u;
+}
+uint8_t FPGA_IO_DirectionsMatchedAxis(uint8_t axis){
+    return (axis==0u||axis==2u)&&dacFlips[axis]==bool(axisEncoder(axis).direction_reversed);
+}
+float FPGA_IO_DAC_Voltage(uint8_t axis,float voltage){
+    return FPGA_IO_DirectionAxis(axis,0u)==2u?-voltage:voltage;
+}
 uint16_t Uart_rxData_get(int,uint8_t *bytes,uint16_t size){
     const auto n=qMin(int(size),uartRx.size());std::memcpy(bytes,uartRx.constData(),size_t(n));uartRx.remove(0,n);return uint16_t(n);
 }
 int Uart_tx_busy(int){return 0;}
-void Uart_send(int,uint8_t *bytes,uint16_t size){uartTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);}
+uint8_t Uart_try_send(int,const uint8_t *bytes,uint16_t size){
+    uartTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);
+    return 1u;
+}
+void Uart_send(int uart,uint8_t *bytes,uint16_t size){(void)Uart_try_send(uart,bytes,size);}
 uint32_t App_Timer1_GetTick(void){return appTick;}
 void App_Watchdog_ReportMainProgress(void){}
 int FPGA_IO_DAC_Set(uint8_t channel,uint16_t code){if(channel!=0&&channel!=2){invalidHardwareWrite=true;return -1;}dacCodes[channel]=code;++dacWrites[channel];return 0;}
@@ -134,7 +172,64 @@ private slots:
         uartRx.clear();uartTx.clear();appTick=0;velocityMode=1;
         enablePin=enablePin0=GPIO_PIN_RESET;invalidHardwareWrite=false;
         std::memset(dacCodes,0,sizeof(dacCodes));std::memset(dacWrites,0,sizeof(dacWrites));
+        std::memset(dacFlips,0,sizeof(dacFlips));
         VelCtrl_InitAxis(0);VelCtrl_SetShapeAxis(0,0);PosCtrl_InitAxis(0);VelCtrl_Init();PosCtrl_Init();Binary_Init();
+    }
+
+    void orientationChangePreservesVelocityHistoryAndInhibitsUnmatchedEnable(){
+        constexpr uint8_t axis=2u;
+        auto &e=axisEncoder(axis);
+        e.position=1000u;
+        tickAxis(axis);
+        for(int i=0;i<12;++i){++e.position;tickAxis(axis);}
+        const float speed=axisStatus(axis).vel_dps;
+        QVERIFY(speed>0.f&&speed<.1f);
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis,1u,uint8_t(3u-FPGA_IO_DirectionAxis(axis,1u))),uint8_t(1));
+        VelCtrl_RebaseFeedbackAxis(axis);
+        QCOMPARE(axisStatus(axis).vel_dps,-speed);
+        QCOMPARE(VelCtrl_EnableAxis(axis,1),-1);
+        QCOMPARE(enablePin,GPIO_PIN_RESET);
+        QCOMPARE(FPGA_IO_SetDirectionAxis(axis,0u,uint8_t(3u-FPGA_IO_DirectionAxis(axis,0u))),uint8_t(1));
+        --e.position;tickAxis(axis);
+        VelCtrl_Diagnostics_t diagnostic;
+        VelCtrl_GetDiagnosticsAxis(axis,&diagnostic);
+        QVERIFY(std::abs(diagnostic.raw_velocity+360000.f/VEL_CTRL_ENC_MODULO)<1e-7f);
+        QCOMPARE(VelCtrl_EnableAxis(axis,1),0);
+    }
+
+    void pairedDirectionsPreserveCh0PhysicalFeedforward(){
+#if defined(VEL_CTRL_CH0_ANGLE_FF_ENABLE) && VEL_CTRL_CH0_ANGLE_FF_ENABLE && !VEL_CTRL_CH0_PID_CORE
+        constexpr uint8_t axis=0u;
+        constexpr uint32_t mask=FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        uint16_t originalCode=0u;
+        for(bool reversed:{false,true}){
+            init();
+            auto &e=axisEncoder(axis);
+            setAxisAngle(axis,30.0);
+            uint32_t count=e.position;
+            if(reversed){
+                QCOMPARE(FPGA_IO_SetDirectionAxis(axis,1u,2u),uint8_t(1));
+                QCOMPARE(FPGA_IO_SetDirectionAxis(axis,0u,2u),uint8_t(1));
+            }
+            QCOMPARE(VelCtrl_SetPidAxis(axis,0.f,0.f,0.f),0);
+            VelCtrl_SetAccelerationAxis(axis,100000.f);
+            VelCtrl_SetTargetAxis(axis,reversed?-1.f:1.f);
+            tickAxis(axis);
+            QCOMPARE(VelCtrl_EnableAxis(axis,1),0);
+            for(int i=0;i<25;++i){
+                count=(count+93u)&mask; // Same physical motion in both passes.
+                e.position=reversed?(0u-count)&mask:count;
+                tickAxis(axis);
+            }
+            if(reversed)QCOMPARE(dacCodes[axis],originalCode);
+            else{
+                originalCode=dacCodes[axis];
+                QVERIFY(originalCode!=uint16_t(0x8000));
+            }
+        }
+#else
+        QSKIP("CH0 angle feedforward in the commissioned PID is disabled in this build");
+#endif
     }
 
     void pidStorageLoadsRealControllersWithoutEnable(){

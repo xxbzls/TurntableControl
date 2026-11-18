@@ -20,8 +20,25 @@
 #define STOP_SPEED_DPS 0.1f
 #define COMMAND_ZERO_DPS 0.0001f
 #define STEADY_TIME_MS 50u
+#define ANGLE_LIMIT_REJECTED 19u
+#define ANGLE_LIMIT_FEEDBACK_ERROR 20u
+#define ANGLE_LIMIT_MAX_SAMPLE_SPAN 20u
+#define ANGLE_LIMIT_RECOVERY_NOISE_COUNTS 8
+#define ANGLE_LIMIT_SCALE 100000.0
+#define ANGLE_LIMIT_HALF_TURN 18000000
+#define ANGLE_LIMIT_STATUS_MS 1000u
+#define PROTECTION_TRIPPED 21u
+#define DIRECTION_UNMATCHED 22u
+#define OVERSHOOT_SETTLE_MS 1000u
+#define OVERSHOOT_LIVE_REPORT_MS 500u
+#define OVERSHOOT_IDLE_REPORT_MS 1000u
+#define PROTECTION_MAX_SAMPLE_SPAN 20u
+#define PROTECTION_ACCEL_WINDOW_MS 10u
+#define PROTECTION_ACCEL_HISTORY_MS (2u*PROTECTION_ACCEL_WINDOW_MS)
+#define PROTECTION_STATUS_MS 1000u
 #define CAPTURE_HOLD_QUALIFY_MS 10000u
 #define CAPTURE_HOLD_ERROR_DEG (0.6 / 3600.0)
+#define STORAGE_SECTION_BIT(section) (1u<<((section)-1u))
 typedef struct {
     uint8_t motion_mode,velocity_mode,last_error;
     uint16_t speed_stable_ms;
@@ -31,6 +48,56 @@ static AxisState axis_state[3];
 static TT_Parser parser;
 static TT_Event queue[COMMAND_QUEUE_SIZE];
 static volatile uint8_t queue_read,queue_write,urgent_stop_mask;
+static TT_ZeroReply zero_replies[COMMAND_QUEUE_SIZE];
+static volatile uint8_t zero_reply_read,zero_reply_write;
+static uint8_t zero_reply_frame[TT_ZERO_REPLY_SIZE];
+typedef struct {
+    int64_t angle_count,recovery_best_count;
+    int32_t lower,upper;
+    uint32_t last_count;
+    uint16_t last_seq;
+    uint8_t flags,alarm,recovery_armed,stale_ticks,tracking_lost,needs_seed,coordinate_error;
+} AngleLimit;
+
+static AngleLimit angle_limit[3];
+static TT_LimitReply limit_replies[COMMAND_QUEUE_SIZE];
+static volatile uint8_t limit_reply_read,limit_reply_write;
+static uint8_t limit_reply_frame[TT_LIMIT_REPLY_SIZE];
+static uint8_t limit_status_pending,limit_status_next;
+static uint32_t limit_status_tick[3];
+typedef struct {
+    uint32_t threshold[3],trip_value,last_count,last_tick;
+    double speed;
+    int64_t recent_delta,prior_delta;
+    int32_t acceleration_deltas[PROTECTION_ACCEL_HISTORY_MS];
+    uint16_t last_seq;
+    uint8_t flags,alarm,sample_count,acceleration_head,acceleration_count;
+} Protection;
+
+static Protection protection[3];
+static TT_ProtectionReply protection_replies[COMMAND_QUEUE_SIZE];
+static volatile uint8_t protection_reply_read,protection_reply_write;
+static uint8_t protection_reply_frame[TT_PROTECTION_REPLY_SIZE];
+static uint8_t protection_status_pending,protection_status_next;
+static uint32_t protection_status_tick[3];
+static TT_DirectionReply direction_replies[COMMAND_QUEUE_SIZE];
+static volatile uint8_t direction_reply_read,direction_reply_write;
+static uint8_t direction_reply_frame[TT_DIRECTION_REPLY_SIZE];
+
+typedef struct {
+    int64_t travel_count;
+    double goal_offset,peak;
+    float target;
+    uint32_t move_id,last_count,last_tick;
+    uint16_t last_seq,settled_ms;
+    int8_t direction;
+    uint8_t state,sampled;
+} Overshoot;
+
+static Overshoot overshoot[3];
+static uint8_t overshoot_pending,overshoot_next_axis;
+static uint32_t overshoot_report_tick[3];
+static uint8_t overshoot_frame[TT_OVERSHOOT_REPORT_SIZE];
 static uint8_t debug_enabled,debug_rate,next_debug_axis;
 static uint32_t last_feedback_tick,last_debug_tick;
 static uint16_t previous_seq[3],freeze_ms[3];
@@ -85,16 +152,26 @@ static uint8_t next_parameter_axis;
 static volatile uint8_t storage_busy,storage_job,storage_reply_pending;
 static uint32_t storage_requested_tick;
 static float storage_pid[6];
+static PIDStore_AxisSettings storage_settings;
+static uint8_t storage_applied_sections[3];
 static TT_StorageStatus storage_reply;
 static uint8_t storage_frame[TT_STORAGE_SIZE];
 uint8_t Binary_PersistenceActive(void){return storage_job==2u;}
 
 static uint8_t reported_error(unsigned axis){
     if(!FPGA_IO_Ready()||FPGA_IO_Fault())return 8u;
+    if(angle_limit[axis].tracking_lost||angle_limit[axis].needs_seed||angle_limit[axis].coordinate_error)
+        return ANGLE_LIMIT_FEEDBACK_ERROR;
+    if(protection[axis].alarm!=TT_PROTECTION_NO_ALARM)return PROTECTION_TRIPPED;
+    if((axis==0u||axis==2u)&&!FPGA_IO_DirectionsMatchedAxis((uint8_t)axis))
+        return DIRECTION_UNMATCHED;
     return axis_state[axis].last_error;
 }
 static void storage_status(uint8_t result){
     PIDStore_Status status;PIDStore_GetStatus(&status);storage_reply.result=result;
+    storage_reply.format=2u;
+    storage_reply.saved_sections=PIDStore_SavedSections(storage_reply.axis);
+    storage_reply.loaded_sections=storage_applied_sections[storage_reply.axis];
     storage_reply.generation=status.generation;storage_reply.boot_generation=status.boot_generation;storage_reply.saved_mask=status.saved_mask;storage_reply.loaded_mask=status.loaded_mask;
     storage_reply.health=status.health;storage_reply.slot=status.slot;storage_reply.hal_error=status.hal_error;storage_reply.bad_slots=status.bad_slots;storage_reply.busy=storage_busy;
     storage_reply.revision=axis_state[storage_reply.axis].revision;
@@ -106,18 +183,74 @@ static int storage_outputs_disabled(void){
         if(v.enabled||c.enable_pending||fabsf(v.vel_dps)>.1f||fabsf(v.out_v)>.0001f)return 0;
     }return 1;
 }
+static uint32_t zero_in_direction(uint32_t offset,uint8_t from,uint8_t to){
+    return from==to?offset:(0u-offset)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+}
+static int storage_basis_matches(uint8_t axis,uint8_t section,const FPGA_IO_Enc_t *sample,
+                                 uint8_t measurement){
+    PIDStore_AxisSettings saved={0};
+    const uint8_t sections=PIDStore_SavedSections(axis);
+    PIDStore_GetAxisSettings(axis,&saved);
+    const uint8_t factory_measurement=sample->direction_reversed?(uint8_t)(3u-measurement):measurement;
+    const uint8_t saved_measurement=(sections&STORAGE_SECTION_BIT(PID_STORE_SECTION_DIRECTIONS))?
+        saved.directions.measurement:factory_measurement;
+    const uint32_t saved_zero=(sections&STORAGE_SECTION_BIT(PID_STORE_SECTION_ZERO))?
+        zero_in_direction(saved.mechanical_zero,saved.zero_measurement,saved_measurement):0u;
+
+    /* Enabled limits must be bound to the same reference used after power-up. */
+    if(section==PID_STORE_SECTION_LIMITS)
+        return !angle_limit[axis].flags||
+            (measurement==saved_measurement&&sample->mechanical_zero==saved_zero);
+    if(!saved.limit_flags)return 1;
+    if(section==PID_STORE_SECTION_ZERO)
+        return zero_in_direction(sample->mechanical_zero,measurement,saved_measurement)==saved_zero;
+    return measurement==saved_measurement;
+}
 static void storage_request(const TT_Event *e){
-    unsigned a;VelCtrl_Config_t v;
+    unsigned a;
     if(e->axis!=1&&e->axis!=3){reject_all(1u);return;}a=e->axis-1u;
     if(storage_busy||storage_reply_pending){reject_axis(a,11u);return;}
     memset(&storage_reply,0,sizeof(storage_reply));storage_reply.axis=(uint8_t)a;storage_reply.operation=e->selector;storage_reply.token=e->storage_token;
-    if(e->selector>1u){reject_axis(a,2u);return;}
+    if(e->selector>PID_STORE_SECTION_DIRECTIONS){reject_axis(a,2u);return;}
     if(e->selector==0u){storage_status(0);storage_reply_pending=1;return;}
     /* Candidate gains have different units: never overwrite legacy Flash PID. */
-    if(PosCtrl_DirectAxis((uint8_t)a)){storage_status(2);storage_reply_pending=1;reject_axis(a,16u);return;}
+    if(e->selector==PID_STORE_SECTION_PID&&PosCtrl_DirectAxis((uint8_t)a)){
+        storage_status(2);storage_reply_pending=1;reject_axis(a,16u);return;
+    }
     if(e->storage_revision!=axis_state[a].revision){storage_status(5);storage_reply_pending=1;return;}
     if(!storage_outputs_disabled()||capture.state==1||capture.state==2||capture.download_pending){storage_status(2);storage_reply_pending=1;return;}
-    VelCtrl_GetConfigAxis((uint8_t)a,&v);storage_pid[0]=v.kp;storage_pid[1]=v.ki;storage_pid[2]=v.kd;PosCtrl_GetPidAxis((uint8_t)a,storage_pid+3);
+    if(e->selector==PID_STORE_SECTION_PID){
+        VelCtrl_Config_t v;
+        VelCtrl_GetConfigAxis((uint8_t)a,&v);
+        storage_pid[0]=v.kp;storage_pid[1]=v.ki;storage_pid[2]=v.kd;
+        PosCtrl_GetPidAxis((uint8_t)a,storage_pid+3);
+    }else if(e->selector==PID_STORE_SECTION_PROTECTION){
+        memcpy(storage_settings.protection_threshold,protection[a].threshold,sizeof(storage_settings.protection_threshold));
+        storage_settings.protection_flags=protection[a].flags;
+    }else{
+        const AngleLimit *const limit=&angle_limit[a];
+        const uint8_t measurement=FPGA_IO_DirectionAxis((uint8_t)a,1u);
+        const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data((uint8_t)a);
+        const int enabled_limits=e->selector==PID_STORE_SECTION_LIMITS&&limit->flags;
+        if(!FPGA_IO_Ready()||FPGA_IO_Fault()||
+           (e->selector==PID_STORE_SECTION_DIRECTIONS&&!FPGA_IO_DirectionsMatchedAxis((uint8_t)a))||
+           (e->selector==PID_STORE_SECTION_ZERO&&limit->coordinate_error)||
+           (enabled_limits&&(limit->tracking_lost||limit->needs_seed||limit->coordinate_error||limit->stale_ticks))){
+            storage_status(3);storage_reply_pending=1;return;
+        }
+        if(!storage_basis_matches((uint8_t)a,e->selector,sample,measurement)){
+            storage_status(7);storage_reply_pending=1;return;
+        }
+        storage_settings.directions.da=FPGA_IO_DirectionAxis((uint8_t)a,0u);
+        storage_settings.directions.measurement=measurement;
+        storage_settings.mechanical_zero=sample->mechanical_zero;
+        storage_settings.zero_measurement=measurement;
+        storage_settings.lower=limit->lower;
+        storage_settings.upper=limit->upper;
+        storage_settings.limit_flags=limit->flags;
+        storage_settings.limit_zero=limit->flags?sample->mechanical_zero:0u;
+        storage_settings.limit_measurement=limit->flags?measurement:0u;
+    }
     storage_requested_tick=App_Timer1_GetTick();storage_busy=1;storage_job=1;
     /* Never replay old regular work after the Flash maintenance window. */
     queue_read=queue_write;
@@ -126,7 +259,8 @@ void Binary_PersistenceTask(void){
     uint8_t bytes[USART_MAX_SEND_LEN];uint32_t mask;unsigned i;int rc;
     if(storage_job!=1u||(uint32_t)(App_Timer1_GetTick()-storage_requested_tick)<2u)return;
     storage_job=2;
-    rc=storage_outputs_disabled()?PIDStore_SaveAxis(storage_reply.axis,storage_pid):-1;
+    rc=storage_outputs_disabled()?
+        PIDStore_SaveSection(storage_reply.axis,storage_reply.operation,storage_pid,&storage_settings):-1;
     /* Discard partial/queued traffic received while servicing Flash. */
     /* RX FIFO holds up to 20 x 500B; 64 x 300B drains its full capacity. */
     for(i=0;i<64u&&Uart_rxData_get(UART_RS422_1,bytes,sizeof(bytes));++i){}
@@ -283,12 +417,87 @@ static int axis_stopped(unsigned a,const VelCtrl_Status_t *vc,const PosCtrl_Stat
     return 1;
 }
 uint8_t Binary_VelocityMode(uint8_t a){return controlled(a)?axis_state[a].velocity_mode:1u;}
+#if TT_BINARY_PROTOCOL
+static int restore_boot_directions(uint8_t axis,PIDStore_Directions saved_directions){
+    if(!FPGA_IO_DirectionsMatchedAxis(axis))return 0;
+    const uint8_t da=FPGA_IO_DirectionAxis(axis,0u);
+    const uint8_t measurement=FPGA_IO_DirectionAxis(axis,1u);
+    /* FPGA and controller initialization completed, but TIM1 has not started.
+     * The stored pair must still match the polarity of this calibration. */
+    if(saved_directions.da==da&&saved_directions.measurement==measurement)return 1;
+    if(saved_directions.da==da||saved_directions.measurement==measurement||
+       !FPGA_IO_SetDirectionAxis(axis,0u,saved_directions.da))return 0;
+    if(FPGA_IO_SetDirectionAxis(axis,1u,saved_directions.measurement))return 1;
+    (void)FPGA_IO_SetDirectionAxis(axis,0u,da);
+    return 0;
+}
+static void load_boot_axis_settings(uint8_t axis){
+    PIDStore_AxisSettings saved_settings;
+    if(!PIDStore_GetAxisSettings(axis,&saved_settings))return;
+    const uint8_t sections=PIDStore_SavedSections(axis);
+    uint8_t *const applied=&storage_applied_sections[axis];
+    AngleLimit *const limit=&angle_limit[axis];
+    if(sections&STORAGE_SECTION_BIT(PID_STORE_SECTION_PROTECTION)){
+        Protection *const guard=&protection[axis];
+        memcpy(guard->threshold,saved_settings.protection_threshold,sizeof(guard->threshold));
+        guard->flags=saved_settings.protection_flags;
+        *applied|=STORAGE_SECTION_BIT(PID_STORE_SECTION_PROTECTION);
+    }
+    if(sections&STORAGE_SECTION_BIT(PID_STORE_SECTION_LIMITS)){
+        limit->flags=saved_settings.limit_flags;
+        limit->lower=saved_settings.lower;limit->upper=saved_settings.upper;
+    }
+    if(sections&STORAGE_SECTION_BIT(PID_STORE_SECTION_DIRECTIONS)){
+        if(!restore_boot_directions(axis,saved_settings.directions)){
+            limit->coordinate_error=1u;
+            return;
+        }
+        *applied|=STORAGE_SECTION_BIT(PID_STORE_SECTION_DIRECTIONS);
+    }
+    const uint8_t measurement=FPGA_IO_DirectionAxis(axis,1u);
+    uint32_t offset=0u;
+    if(sections&STORAGE_SECTION_BIT(PID_STORE_SECTION_ZERO)){
+        offset=zero_in_direction(saved_settings.mechanical_zero,saved_settings.zero_measurement,measurement);
+        if(!FPGA_IO_ENC_RestoreMechanicalZero(axis,offset)){
+            limit->coordinate_error=1u;
+            return;
+        }
+        *applied|=STORAGE_SECTION_BIT(PID_STORE_SECTION_ZERO);
+    }
+    if(limit->flags&&(saved_settings.limit_measurement!=measurement||saved_settings.limit_zero!=offset)){
+        limit->coordinate_error=1u;
+        return;
+    }
+    *applied|=sections&STORAGE_SECTION_BIT(PID_STORE_SECTION_LIMITS);
+    limit->needs_seed=limit->flags!=0u;
+}
+#endif
 void Binary_Init(void){
     unsigned a;float boot_pid[6];TT_ParserInit(&parser);queue_read=queue_write=urgent_stop_mask=0;
+    zero_reply_read=zero_reply_write=0u;
+    limit_reply_read=limit_reply_write=0u;
+    memset(angle_limit,0,sizeof(angle_limit));
+    memset(limit_status_tick,0,sizeof(limit_status_tick));
+    limit_status_pending=5u;limit_status_next=0u;
+    protection_reply_read=protection_reply_write=0u;
+    direction_reply_read=direction_reply_write=0u;
+    memset(overshoot,0,sizeof(overshoot));
+    memset(overshoot_report_tick,0,sizeof(overshoot_report_tick));
+    overshoot_pending=5u;overshoot_next_axis=0u;
+    memset(protection,0,sizeof(protection));
+    memset(protection_status_tick,0,sizeof(protection_status_tick));
+    protection_status_pending=5u;protection_status_next=0u;
     storage_busy=storage_job=storage_reply_pending=0;memset(&storage_reply,0,sizeof(storage_reply));PIDStore_Init();
-    for(a=0;a<=2;a+=2)if(PIDStore_LoadAxis((uint8_t)a,boot_pid)){
-        VelCtrl_SetPidAxis((uint8_t)a,boot_pid[0],boot_pid[1],boot_pid[2]);
-        if(!PosCtrl_DirectAxis((uint8_t)a))PosCtrl_SetPidPAxis((uint8_t)a,boot_pid[3],boot_pid[4],boot_pid[5]);
+    memset(storage_applied_sections,0,sizeof(storage_applied_sections));
+    for(a=0;a<=2;a+=2){
+#if TT_BINARY_PROTOCOL
+        load_boot_axis_settings((uint8_t)a);
+#endif
+        if(PIDStore_LoadAxis((uint8_t)a,boot_pid)){
+            VelCtrl_SetPidAxis((uint8_t)a,boot_pid[0],boot_pid[1],boot_pid[2]);
+            if(!PosCtrl_DirectAxis((uint8_t)a))PosCtrl_SetPidPAxis((uint8_t)a,boot_pid[3],boot_pid[4],boot_pid[5]);
+            storage_applied_sections[a]|=STORAGE_SECTION_BIT(PID_STORE_SECTION_PID);
+        }
     }
     memset(axis_state,0,sizeof(axis_state));memset(&capture,0,sizeof(capture));
     parameter_pending=5;last_parameter_tick=0;next_parameter_axis=0;
@@ -301,14 +510,646 @@ void Binary_Init(void){
 }
 /* A stop cancels only queued work belonging to its own axis. It has a separate
  * mailbox so a full regular queue cannot reject a stop or stop the other axis. */
-static void cancel_queued_axis(unsigned a){
+static void cancel_queued_axis(unsigned a,int cancel_parameters){
     uint8_t i;for(i=queue_read;i!=queue_write;i=(uint8_t)((i+1u)%COMMAND_QUEUE_SIZE)){
         if(queue[i].kind==0)queue[i].command[a].opcode=0;
-        else if((queue[i].kind==0xd1||queue[i].kind==0xc6||queue[i].kind==0xd3||queue[i].kind==0xd6)&&queue[i].axis==a+1u){
+        else if(cancel_parameters&&queue[i].axis==a+1u&&
+                (queue[i].kind==0xd1||queue[i].kind==0xc6||queue[i].kind==0xd3||
+                 queue[i].kind==0xd6||queue[i].kind==0xc4||queue[i].kind==0xc8||
+                 queue[i].kind==0xc9)){
             memset(&queue[i],0,sizeof(queue[i]));
         }
     }
 }
+/* Called by TIM1 or with its interrupt masked; never apply a zero without
+ * space to acknowledge its request ID. */
+static TT_ZeroReply *reserve_zero_reply(const TT_Event *event)
+{
+    const uint8_t next=(uint8_t)((zero_reply_write+1u)%COMMAND_QUEUE_SIZE);
+    if(next==zero_reply_read)return NULL;
+    TT_ZeroReply *const reply=&zero_replies[zero_reply_write];
+    reply->axis=event->axis;
+    reply->request_id=event->zero_request_id;
+    reply->result=TT_ZERO_BUSY;
+    zero_reply_write=next;
+    return reply;
+}
+
+static void fill_limit_reply(TT_LimitReply *reply,uint8_t wire_axis,
+                             uint16_t request_id,uint8_t result)
+{
+    memset(reply,0,sizeof(*reply));
+    reply->axis=wire_axis;
+    reply->request_id=request_id;
+    reply->result=result;
+    if(wire_axis==1u||wire_axis==3u){
+        const AngleLimit *const limit=&angle_limit[wire_axis-1u];
+        reply->flags=limit->flags;
+        reply->alarm=limit->alarm;
+        reply->limit_lower=limit->lower;
+        reply->limit_upper=limit->upper;
+    }
+}
+
+/* TIM1 or main with its interrupt masked. Do not mutate without a response slot. */
+static TT_LimitReply *reserve_limit_reply(const TT_Event *event)
+{
+    const uint8_t next=(uint8_t)((limit_reply_write+1u)%COMMAND_QUEUE_SIZE);
+    if(next==limit_reply_read)return NULL;
+    TT_LimitReply *const reply=&limit_replies[limit_reply_write];
+    fill_limit_reply(reply,event->axis,event->limit_request_id,TT_LIMIT_BUSY);
+    limit_reply_write=next;
+    return reply;
+}
+
+static int32_t signed_position_delta(uint32_t position,uint32_t previous)
+{
+    const uint32_t count=(position-previous)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+    const uint32_t modulo=FPGA_IO_ENC_CONTROL_POSITION_MASK+1u;
+    return count<modulo/2u?(int32_t)count:(int32_t)count-(int32_t)modulo;
+}
+
+static double limit_angle(const AngleLimit *limit)
+{
+    return (double)limit->angle_count*360.0/(FPGA_IO_ENC_CONTROL_POSITION_MASK+1u);
+}
+
+static double lower_angle(const AngleLimit *limit){return (double)limit->lower/ANGLE_LIMIT_SCALE;}
+static double upper_angle(const AngleLimit *limit){return (double)limit->upper/ANGLE_LIMIT_SCALE;}
+
+static uint8_t limit_side(const AngleLimit *limit,double angle)
+{
+    if((limit->flags&TT_LIMIT_LOWER)&&angle<=lower_angle(limit))return TT_LIMIT_LOWER_ALARM;
+    if((limit->flags&TT_LIMIT_UPPER)&&angle>=upper_angle(limit))return TT_LIMIT_UPPER_ALARM;
+    return TT_LIMIT_NO_ALARM;
+}
+
+static int outside_limits(const AngleLimit *limit,double angle)
+{
+    return ((limit->flags&TT_LIMIT_LOWER)&&angle<lower_angle(limit))||
+           ((limit->flags&TT_LIMIT_UPPER)&&angle>upper_angle(limit));
+}
+
+static void limit_update_alarm(uint8_t axis,uint8_t side)
+{
+    AngleLimit *const limit=&angle_limit[axis];
+    if(limit->alarm==side)return;
+    limit->alarm=side;
+    limit->recovery_armed=0u;
+    limit_status_pending|=(uint8_t)(1u<<axis);
+}
+
+static void stop_axis_on_fault(uint8_t axis,uint8_t error)
+{
+    angle_limit[axis].recovery_armed=0u;
+    cancel_queued_axis(axis,0);
+    VelCtrl_StopFaultAxis(axis);
+    axis_state[axis].speed_stable_ms=0u;
+    reject_axis(axis,error);
+    parameter_pending|=(uint8_t)(1u<<axis);
+}
+
+static int axis_enabled_or_pending(uint8_t axis)
+{
+    VelCtrl_Status_t status;
+    VelCtrl_Config_t config;
+    VelCtrl_GetStatusAxis(axis,&status);
+    VelCtrl_GetConfigAxis(axis,&config);
+    return status.enabled||config.enable_pending;
+}
+
+static void limit_handle_unusable_feedback(uint8_t axis,int lost_continuity)
+{
+    AngleLimit *const limit=&angle_limit[axis];
+    const int enabled=axis_enabled_or_pending(axis);
+    if(lost_continuity&&!limit->tracking_lost){
+        limit->tracking_lost=1u;
+        if(!enabled){
+            cancel_queued_axis(axis,0);
+            reject_axis(axis,ANGLE_LIMIT_FEEDBACK_ERROR);
+            parameter_pending|=(uint8_t)(1u<<axis);
+        }
+    }
+    if(enabled)stop_axis_on_fault(axis,ANGLE_LIMIT_FEEDBACK_ERROR);
+}
+
+static int limit_recovery_moved_outward(AngleLimit *limit,uint8_t side)
+{
+    const int64_t inward=side==TT_LIMIT_LOWER_ALARM?
+        limit->angle_count-limit->recovery_best_count:
+        limit->recovery_best_count-limit->angle_count;
+    if(inward>0)limit->recovery_best_count=limit->angle_count;
+    return inward< -ANGLE_LIMIT_RECOVERY_NOISE_COUNTS;
+}
+
+static void limit_seed(AngleLimit *limit,const FPGA_IO_Enc_t *sample)
+{
+    limit->angle_count=signed_position_delta(sample->position,0u);
+    limit->last_count=sample->position;
+    limit->last_seq=sample->sample_seq;
+    limit->needs_seed=0u;
+}
+
+static void monitor_angle_limit(uint8_t axis)
+{
+    AngleLimit *const limit=&angle_limit[axis];
+    if(!limit->flags)return;
+    if(limit->tracking_lost||limit->coordinate_error){
+        limit_handle_unusable_feedback(axis,0);
+        return;
+    }
+
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    const int fresh=FPGA_IO_Ready()&&!FPGA_IO_Fault()&&VelCtrl_FeedbackFreshAxis(axis)&&
+                    FPGA_IO_ENC_FeedbackValid(sample);
+    if(limit->needs_seed){
+        if(!fresh){
+            limit_handle_unusable_feedback(axis,0);
+            return;
+        }
+        limit_seed(limit,sample);
+    }else{
+        if(!fresh||sample->sample_seq==limit->last_seq){
+            ++limit->stale_ticks;
+            limit_handle_unusable_feedback(axis,limit->stale_ticks>ANGLE_LIMIT_MAX_SAMPLE_SPAN);
+            return;
+        }
+        const uint16_t span=(uint16_t)(sample->sample_seq-limit->last_seq);
+        if(span>ANGLE_LIMIT_MAX_SAMPLE_SPAN||limit->stale_ticks>=ANGLE_LIMIT_MAX_SAMPLE_SPAN){
+            limit_handle_unusable_feedback(axis,1);
+            return;
+        }
+        limit->stale_ticks=0u;
+        limit->angle_count+=signed_position_delta(sample->position,limit->last_count);
+        limit->last_count=sample->position;
+        limit->last_seq=sample->sample_seq;
+    }
+    const uint8_t side=limit_side(limit,limit_angle(limit));
+    const uint8_t prior_side=limit->alarm;
+    limit_update_alarm(axis,side);
+    if(side==TT_LIMIT_NO_ALARM)return;
+
+    if(!limit->recovery_armed||limit_recovery_moved_outward(limit,side)){
+        if(axis_enabled_or_pending(axis))stop_axis_on_fault(axis,ANGLE_LIMIT_REJECTED);
+        else if(side!=prior_side)cancel_queued_axis(axis,0);
+    }
+}
+
+static int axis_at_rest(const VelCtrl_Status_t *status)
+{
+    return fabsf(status->vel_dps)<=STOP_SPEED_DPS&&fabsf(status->out_v)<=.0001f;
+}
+
+static uint8_t apply_limit_request(const TT_Event *event)
+{
+    if(event->axis!=1u&&event->axis!=3u)return TT_LIMIT_INVALID_AXIS;
+    if(event->kind==0xd9&&event->selector==TT_LIMIT_QUERY)return TT_LIMIT_OK;
+    if(storage_busy||capture.state==1u||capture.state==2u||capture.download_pending)
+        return TT_LIMIT_BUSY;
+
+    const uint8_t axis=event->axis-1u;
+    AngleLimit *const limit=&angle_limit[axis];
+    AngleLimit next=*limit;
+    int setting=0;
+    if(event->kind==0xc3){
+        uint8_t flag;
+        int32_t *bound;
+        int32_t value;
+        if(event->selector==TT_LIMIT_C3_LOWER){
+            flag=TT_LIMIT_LOWER;bound=&next.lower;value=event->limit_lower;
+        }else if(event->selector==TT_LIMIT_C3_UPPER){
+            flag=TT_LIMIT_UPPER;bound=&next.upper;value=event->limit_upper;
+        }else return TT_LIMIT_INVALID_RANGE;
+        if(event->enabled){
+            next.flags|=flag;*bound=value;setting=1;
+        }else{
+            next.flags&=(uint8_t)~flag;*bound=0;
+        }
+    }else if(event->selector==TT_LIMIT_SET){
+        next.flags=TT_LIMIT_LOWER|TT_LIMIT_UPPER;
+        next.lower=event->limit_lower;
+        next.upper=event->limit_upper;
+        setting=1;
+    }else if(event->selector==TT_LIMIT_DISABLE){
+        next.flags=0u;next.lower=next.upper=0;
+    }else return TT_LIMIT_INVALID_RANGE;
+
+    if(((next.flags&TT_LIMIT_LOWER)&&(next.lower<= -ANGLE_LIMIT_HALF_TURN||next.lower>0))||
+       ((next.flags&TT_LIMIT_UPPER)&&(next.upper<0||next.upper>=ANGLE_LIMIT_HALF_TURN))||
+       (next.flags==(TT_LIMIT_LOWER|TT_LIMIT_UPPER)&&next.lower>=next.upper))
+        return TT_LIMIT_INVALID_RANGE;
+
+    VelCtrl_Status_t status;
+    VelCtrl_Config_t config;
+    VelCtrl_GetStatusAxis(axis,&status);
+    VelCtrl_GetConfigAxis(axis,&config);
+    if(status.enabled||config.enable_pending||!axis_at_rest(&status))
+        return TT_LIMIT_NOT_STOPPED;
+    if(!FPGA_IO_Ready()||FPGA_IO_Fault()||!VelCtrl_FeedbackFreshAxis(axis))
+        return TT_LIMIT_INVALID_FEEDBACK;
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    if(!FPGA_IO_ENC_FeedbackValid(sample))return TT_LIMIT_INVALID_FEEDBACK;
+    if((setting&&limit->coordinate_error)||
+       (next.flags&&(limit->tracking_lost||limit->stale_ticks||limit->needs_seed)))return TT_LIMIT_INVALID_FEEDBACK;
+    if(!limit->flags&&next.flags){
+        limit_seed(&next,sample);
+    }
+    if(setting&&outside_limits(&next,limit_angle(&next)))return TT_LIMIT_INVALID_RANGE;
+
+    if(next.flags){
+        next.recovery_armed=0u;
+        next.alarm=next.coordinate_error?TT_LIMIT_NO_ALARM:limit_side(&next,limit_angle(&next));
+        *limit=next;
+    }else{
+        *limit=(AngleLimit){.coordinate_error=next.coordinate_error};
+    }
+    if(axis_state[axis].last_error==ANGLE_LIMIT_FEEDBACK_ERROR||
+       axis_state[axis].last_error==ANGLE_LIMIT_REJECTED)
+        axis_state[axis].last_error=0u;
+    cancel_queued_axis(axis,0);
+    limit_status_pending|=(uint8_t)(1u<<axis);
+    ++axis_state[axis].revision;
+    parameter_pending|=(uint8_t)(1u<<axis);
+    return TT_LIMIT_OK;
+}
+
+static void fill_protection_reply(TT_ProtectionReply *reply,uint8_t wire_axis,
+                                  uint16_t request_id,uint8_t result)
+{
+    memset(reply,0,sizeof(*reply));
+    reply->axis=wire_axis;
+    reply->request_id=request_id;
+    reply->result=result;
+    if(wire_axis==1u||wire_axis==3u){
+        const Protection *const state=&protection[wire_axis-1u];
+        reply->flags=state->flags;
+        reply->alarm=state->alarm;
+        reply->trip_value=state->trip_value;
+        memcpy(reply->threshold,state->threshold,sizeof(reply->threshold));
+    }
+}
+
+static TT_ProtectionReply *reserve_protection_reply(const TT_Event *event)
+{
+    const uint8_t next=(uint8_t)((protection_reply_write+1u)%COMMAND_QUEUE_SIZE);
+    if(next==protection_reply_read)return NULL;
+    TT_ProtectionReply *const reply=&protection_replies[protection_reply_write];
+    const uint8_t result=(event->axis==1u||event->axis==3u)?
+        TT_PROTECTION_BUSY:TT_PROTECTION_INVALID_AXIS;
+    fill_protection_reply(reply,event->axis,event->protection_request_id,result);
+    protection_reply_write=next;
+    return reply;
+}
+
+static int protection_sample_usable(uint8_t axis,const FPGA_IO_Enc_t *sample)
+{
+    return FPGA_IO_Ready()&&!FPGA_IO_Fault()&&VelCtrl_FeedbackFreshAxis(axis)&&
+        FPGA_IO_ENC_FeedbackValid(sample);
+}
+
+static void protection_reset_acceleration(Protection *state)
+{
+    state->acceleration_head=state->acceleration_count=0u;
+    state->recent_delta=state->prior_delta=0;
+}
+
+/* C7 changes the displayed coordinate, not the calibrated encoder base position. */
+static void protection_seed_sample(Protection *state,const FPGA_IO_Enc_t *sample,uint32_t now)
+{
+    state->last_count=FPGA_IO_ENC_BasePosition(sample);
+    state->last_seq=sample->sample_seq;
+    state->last_tick=now;
+    state->sample_count=1u;
+    state->speed=0.0;
+    protection_reset_acceleration(state);
+}
+
+static void protection_append_acceleration(Protection *state,int32_t delta)
+{
+    /* Older intervals leave the first 10 ms window as recent intervals enter
+     * the next one. The count checks also discard any old ring data after reset. */
+    const uint8_t head=state->acceleration_head;
+    const uint8_t midpoint=(uint8_t)((head+PROTECTION_ACCEL_WINDOW_MS)%PROTECTION_ACCEL_HISTORY_MS);
+    const int32_t middle=state->acceleration_count>=PROTECTION_ACCEL_WINDOW_MS?
+        state->acceleration_deltas[midpoint]:0;
+    const int32_t oldest=state->acceleration_count==PROTECTION_ACCEL_HISTORY_MS?
+        state->acceleration_deltas[head]:0;
+    state->recent_delta+=(int64_t)delta-middle;
+    state->prior_delta+=(int64_t)middle-oldest;
+    state->acceleration_deltas[head]=delta;
+    state->acceleration_head=(uint8_t)((head+1u)%PROTECTION_ACCEL_HISTORY_MS);
+    if(state->acceleration_count<PROTECTION_ACCEL_HISTORY_MS)++state->acceleration_count;
+}
+
+static double protection_acceleration(const Protection *state)
+{
+    const double interval=(double)PROTECTION_ACCEL_WINDOW_MS/1000.0;
+    return (double)(state->recent_delta-state->prior_delta)*360.0/
+        ((FPGA_IO_ENC_CONTROL_POSITION_MASK+1u)*interval*interval);
+}
+
+static int protection_update_samples(uint8_t axis,Protection *state,const FPGA_IO_Enc_t *sample)
+{
+    if(!protection_sample_usable(axis,sample)){
+        state->sample_count=0u;
+        protection_reset_acceleration(state);
+        return 0;
+    }
+
+    const uint32_t now=App_Timer1_GetTick();
+    if(state->sample_count==0u){
+        protection_seed_sample(state,sample,now);
+        return 1;
+    }
+    const uint16_t seq_span=(uint16_t)(sample->sample_seq-state->last_seq);
+    if(seq_span==0u){
+        state->sample_count=0u;
+        protection_reset_acceleration(state);
+        return 0;
+    }
+    const uint32_t elapsed=now-state->last_tick;
+    const uint32_t span=seq_span>elapsed?seq_span:elapsed;
+    if(span>PROTECTION_MAX_SAMPLE_SPAN){
+        protection_seed_sample(state,sample,now);
+        return 0;
+    }
+
+    const uint32_t count=FPGA_IO_ENC_BasePosition(sample);
+    const int32_t delta=signed_position_delta(count,state->last_count);
+    state->speed=(double)delta*360000.0/
+        ((FPGA_IO_ENC_CONTROL_POSITION_MASK+1u)*(double)span);
+    state->sample_count=2u;
+    if(state->flags&TT_PROTECTION_ACCELERATION_ENABLED){
+        if(span==1u)protection_append_acceleration(state,delta);
+        else protection_reset_acceleration(state);
+    }
+    state->last_seq=sample->sample_seq;
+    state->last_tick=now;
+    state->last_count=count;
+    return 1;
+}
+
+static int protection_exceeded(const Protection *state,uint8_t metric,double value)
+{
+    return (state->flags&(1u<<(metric-1u)))&&fabs(value)>(double)state->threshold[metric-1u]/100.0;
+}
+
+static int protection_measurements_ready(const Protection *state)
+{
+    return state->sample_count!=0u&&
+        (!(state->flags&TT_PROTECTION_SPEED_ENABLED)||state->sample_count>=2u)&&
+        (!(state->flags&TT_PROTECTION_ACCELERATION_ENABLED)||
+         state->acceleration_count==PROTECTION_ACCEL_HISTORY_MS);
+}
+
+static uint32_t protection_trip_value(double value)
+{
+    const double centi=fabs(value)*100.0;
+    return centi>=(double)UINT32_MAX-.5?UINT32_MAX:(uint32_t)(centi+.5);
+}
+
+static void protection_trip(uint8_t axis,uint8_t alarm,double value)
+{
+    Protection *const state=&protection[axis];
+    if(state->alarm==TT_PROTECTION_NO_ALARM){
+        state->alarm=alarm;
+        state->trip_value=alarm==TT_PROTECTION_FEEDBACK_ALARM?0u:protection_trip_value(value);
+        protection_status_pending|=(uint8_t)(1u<<axis);
+    }
+    stop_axis_on_fault(axis,PROTECTION_TRIPPED);
+}
+
+static void monitor_protection(uint8_t axis)
+{
+    Protection *const state=&protection[axis];
+    if(!state->flags&&state->alarm==TT_PROTECTION_NO_ALARM)return;
+
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    const int usable=protection_update_samples(axis,state,sample);
+    if(!axis_enabled_or_pending(axis))return;
+    if(!usable||!protection_measurements_ready(state)){
+        protection_trip(axis,TT_PROTECTION_FEEDBACK_ALARM,0.0);
+        return;
+    }
+    if((state->flags&TT_PROTECTION_POSITION_ERROR_ENABLED)&&!axis_state[axis].velocity_mode){
+        PosCtrl_Status_t position;
+        PosCtrl_GetStatusAxis(axis,&position);
+        if(position.active){
+            /* Match the planner's published float angle representation at rest. */
+            const float angle=(float)((double)sample->position*360.0/
+                (FPGA_IO_ENC_CONTROL_POSITION_MASK+1u));
+            double error=(double)position.ref_pos-angle;
+            if(!isfinite(error)){
+                protection_trip(axis,TT_PROTECTION_FEEDBACK_ALARM,0.0);
+                return;
+            }
+            if(error>=180.0)error-=360.0;
+            if(error< -180.0)error+=360.0;
+            if(protection_exceeded(state,TT_PROTECTION_POSITION_ERROR,error)){
+                protection_trip(axis,TT_PROTECTION_POSITION_ERROR,error);
+                return;
+            }
+        }
+    }
+    if(protection_exceeded(state,TT_PROTECTION_SPEED,state->speed)){
+        protection_trip(axis,TT_PROTECTION_SPEED,state->speed);
+        return;
+    }
+    if(state->flags&TT_PROTECTION_ACCELERATION_ENABLED){
+        const double acceleration=protection_acceleration(state);
+        if(protection_exceeded(state,TT_PROTECTION_ACCELERATION,acceleration))
+            protection_trip(axis,TT_PROTECTION_ACCELERATION,acceleration);
+    }
+}
+
+static uint8_t apply_protection_request(const TT_Event *event)
+{
+    if(event->axis!=1u&&event->axis!=3u)return TT_PROTECTION_INVALID_AXIS;
+    if(event->kind==0xdb)return TT_PROTECTION_OK;
+    if(event->selector<TT_PROTECTION_POSITION_ERROR||event->selector>TT_PROTECTION_ACCELERATION||
+       (event->enabled&&event->protection_threshold>TT_PROTECTION_THRESHOLD_MAX))
+        return TT_PROTECTION_INVALID_RANGE;
+    if(storage_busy||capture.state==1u||capture.state==2u||capture.download_pending)
+        return TT_PROTECTION_BUSY;
+
+    const uint8_t axis=event->axis-1u;
+    VelCtrl_Status_t status;
+    VelCtrl_Config_t config;
+    VelCtrl_GetStatusAxis(axis,&status);
+    VelCtrl_GetConfigAxis(axis,&config);
+    if(status.enabled||config.enable_pending||!axis_at_rest(&status))
+        return TT_PROTECTION_NOT_STOPPED;
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    if(!protection_sample_usable(axis,sample))return TT_PROTECTION_INVALID_FEEDBACK;
+
+    Protection *const state=&protection[axis];
+    const uint8_t index=event->selector-1u;
+    const uint8_t flag=(uint8_t)(1u<<index);
+    if(event->enabled){
+        if(!state->flags&&state->alarm==TT_PROTECTION_NO_ALARM)
+            protection_seed_sample(state,sample,App_Timer1_GetTick());
+        if(flag==TT_PROTECTION_ACCELERATION_ENABLED&&!(state->flags&flag))
+            protection_reset_acceleration(state);
+        state->flags|=flag;
+        state->threshold[index]=event->protection_threshold;
+    }else{
+        state->flags&=(uint8_t)~flag;
+        state->threshold[index]=0u;
+        if(flag==TT_PROTECTION_ACCELERATION_ENABLED)protection_reset_acceleration(state);
+    }
+    cancel_queued_axis(axis,0);
+    ++axis_state[axis].revision;
+    protection_status_pending|=(uint8_t)(1u<<axis);
+    parameter_pending|=(uint8_t)(1u<<axis);
+    return TT_PROTECTION_OK;
+}
+
+static uint8_t validate_protection_enable(uint8_t axis,const VelCtrl_Status_t *velocity)
+{
+    const Protection *const state=&protection[axis];
+    if(!state->flags&&state->alarm==TT_PROTECTION_NO_ALARM)return 0u;
+    if(!protection_measurements_ready(state))
+        return state->alarm==TT_PROTECTION_NO_ALARM?4u:PROTECTION_TRIPPED;
+    if((state->alarm!=TT_PROTECTION_NO_ALARM&&(!axis_at_rest(velocity)||state->sample_count<2u||
+        fabs(state->speed)>STOP_SPEED_DPS))||
+       protection_exceeded(state,TT_PROTECTION_SPEED,state->speed))
+        return PROTECTION_TRIPPED;
+    if((state->flags&TT_PROTECTION_ACCELERATION_ENABLED)&&
+       protection_exceeded(state,TT_PROTECTION_ACCELERATION,protection_acceleration(state)))
+        return PROTECTION_TRIPPED;
+    return 0u;
+}
+
+static void fill_direction_reply(TT_DirectionReply *reply,
+                                 const TT_Event *event,uint8_t result)
+{
+    memset(reply,0,sizeof(*reply));
+    reply->axis=event->axis;
+    reply->operation=event->kind==0xddu?0u:event->kind;
+    reply->request_id=event->direction_request_id;
+    reply->result=result;
+    if(event->axis==1u||event->axis==3u){
+        const uint8_t axis=event->axis-1u;
+        reply->da=FPGA_IO_DirectionAxis(axis,0u);
+        reply->measurement=FPGA_IO_DirectionAxis(axis,1u);
+        reply->rearm_blocked=FPGA_IO_DirectionsMatchedAxis(axis)?0u:1u;
+    }
+}
+
+static TT_DirectionReply *reserve_direction_reply(const TT_Event *event)
+{
+    const uint8_t next=(uint8_t)((direction_reply_write+1u)%COMMAND_QUEUE_SIZE);
+    if(next==direction_reply_read)return NULL;
+    TT_DirectionReply *const reply=&direction_replies[direction_reply_write];
+    const uint8_t result=(event->axis==1u||event->axis==3u)?
+        TT_DIRECTION_BUSY:TT_DIRECTION_INVALID_AXIS;
+    fill_direction_reply(reply,event,result);
+    direction_reply_write=next;
+    return reply;
+}
+
+static void invalidate_overshoot(uint8_t axis)
+{
+    Overshoot *const move=&overshoot[axis];
+    const uint32_t move_id=move->move_id;
+    memset(move,0,sizeof(*move));
+    move->move_id=move_id;
+    overshoot_pending|=(uint8_t)(1u<<axis);
+}
+
+static void rebase_measurement_direction(uint8_t axis)
+{
+    invalidate_overshoot(axis);
+    VelCtrl_RebaseFeedbackAxis(axis);
+    PosCtrl_RebaseFeedbackAxis(axis);
+
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    previous_pos[axis]=sample->position;
+    previous_seq[axis]=sample->sample_seq;
+    first[axis]=0u;
+    freeze_ms[axis]=0u;
+    memset(history[axis],0,sizeof(history[axis]));
+    displacement[axis]=0;
+    instantaneous[axis]=0.f;
+    memset(&display_average[axis==0u?0u:1u],0,sizeof(display_average[0]));
+    display_tail=display_head; /* Queued D7 frames include both axes. */
+
+    Protection *const state=&protection[axis];
+    if(state->flags||state->alarm!=TT_PROTECTION_NO_ALARM)
+        protection_seed_sample(state,sample,App_Timer1_GetTick());
+}
+
+static uint8_t apply_direction_request(const TT_Event *event)
+{
+    if(event->axis!=1u&&event->axis!=3u)return TT_DIRECTION_INVALID_AXIS;
+    if(event->kind==0xddu)return TT_DIRECTION_OK;
+    if(event->selector!=1u&&event->selector!=2u)return TT_DIRECTION_INVALID_VALUE;
+    if(storage_busy||capture.state==1u||capture.state==2u||capture.download_pending)
+        return TT_DIRECTION_BUSY;
+
+    const uint8_t axis=event->axis-1u;
+    const uint8_t measurement=event->kind==0xc9u;
+    VelCtrl_Status_t status;
+    VelCtrl_Config_t config;
+    VelCtrl_GetStatusAxis(axis,&status);
+    VelCtrl_GetConfigAxis(axis,&config);
+    if(status.enabled||config.enable_pending||!axis_at_rest(&status))
+        return TT_DIRECTION_NOT_STOPPED;
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    if(!protection_sample_usable(axis,sample))return TT_DIRECTION_INVALID_FEEDBACK;
+    if(FPGA_IO_DirectionAxis(axis,measurement)==event->selector)return TT_DIRECTION_OK;
+    if(measurement&&angle_limit[axis].flags)return TT_DIRECTION_LIMITS_ACTIVE;
+    if(!FPGA_IO_SetDirectionAxis(axis,measurement,event->selector))
+        return TT_DIRECTION_INVALID_FEEDBACK;
+
+    if(measurement)rebase_measurement_direction(axis);
+    else FPGA_IO_DAC_WriteIsr(axis,0x8000u);
+
+    cancel_queued_axis(axis,0);
+    if(axis_state[axis].last_error==DIRECTION_UNMATCHED)axis_state[axis].last_error=0u;
+    ++axis_state[axis].revision;
+    parameter_pending|=(uint8_t)(1u<<axis);
+    return TT_DIRECTION_OK;
+}
+
+static uint8_t apply_mechanical_zero(uint8_t wire_axis)
+{
+    if(wire_axis!=1u&&wire_axis!=3u)return TT_ZERO_INVALID_AXIS;
+    if(storage_busy||capture.state==1u||capture.state==2u||capture.download_pending)
+        return TT_ZERO_BUSY;
+
+    const uint8_t axis=wire_axis-1u;
+    if(angle_limit[axis].flags)return TT_ZERO_LIMIT_ACTIVE;
+    VelCtrl_Status_t status;
+    VelCtrl_Config_t config;
+    VelCtrl_GetStatusAxis(axis,&status);
+    VelCtrl_GetConfigAxis(axis,&config);
+    if(status.enabled||config.enable_pending)return TT_ZERO_NOT_STOPPED;
+    if(!FPGA_IO_Ready()||FPGA_IO_Fault()||!VelCtrl_FeedbackFreshAxis(axis))
+        return TT_ZERO_INVALID_FEEDBACK;
+    if(!(fabsf(status.vel_dps)<=STOP_SPEED_DPS&&fabsf(status.out_v)<=.0001f))
+        return TT_ZERO_NOT_STOPPED;
+
+    const uint32_t old_position=FPGA_IO_ENC_Position(axis);
+    if(!FPGA_IO_ENC_SetMechanicalZeroNow(axis))return TT_ZERO_INVALID_FEEDBACK;
+    angle_limit[axis].coordinate_error=0u;
+
+    invalidate_overshoot(axis);
+    VelCtrl_RebaseFeedbackAxis(axis);
+    PosCtrl_RebaseFeedbackAxis(axis);
+    /* The speed ring contains displacements. Shift only its position origin
+     * so the first delta after rebasing measures physical motion as usual. */
+    previous_pos[axis]=(previous_pos[axis]-old_position)&((1u<<bits[axis])-1u);
+    memset(&display_average[axis==0u?0u:1u],0,sizeof(display_average[0]));
+    display_tail=display_head; /* Shared D7 frames may still contain the old angle. */
+    cancel_queued_axis(axis,0);
+    axis_state[axis].speed_stable_ms=0u;
+    axis_state[axis].last_error=0u;
+    ++axis_state[axis].revision;
+    parameter_pending|=(uint8_t)(1u<<axis);
+    return TT_ZERO_OK;
+}
+
 void Binary_Task(void){
     uint8_t bytes[USART_MAX_SEND_LEN];uint16_t n,i;TT_Event e;
     n=Uart_rxData_get(UART_RS422_1,bytes,sizeof(bytes));
@@ -317,24 +1158,187 @@ void Binary_Task(void){
         __disable_irq();
         if(e.kind==0)for(a=0;a<3;++a){
             if(safe_command(e.command[a].opcode)){
-                if(controlled(a)){cancel_queued_axis(a);urgent_stop_mask|=(uint8_t)(1u<<a);}
+                if(controlled(a)){cancel_queued_axis(a,1);urgent_stop_mask|=(uint8_t)(1u<<a);}
                 e.command[a].opcode=0;
             }else if(e.command[a].opcode)work=1;
         }
         if(work){next=(uint8_t)((queue_write+1u)%COMMAND_QUEUE_SIZE);
             if(next==queue_read){
-                if(e.kind==0){for(a=0;a<3;++a)if(e.command[a].opcode)reject_axis(a,5u);}
+                if(e.kind==0xc7)(void)reserve_zero_reply(&e);
+                else if(e.kind==0xc3||e.kind==0xd9)(void)reserve_limit_reply(&e);
+                else if(e.kind==0xc4||e.kind==0xdb)(void)reserve_protection_reply(&e);
+                else if(e.kind==0xc8||e.kind==0xc9||e.kind==0xdd)(void)reserve_direction_reply(&e);
+                else if(e.kind==0){for(a=0;a<3;++a)if(e.command[a].opcode)reject_axis(a,5u);}
                 else if(e.axis==1||e.axis==3)reject_axis(e.axis-1u,5u);else reject_all(5u);
             }else{queue[queue_write]=e;__DMB();queue_write=next;}
         }
         __DMB();__set_PRIMASK(mask);
     }
 }
+static float position_target(uint8_t axis,const TT_AxisCommand *command)
+{
+    const float angle=(float)((double)FPGA_IO_ENC_Position(axis)*360.0/33554432.0);
+    return norm360(command->opcode==0x63?angle+command->p1:command->p1);
+}
+
+static float shortest_angle_delta(float target,float from)
+{
+    float delta=target-from;
+    if(delta>=180.f)delta-=360.f;
+    if(delta< -180.f)delta+=360.f;
+    return delta;
+}
+
+static void finish_overshoot(uint8_t axis,uint8_t state)
+{
+    Overshoot *const move=&overshoot[axis];
+    if(move->state!=TT_OVERSHOOT_TRACKING)return;
+    move->state=state;
+    move->sampled=0u;
+    overshoot_pending|=(uint8_t)(1u<<axis);
+}
+
+static void start_overshoot(uint8_t axis,float target,const PosCtrl_Status_t *position)
+{
+    Overshoot *const move=&overshoot[axis];
+    const uint32_t move_id=move->move_id+1u;
+    memset(move,0,sizeof(*move));
+    move->move_id=move_id;
+    move->target=target;
+    move->state=TT_OVERSHOOT_TRACKING;
+    overshoot_pending|=(uint8_t)(1u<<axis);
+
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    if(!protection_sample_usable(axis,sample)){
+        finish_overshoot(axis,TT_OVERSHOOT_FEEDBACK_GAP);
+        return;
+    }
+
+    const double measured=(double)sample->position*360.0/(FPGA_IO_ENC_CONTROL_POSITION_MASK+1u);
+    const float angle=(float)measured;
+    /* Match the planner on entry or retarget while preserving the raw-count
+     * starting position. Both representations select negative at a 180° tie. */
+    const float reference=position->active&&!axis_state[axis].velocity_mode?
+        position->ref_pos:angle;
+    const float plan_delta=shortest_angle_delta(target,reference);
+    const double branch=shortest_angle_delta(reference,angle)+(double)plan_delta;
+    const double raw_offset=(double)target-measured;
+    move->direction=(plan_delta>0.f)-(plan_delta<0.f);
+    move->goal_offset=raw_offset-360.0*round((raw_offset-branch)/360.0);
+    move->last_count=sample->position;
+    move->last_seq=sample->sample_seq;
+    move->last_tick=App_Timer1_GetTick();
+}
+
+static void measure_overshoot(uint8_t axis,uint32_t now)
+{
+    Overshoot *const move=&overshoot[axis];
+    if(move->state!=TT_OVERSHOOT_TRACKING||now==move->last_tick)return;
+
+    const FPGA_IO_Enc_t *const sample=FPGA_IO_ENC_Data(axis);
+    if(!protection_sample_usable(axis,sample)||now-move->last_tick!=1u||
+       (uint16_t)(sample->sample_seq-move->last_seq)!=1u){
+        finish_overshoot(axis,TT_OVERSHOOT_FEEDBACK_GAP);
+        return;
+    }
+    move->travel_count+=signed_position_delta(sample->position,move->last_count);
+    move->last_count=sample->position;
+    move->last_seq=sample->sample_seq;
+    move->last_tick=now;
+    move->sampled=1u;
+
+    const double travel=(double)move->travel_count*360.0/(FPGA_IO_ENC_CONTROL_POSITION_MASK+1u);
+    const double excess=move->direction*(travel-move->goal_offset);
+    if(excess>move->peak)move->peak=excess;
+}
+
+static void update_overshoot_settling(uint8_t axis,const VelCtrl_Status_t *velocity,
+                                     const PosCtrl_Status_t *position)
+{
+    Overshoot *const move=&overshoot[axis];
+    if(move->state!=TT_OVERSHOOT_TRACKING)return;
+    if(!velocity->enabled||velocity->watchdog||position->direct_fault||axis_state[axis].velocity_mode){
+        finish_overshoot(axis,TT_OVERSHOOT_INTERRUPTED);
+        return;
+    }
+    if(!move->sampled)return;
+    move->sampled=0u;
+    if(position->active&&position->in_position&&!position->profile_busy){
+        if(++move->settled_ms>=OVERSHOOT_SETTLE_MS)
+            finish_overshoot(axis,TT_OVERSHOOT_COMPLETE);
+    }else move->settled_ms=0u;
+}
+
+static void send_overshoot_report(uint32_t now)
+{
+    uint8_t due=overshoot_pending;
+    for(uint8_t axis=0u;axis<=2u;axis+=2u){
+        const uint32_t interval=overshoot[axis].state==TT_OVERSHOOT_TRACKING?
+            OVERSHOOT_LIVE_REPORT_MS:OVERSHOOT_IDLE_REPORT_MS;
+        if(now-overshoot_report_tick[axis]>=interval)due|=(uint8_t)(1u<<axis);
+    }
+    if(!due)return;
+
+    const uint8_t axis=due&(1u<<overshoot_next_axis)?overshoot_next_axis:2u-overshoot_next_axis;
+    const Overshoot *const move=&overshoot[axis];
+    const double peak=round(move->peak*10000000.0);
+    const TT_OvershootReport report={
+        .axis=axis+1u,.state=move->state,.move_id=move->move_id,
+        .target_1e5=(uint32_t)round((double)move->target*100000.0)%36000000u,
+        .peak_1e7=peak>=UINT32_MAX?UINT32_MAX:(uint32_t)peak
+    };
+    TT_EncodeOvershootReport(overshoot_frame,&report);
+    if(Uart_try_send(UART_RS422_1,overshoot_frame,TT_OVERSHOOT_REPORT_SIZE)){
+        overshoot_pending&=(uint8_t)~(1u<<axis);
+        overshoot_report_tick[axis]=now;
+        overshoot_next_axis=2u-axis;
+    }
+}
+
+static int limit_allows_position(const AngleLimit *limit,double from,double to)
+{
+    if(outside_limits(limit,to))return 0;
+    const uint8_t side=limit_side(limit,from);
+    if(side==TT_LIMIT_NO_ALARM)return 1;
+    if(side==TT_LIMIT_LOWER_ALARM)return limit->recovery_armed&&to>from;
+    return limit->recovery_armed&&to<from;
+}
+
+static uint8_t validate_angle_limit(uint8_t axis,const TT_AxisCommand *command,
+                                    const PosCtrl_Status_t *position)
+{
+    const AngleLimit *const limit=&angle_limit[axis];
+    if(!limit->flags)return 0u;
+    if(command->opcode==0x69){
+        if((limit->alarm==TT_LIMIT_LOWER_ALARM&&command->p1<0.f)||
+           (limit->alarm==TT_LIMIT_UPPER_ALARM&&command->p1>0.f))
+            return ANGLE_LIMIT_REJECTED;
+        return 0u;
+    }
+
+    const float measured=(float)((double)FPGA_IO_ENC_Position(axis)*360.0/33554432.0);
+    const float target=position_target(axis,command);
+    const double current=limit_angle(limit);
+    if(!limit_allows_position(limit,current,current+shortest_angle_delta(target,measured)))
+        return ANGLE_LIMIT_REJECTED;
+    /* An active position loop replans from its prior reference. Check that arc too. */
+    if(position->active){
+        const double previous_ref=current+shortest_angle_delta(position->ref_pos,measured);
+        if(!limit_allows_position(limit,previous_ref,previous_ref+
+                                  shortest_angle_delta(target,position->ref_pos)))
+            return ANGLE_LIMIT_REJECTED;
+    }
+    return 0u;
+}
+
 static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc){
     const uint8_t op=c->opcode;const float p1=c->p1,p2=c->p2;
     if(op==0||safe_command(op))return 0;
     if(op!=0x64&&!moving_command(op))return 3u;
     if(!FPGA_IO_Ready()||FPGA_IO_Fault())return 8u;
+    if(angle_limit[a].tracking_lost||angle_limit[a].stale_ticks||angle_limit[a].needs_seed||
+       angle_limit[a].coordinate_error)
+        return ANGLE_LIMIT_FEEDBACK_ERROR;
 #if FPGA_IO_CH0_SYNC_CLOSED_LOOP || FPGA_IO_CH2_SYNC_CLOSED_LOOP
     /* Running control may hold the last output. New commands require a usable sample. */
     if(FPGA_IO_ENC_SyncClosedLoop((uint8_t)a)&&
@@ -343,7 +1347,11 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
     if(op==0x64){
         const FPGA_IO_Enc_t *enc=FPGA_IO_ENC_Data((uint8_t)a);
         if(a==0u&&!VEL_CTRL_CH0_OUTPUT_CONFIRMED)return 10u;
-        return enc->online==0||freeze_ms[a]>=100?4u:0u;
+        if(!FPGA_IO_DirectionsMatchedAxis((uint8_t)a))return DIRECTION_UNMATCHED;
+        if(!vc->enabled&&angle_limit[a].alarm!=TT_LIMIT_NO_ALARM&&!axis_at_rest(vc))
+            return ANGLE_LIMIT_REJECTED;
+        if(enc->online==0||freeze_ms[a]>=100)return 4u;
+        return vc->enabled?0u:validate_protection_enable((uint8_t)a,vc);
     }
     if(!vc->enabled)return 4u;
     if(pc->active&&pc->profile_busy)return 7u;
@@ -361,14 +1369,22 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
             fabsf(vc->vel_dps)<=STOP_SPEED_DPS&&fabsf(vc->target_ramp)<=quiet_command_limit;
         if(!quiet_zero)return 9u;
     }
-    if(op==0x61||op==0x63)return p1< -360.f||p1>360.f||p2<.001f||p2>2000.f||
-        (PosCtrl_DirectAxis((uint8_t)a)&&(p2>POS_DIRECT_PLAN_VMAX_DPS||fabsf(vc->out_v)>POS_DIRECT_OUT_LIMIT_V))?2u:0u;
-    return p1< -2000.f||p1>2000.f||p2<.001f||p2>100000.f?2u:0u;
+    if(op==0x61||op==0x63){
+        if(p1< -360.f||p1>360.f||p2<.001f||p2>2000.f||
+           (PosCtrl_DirectAxis((uint8_t)a)&&(p2>POS_DIRECT_PLAN_VMAX_DPS||fabsf(vc->out_v)>POS_DIRECT_OUT_LIMIT_V)))
+            return 2u;
+    }else if(p1< -2000.f||p1>2000.f||p2<.001f||p2>100000.f)return 2u;
+    return validate_angle_limit((uint8_t)a,c,pc);
 }
-static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Status_t *vc){
+static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Status_t *vc,
+                          const PosCtrl_Status_t *pc){
     AxisState *s=&axis_state[a];const uint8_t op=c->opcode;
     if(!op)return;
-    if(safe_command(op)){VelCtrl_SetTargetAxis((uint8_t)a,0);VelCtrl_EnableAxis((uint8_t)a,0);s->speed_stable_ms=0;}
+    if(safe_command(op)){
+        finish_overshoot((uint8_t)a,TT_OVERSHOOT_INTERRUPTED);
+        VelCtrl_SetTargetAxis((uint8_t)a,0);VelCtrl_EnableAxis((uint8_t)a,0);s->speed_stable_ms=0;
+        angle_limit[a].recovery_armed=0u;
+    }
     else if(op==0x64){
         if(!vc->enabled){
             PosCtrl_ClearDirectFaultAxis((uint8_t)a);
@@ -376,18 +1392,31 @@ static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Statu
             PosCtrl_SetTargetPosAxis((uint8_t)a,angle);VelCtrl_SetTargetAxis((uint8_t)a,0);
             const int rc=VelCtrl_EnableAxis((uint8_t)a,1);
             if(rc){reject_axis(a,rc==VEL_CTRL_ENABLE_FEEDBACK_INVALID?4u:(a==0&&!VEL_CTRL_CH0_OUTPUT_CONFIRMED?10u:8u));return;}
+            if(protection[a].alarm!=TT_PROTECTION_NO_ALARM){
+                protection[a].alarm=TT_PROTECTION_NO_ALARM;
+                protection[a].trip_value=0u;
+                protection_status_pending|=(uint8_t)(1u<<a);
+                parameter_pending|=(uint8_t)(1u<<a);
+            }
+            if(angle_limit[a].alarm!=TT_LIMIT_NO_ALARM){
+                angle_limit[a].recovery_armed=1u;
+                angle_limit[a].recovery_best_count=angle_limit[a].angle_count;
+                s->velocity_mode=1u;
+            }
             s->speed_stable_ms=0;
         }
     }else if(op==0x61||op==0x63){
         const int waiting_for_hold=capture.state==1&&capture.axis==a&&capture.mode==TT_CAPTURE_CH0_HOLD;
         if((capture.state==1||capture.state==2)&&capture.axis==a&&!waiting_for_hold)capture.state=3;
-        const float angle=op==0x63?(float)((double)FPGA_IO_ENC_Position((uint8_t)a)*360.0/33554432.0)+c->p1:c->p1;
-        PosCtrl_SetVMaxAxis((uint8_t)a,c->p2);PosCtrl_SetTargetPosAxis((uint8_t)a,norm360(angle));s->velocity_mode=0;s->motion_mode=0;++s->revision;parameter_pending|=(uint8_t)(1u<<a);
+        const float target=position_target((uint8_t)a,c);
+        start_overshoot((uint8_t)a,target,pc);
+        PosCtrl_SetVMaxAxis((uint8_t)a,c->p2);PosCtrl_SetTargetPosAxis((uint8_t)a,target);s->velocity_mode=0;s->motion_mode=0;++s->revision;parameter_pending|=(uint8_t)(1u<<a);
         if(waiting_for_hold){
             capture.hold_tracking=0;
             fill_parameters(a,&capture.params);
         }
     }else{
+        finish_overshoot((uint8_t)a,TT_OVERSHOOT_INTERRUPTED);
         if(PosCtrl_DirectAxis((uint8_t)a)&&!s->velocity_mode)
             VelCtrl_SeedIntegratorAxis((uint8_t)a,vc->out_v);
         if(!s->velocity_mode||c->p1!=vc->target_set)s->speed_stable_ms=0;
@@ -406,13 +1435,49 @@ static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Statu
 }
 void Binary_BeforeControlAxes(void){
     TT_Event e;VelCtrl_Status_t vc[3];PosCtrl_Status_t pc[3];unsigned a;uint8_t stop=urgent_stop_mask;
+    const uint32_t now=App_Timer1_GetTick();
+    measure_overshoot(0u,now);
+    measure_overshoot(2u,now);
     urgent_stop_mask=0;
     for(a=0;a<3;++a)if(controlled(a)&&(stop&(1u<<a))){
         const TT_AxisCommand stop_command={0x62,0.0f,0.0f};
-        apply_command(a,&stop_command,0);
+        apply_command(a,&stop_command,0,0);
     }
+    monitor_protection(0u);
+    monitor_protection(2u);
+    monitor_angle_limit(0u);
+    monitor_angle_limit(2u);
     if(queue_read==queue_write)return;
     e=queue[queue_read];queue_read=(uint8_t)((queue_read+1u)%COMMAND_QUEUE_SIZE);
+    if(e.kind==0xc3||e.kind==0xd9){
+        TT_LimitReply *const reply=reserve_limit_reply(&e);
+        if(reply!=NULL){
+            const uint8_t result=apply_limit_request(&e);
+            fill_limit_reply(reply,e.axis,e.limit_request_id,result);
+        }
+        return;
+    }
+    if(e.kind==0xc4||e.kind==0xdb){
+        TT_ProtectionReply *const reply=reserve_protection_reply(&e);
+        if(reply!=NULL){
+            const uint8_t result=apply_protection_request(&e);
+            fill_protection_reply(reply,e.axis,e.protection_request_id,result);
+        }
+        return;
+    }
+    if(e.kind==0xc8||e.kind==0xc9||e.kind==0xdd){
+        TT_DirectionReply *const reply=reserve_direction_reply(&e);
+        if(reply!=NULL){
+            const uint8_t result=apply_direction_request(&e);
+            fill_direction_reply(reply,&e,result);
+        }
+        return;
+    }
+    if(e.kind==0xc7){
+        TT_ZeroReply *const reply=reserve_zero_reply(&e);
+        if(reply!=NULL)reply->result=apply_mechanical_zero(e.axis);
+        return;
+    }
     if(e.kind==0xd4){if(e.selector){reject_all(2u);return;}if(e.axis!=1&&e.axis!=3){reject_all(1u);return;}parameter_pending|=(uint8_t)(1u<<(e.axis-1u));return;}
     if(e.kind==0xd6){storage_request(&e);return;}
     if(storage_busy){reject_all(11u);return;}
@@ -448,11 +1513,18 @@ void Binary_BeforeControlAxes(void){
     /* Validate the entire regular frame before changing either controller. */
     {int invalid=0;for(a=0;a<3;++a)if(controlled(a)){
         uint8_t error;VelCtrl_GetStatusAxis((uint8_t)a,&vc[a]);PosCtrl_GetStatusAxis((uint8_t)a,&pc[a]);
-        error=validate_command(a,&e.command[a],&vc[a],&pc[a]);if(error){reject_axis(a,error);invalid=1;}
+        error=validate_command(a,&e.command[a],&vc[a],&pc[a]);
+        if(error){
+            reject_axis(a,error);
+            if(error==ANGLE_LIMIT_REJECTED||error==ANGLE_LIMIT_FEEDBACK_ERROR||
+               error==PROTECTION_TRIPPED||error==DIRECTION_UNMATCHED)
+                parameter_pending|=(uint8_t)(1u<<a);
+            invalid=1;
+        }
     }if(invalid)return;}
     for(a=0;a<3;++a)
 		if(controlled(a))
-		apply_command(a,&e.command[a],&vc[a]);
+		apply_command(a,&e.command[a],&vc[a],&pc[a]);
 }
 void Binary_BeforeControl(uint8_t *mode){if(mode)axis_state[2].velocity_mode=*mode;Binary_BeforeControlAxes();if(mode)*mode=axis_state[2].velocity_mode;}
 static int32_t scale(float value){double v;if(!isfinite(value))return 0;v=round((double)value*100000.0);if(v>2147483647.0)v=2147483647.0;if(v< -2147483648.0)v= -2147483648.0;return (int32_t)v;}
@@ -461,6 +1533,7 @@ static void after_control(int legacy_debug){
     memset(vc,0,sizeof(vc));memset(pc,0,sizeof(pc));if(history_count<1000)++history_count;
     for(a=0;a<3;++a)if(controlled(a)){
         AxisState *s=&axis_state[a];VelCtrl_GetStatusAxis((uint8_t)a,&vc[a]);PosCtrl_GetStatusAxis((uint8_t)a,&pc[a]);
+        update_overshoot_settling((uint8_t)a,&vc[a],&pc[a]);
         if(pc[a].direct_fault&&s->last_error!=17u)reject_axis(a,17u);
         if(!VelCtrl_FeedbackHeldAxis((uint8_t)a)){
             if(s->velocity_mode&&s->motion_mode==1u&&vc[a].enabled&&FPGA_IO_Ready()&&!FPGA_IO_Fault()&&fabsf(vc[a].target_set-vc[a].target_ramp)<=COMMAND_ZERO_DPS&&fabsf(vc[a].target_set-vc[a].vel_dps)<=STOP_SPEED_DPS){if(s->speed_stable_ms<STEADY_TIME_MS)++s->speed_stable_ms;}else s->speed_stable_ms=0;
@@ -482,7 +1555,7 @@ static void after_control(int legacy_debug){
         if(fabsf(controlled(a)?vc[a].vel_dps:instantaneous[a])>.1f)feedback.status[a]|=16;
         if(controlled(a)){
             AxisState *s=&axis_state[a];if(vc[a].enabled)feedback.status[a]|=32;
-            if(pc[a].direct_fault)feedback.status[a]|=128;
+            if(pc[a].direct_fault||!FPGA_IO_DirectionsMatchedAxis((uint8_t)a))feedback.status[a]|=128;
             if(vc[a].enabled&&((s->velocity_mode&&s->speed_stable_ms>=STEADY_TIME_MS)||(!s->velocity_mode&&pc[a].in_position)))feedback.status[a]|=64;
             if(!vc[a].enabled&&fabsf(vc[a].vel_dps)<=.1f){s->motion_mode=9;feedback.status[a]=(feedback.status[a]&0xf0u)|9u;}
         }
@@ -495,7 +1568,31 @@ static void after_control(int legacy_debug){
     capture_sample(now,vc,pc);
     history_index=(uint16_t)((history_index+1u)%1000u);
     if(Uart_tx_busy(UART_RS422_1))return;
+    if(zero_reply_read!=zero_reply_write){
+        TT_EncodeZeroReply(zero_reply_frame,&zero_replies[zero_reply_read]);
+        if(Uart_try_send(UART_RS422_1,zero_reply_frame,TT_ZERO_REPLY_SIZE))
+            zero_reply_read=(uint8_t)((zero_reply_read+1u)%COMMAND_QUEUE_SIZE);
+        return;
+    }
     if(storage_reply_pending){TT_EncodeStorage(storage_frame,&storage_reply);Uart_send(UART_RS422_1,storage_frame,TT_STORAGE_SIZE);storage_reply_pending=0;return;}
+    if(limit_reply_read!=limit_reply_write){
+        TT_EncodeLimitReply(limit_reply_frame,&limit_replies[limit_reply_read]);
+        if(Uart_try_send(UART_RS422_1,limit_reply_frame,TT_LIMIT_REPLY_SIZE))
+            limit_reply_read=(uint8_t)((limit_reply_read+1u)%COMMAND_QUEUE_SIZE);
+        return;
+    }
+    if(protection_reply_read!=protection_reply_write){
+        TT_EncodeProtectionReply(protection_reply_frame,&protection_replies[protection_reply_read]);
+        if(Uart_try_send(UART_RS422_1,protection_reply_frame,TT_PROTECTION_REPLY_SIZE))
+            protection_reply_read=(uint8_t)((protection_reply_read+1u)%COMMAND_QUEUE_SIZE);
+        return;
+    }
+    if(direction_reply_read!=direction_reply_write){
+        TT_EncodeDirectionReply(direction_reply_frame,&direction_replies[direction_reply_read]);
+        if(Uart_try_send(UART_RS422_1,direction_reply_frame,TT_DIRECTION_REPLY_SIZE))
+            direction_reply_read=(uint8_t)((direction_reply_read+1u)%COMMAND_QUEUE_SIZE);
+        return;
+    }
     if(!legacy_debug&&display_tail!=display_head){
         memcpy(display_tx,display_queue[display_tail],TT_DISPLAY_SIZE);
         Uart_send(UART_RS422_1,display_tx,TT_DISPLAY_SIZE);display_tail=(uint8_t)((display_tail+1u)%8u);return;
@@ -511,6 +1608,42 @@ static void after_control(int legacy_debug){
         for(a=0;a<n;++a)records[a]=capture_records[(oldest+index+a)%TT_CAPTURE_CAPACITY];
         length=TT_EncodeCapture(capture_frame,&capture.params,capture.id,index,capture.count,trigger,records,n);
         if(length)Uart_send(UART_RS422_1,capture_frame,(uint16_t)length);capture.download_pending=0;return;
+    }
+    if(!legacy_debug){
+        const uint8_t next=protection_status_next,other=2u-next;
+        const uint8_t due=(uint8_t)(protection_status_pending|
+            (now-protection_status_tick[0]>=PROTECTION_STATUS_MS?1u:0u)|
+            (now-protection_status_tick[2]>=PROTECTION_STATUS_MS?4u:0u));
+        if(due){
+            const uint8_t axis=due&(1u<<next)?next:other;
+            TT_ProtectionReply reply;
+            fill_protection_reply(&reply,axis+1u,0u,TT_PROTECTION_OK);
+            TT_EncodeProtectionReply(protection_reply_frame,&reply);
+            if(Uart_try_send(UART_RS422_1,protection_reply_frame,TT_PROTECTION_REPLY_SIZE)){
+                protection_status_pending&=(uint8_t)~(1u<<axis);
+                protection_status_tick[axis]=now;
+                protection_status_next=2u-axis;
+            }
+            return;
+        }
+    }
+    if(!legacy_debug){
+        const uint8_t next=limit_status_next,other=2u-next;
+        const uint8_t due=(uint8_t)(limit_status_pending|
+            (now-limit_status_tick[0]>=ANGLE_LIMIT_STATUS_MS?1u:0u)|
+            (now-limit_status_tick[2]>=ANGLE_LIMIT_STATUS_MS?4u:0u));
+        if(due){
+            const uint8_t axis=due&(1u<<next)?next:other;
+            TT_LimitReply reply;
+            fill_limit_reply(&reply,axis+1u,0u,TT_LIMIT_OK);
+            TT_EncodeLimitReply(limit_reply_frame,&reply);
+            if(Uart_try_send(UART_RS422_1,limit_reply_frame,TT_LIMIT_REPLY_SIZE)){
+                limit_status_pending&=(uint8_t)~(1u<<axis);
+                limit_status_tick[axis]=now;
+                limit_status_next=2u-axis;
+            }
+            return;
+        }
     }
     if(parameter_pending||now-last_parameter_tick>=500u){
         TT_Parameters p;uint8_t axis=next_parameter_axis;
@@ -530,7 +1663,9 @@ static void after_control(int legacy_debug){
         if(axis==2){TT_EncodeDebug(debug_frame,&d);Uart_send(UART_RS422_1,debug_frame,TT_DEBUG_SIZE);}
         else{TT_EncodeDebugAxis(debug_frame,&d,axis);Uart_send(UART_RS422_1,debug_frame,TT_DEBUG_AXIS_SIZE);}
         next_debug_axis=axis==0?2u:0u;last_debug_tick=now;
+        return;
     }
+    if(!legacy_debug)send_overshoot_report(now);
 }
 void Binary_AfterControlAxes(void){after_control(0);}
 void Binary_AfterControl(uint8_t mode){axis_state[2].velocity_mode=mode;after_control(1);}

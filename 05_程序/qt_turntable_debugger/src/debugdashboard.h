@@ -8,6 +8,7 @@
 class QLabel;
 class QComboBox;
 class QTableWidget;
+class QFrame;
 
 // Presentation and read-only statistics. This widget cannot issue motor commands.
 class DebugDashboard : public QWidget {
@@ -22,11 +23,13 @@ public:
     void ingestDisplay(const tt::DisplayData &data,double hostTime);
     void ingestDebug(const tt::DebugData &data,double hostTime);
     void ingestParameters(const tt::ActualParameters &data,double hostTime);
+    void ingestOvershoot(const tt::OvershootStatus &data,double hostTime);
     void refresh(double hostTime,bool connected,bool simulated=false);
     void setWindow(double seconds);
     void setPaused(bool paused);
     void follow();
     void clearSelected();
+    void clearAxis(int axis);
 signals:
     void requestParameters();
     void requestTuning();
@@ -38,12 +41,21 @@ private:
         qint64 arrivedSinceMs=-1;
         bool qualified=false;
     };
+    struct PositionStatistics {
+        quint64 count=0;
+        double target=0;
+        double mean=0,m2=0,minimum=0,maximum=0;
+        bool latestValid=false,restartOnPosition=false;
+    };
     struct Axis {
         QVector<Row> rows;
         QVector<PlotSample> plots;
         tt::ActualParameters parameters;
+        tt::OvershootStatus overshoot;
         PositionHold positionHold;
+        PositionStatistics positionStatistics;
         double lastDebug=-1,lastParameters=-1,lastStatus=-1;
+        double lastOvershoot=-1;
         quint8 status=0;
         quint32 previousTick=0;
         quint64 elapsedMs=0;
@@ -56,11 +68,15 @@ private:
     void updateTask();
     void appendPlot(Axis &axis,const PlotSample &sample);
     void updateStatistics(const Axis &axis,bool live,bool statusLive);
+    void ingestPositionSample(Axis &axis,const Row &row,double hostTime,qint32 tickDelta);
+    void updateOvershoot(const Axis &axis,double hostTime,bool connected);
     std::array<Axis,3> m_axes;
     int m_axis=0;
     QComboBox *m_task,*m_errorChoice;
-    QLabel *m_axisTitle,*m_guide,*m_liveStatus,*m_parameterStatus,*m_parameterNote,*m_statisticsNote,*m_positionDropouts;
+    QLabel *m_axisTitle,*m_liveStatus,*m_parameterStatus,*m_parameterNote,*m_statisticsNote,*m_positionDropouts;
     std::array<QLabel *,4> m_values;
+    QFrame *m_overshootCard;
+    QLabel *m_overshootValue,*m_overshootInfo;
     QTableWidget *m_parameters,*m_statistics;
     PlotWidget *m_primary,*m_error,*m_dac;
 };
