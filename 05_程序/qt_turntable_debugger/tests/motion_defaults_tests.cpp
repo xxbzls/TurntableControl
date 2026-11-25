@@ -159,6 +159,7 @@ uint8_t Uart_try_send(int,const uint8_t *bytes,uint16_t size){
 }
 void Uart_send(int uart,uint8_t *bytes,uint16_t size){(void)Uart_try_send(uart,bytes,size);}
 uint32_t App_Timer1_GetTick(void){return appTick;}
+void FPGA_IO_GetDigitalSnapshot(FPGA_IO_DigitalSnapshot_t *out){*out={};}
 void App_Watchdog_ReportMainProgress(void){}
 int FPGA_IO_DAC_Set(uint8_t channel,uint16_t code){if(channel!=0&&channel!=2){invalidHardwareWrite=true;return -1;}dacCodes[channel]=code;++dacWrites[channel];return 0;}
 void FPGA_IO_DAC_WriteIsr(uint8_t channel,uint16_t code){if(channel!=0&&channel!=2){invalidHardwareWrite=true;return;}dacCodes[channel]=code;++dacWrites[channel];}

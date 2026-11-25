@@ -182,6 +182,16 @@ uint8_t  FPGA_IO_InitErrors(void);
  * 更新编码器、DIN和实际输出回读缓存。全程非阻塞。 */
 void     FPGA_IO_1msIsrService(void);
 
+typedef struct {
+    uint8_t din_filtered;  /* 滤波后的输入电平，bit5:0 为 DIN5:0。 */
+    uint8_t din_active;    /* 已按极性归一的输入状态，1=有效。 */
+    uint8_t dout_applied;  /* FPGA 实际生效的输出电平，bit5:0 为 DOUT5:0。 */
+    uint8_t valid;         /* 1=已完成一拍采集。 */
+} FPGA_IO_DigitalSnapshot_t;
+
+/* 同一拍的数字量缓存，仅从内存读取。初始化失败或采集前返回无效零值。 */
+void     FPGA_IO_GetDigitalSnapshot(FPGA_IO_DigitalSnapshot_t *out);
+
 /*---------------------------------------------------------------------------
  * 1) DIN：6路输入（1ms缓存）
  *---------------------------------------------------------------------------*/
@@ -200,7 +210,7 @@ uint8_t  FPGA_IO_DIN_TakeFalling(void);
 void     FPGA_IO_DOUT_Set(uint8_t mask, uint8_t value);
 /* 软件影子值（ISR侧维护的目标电平缓存） */
 uint8_t  FPGA_IO_DOUT_GetShadow(void);
-/* 回读FPGA实际输出电平（ISR每100ms回读的缓存，bit5:0） */
+/* 回读FPGA实际输出电平（1ms缓存，bit5:0） */
 uint8_t  FPGA_IO_DOUT_GetApplied(void);
 /* 总使能开关（请求语义）：1=目标值生效；0=硬件回安全值0x3F。
  * 主动关闭是正常状态，不能通过此接口解锁输出联锁。 */

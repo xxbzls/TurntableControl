@@ -23,6 +23,7 @@
 #include "../../Bsp/bsp_util/bsp_util.h"
 #include "turntable_wire.h"
 #include "turntable_binary_app.h"
+#include "ins_receiver.h"
 
 /* TT_BINARY_PROTOCOL=1：RS422_1使用115200、32字节控制、44字节反馈及D0~D3。
  * 本文件的CONSOLE/JustFloat代码仅用于宏为0的旧协议构建。
@@ -59,7 +60,7 @@ void Function_Init(void)
  * 运行期全部FPGA寄存器（FMC）读写集中在本路径执行的
  * FPGA_IO_1msIsrService()内：
  *   编码器快照读取、DIN电平/边沿刷新、DOUT安全态与GLOBAL_ERROR周期监视、
- *   DAC/DOUT实际值低频回读、主循环写请求（DAC_Set/DOUT_Set/DOUT_Enable
+ *   DOUT实际值同拍回读、DAC实际值低频回读、主循环写请求（DAC_Set/DOUT_Set/DOUT_Enable
  *   提交）代为执行、三路DAC周期写。
  * 主循环通过fpga_io的Get类接口读取本路径刷新的缓存，通过Set类接口提交
  * 写请求，自身不做任何FMC访问。
@@ -518,5 +519,30 @@ void Function_Task(void)
     }
 #endif
 
-    /* 新增业务功能在此按各自周期调度。 */
+#if TT_INS_RS422_3_RX
+    /* DMA/IDLE chunks can start or end anywhere in an INS frame. */
+    static uint32_t lastPollMs;
+    static uint8_t discardBacklog;
+    const uint32_t pollMs = App_Timer1_GetTick();
+    if (pollMs - lastPollMs >= 10u) {
+        /* Do not timestamp bytes buffered during a foreground stall as fresh. */
+        discardBacklog = 1u;
+        g_ins_receiver.buffered = 0u;
+    }
+    lastPollMs = pollMs;
+    uint8_t insBytes[128];
+    const uint16_t insLength = Uart_rxData_get(UART_RS422_3, insBytes, sizeof(insBytes));
+    if (discardBacklog) {
+        if (insLength == 0u) discardBacklog = 0u;
+    } else if (insLength != 0u) {
+        const uint32_t previousFrames = g_ins_receiver.frames;
+        const uint8_t previousSequence = g_ins_receiver.latest.sequence;
+        InsReceiver_Feed(&g_ins_receiver, insBytes, insLength, pollMs);
+        if (g_ins_receiver.frames != 0u &&
+            (previousFrames == 0u || previousSequence != g_ins_receiver.latest.sequence)) {
+            Binary_UpdateAttitudeInput(g_ins_receiver.latest.rollDeg, g_ins_receiver.latest.pitchDeg,
+                                       g_ins_receiver.latest.status, g_ins_receiver.lastSampleMs);
+        }
+    }
+#endif
 }

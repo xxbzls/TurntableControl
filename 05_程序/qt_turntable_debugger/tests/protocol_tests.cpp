@@ -49,7 +49,170 @@ private slots:
     void overshootReportFragmentation();
     void overshootStatesAndResync();
     void overshootParserReset();
+    void rollHoldRequestVectors();
+    void rollHoldStatusAndRecovery();
+    void digitalStatusQueryVector();
+    void digitalStatusReplyFragmentation();
+    void digitalStatusReplyValidation();
 };
+
+void ProtocolTests::digitalStatusQueryVector(){
+    QCOMPARE(tt::buildDigitalStatusQuery(),QByteArray::fromHex("a5a5e2010c000000000000ef"));
+}
+void ProtocolTests::digitalStatusReplyFragmentation(){
+    const auto frame=QByteArray::fromHex("a5a5e3011000152a370178563412007f");
+    for(int split=1;split<frame.size();++split){
+        tt::Parser parser;
+        QVERIFY(parser.feed(frame.left(split)).isEmpty());
+        const auto frames=parser.feed(frame.mid(split));
+        QCOMPARE(frames.size(),1);
+        QCOMPARE(frames[0].kind,tt::Packet::DigitalStatus);
+        const auto &status=frames[0].digitalStatus;
+        QVERIFY(status.valid);
+        QCOMPARE(status.dinFiltered,quint8(0x15));
+        QCOMPARE(status.dinActive,quint8(0x2a));
+        QCOMPARE(status.doutApplied,quint8(0x37));
+        QCOMPARE(status.tick,quint32(0x12345678));
+        QCOMPARE(parser.stats().parameterFrames,quint64(1));
+        QCOMPARE(parser.stats().frames,quint64(0));
+    }
+}
+void ProtocolTests::digitalStatusReplyValidation(){
+    const auto frame=QByteArray::fromHex("a5a5e3011000152a370178563412007f");
+    const auto noSample=QByteArray::fromHex("a5a5e301100000000000785634120008");
+    const auto rejectAndRecover=[&](const QByteArray &bad){
+        tt::Parser parser;
+        const auto frames=parser.feed(bad+noSample);
+        QCOMPARE(frames.size(),1);
+        QCOMPARE(frames[0].kind,tt::Packet::DigitalStatus);
+        QVERIFY(!frames[0].digitalStatus.valid);
+        QCOMPARE(frames[0].digitalStatus.tick,quint32(0x12345678));
+        QCOMPARE(frames[0].raw,noSample);
+    };
+    const QPair<int,int> malformedFields[]={
+        {3,2},{4,15},{5,1},{6,0x40},{7,0x80},{8,0xff},{9,2},{14,1}
+    };
+    for(const auto &field:malformedFields){
+        auto bad=frame;
+        bad[field.first]=char(field.second);
+        bad[15]=char(tt::sum(bad,2,15));
+        rejectAndRecover(bad);
+    }
+    auto badChecksum=frame;
+    badChecksum[15]=0;
+    rejectAndRecover(badChecksum);
+}
+
+void ProtocolTests::rollHoldRequestVectors(){
+    QCOMPARE(tt::buildRollHold(0),QByteArray::fromHex("a5a5e0010c000000000000ed"));
+    QCOMPARE(tt::buildRollHold(0,0,0),tt::buildRollHold(0,0,2));
+    QCOMPARE(tt::buildRollHold(1,1),QByteArray::fromHex("a5a5e0010c000101000000ef"));
+    QCOMPARE(tt::buildRollHold(1,2),QByteArray::fromHex("a5a5e0010c000102000000f0"));
+    QCOMPARE(tt::buildRollHold(2),QByteArray::fromHex("a5a5e0010c000200000000ef"));
+    QCOMPARE(tt::buildRollHold(1,1,0),QByteArray::fromHex("a5a5e0010c000101010000f0"));
+    QCOMPARE(tt::buildRollHold(1,2,0),QByteArray::fromHex("a5a5e0010c000102010000f1"));
+    QCOMPARE(tt::buildRollHold(2,0,0),QByteArray::fromHex("a5a5e0010c000200010000f0"));
+    QCOMPARE(tt::buildRollHold(1,1,2,tt::RollHoldPitch),QByteArray::fromHex("a5a5e0010c000101000100f0"));
+    QCOMPARE(tt::buildRollHold(1,2,0,tt::RollHoldPitch),QByteArray::fromHex("a5a5e0010c000102010100f2"));
+    QCOMPARE(tt::buildRollHold(1,1,2,tt::RollHoldRoll,1),QByteArray::fromHex("a5a5e0010c000101000001f0"));
+    QCOMPARE(tt::buildRollHold(1,2,0,tt::RollHoldPitch,50),QByteArray::fromHex("a5a5e0010c00010201013224"));
+    QCOMPARE(tt::buildRollHoldGainQuery(),QByteArray::fromHex("a5a5e0020c000000000000ee"));
+    QCOMPARE(tt::buildRollHold(1,1,2,tt::RollHoldRoll,1,1),QByteArray::fromHex("a5a5e0020c000101000201f3"));
+    QCOMPARE(tt::buildRollHold(1,2,0,tt::RollHoldPitch,50,20),QByteArray::fromHex("a5a5e0020c0001020129324d"));
+    QVERIFY(tt::buildRollHold(-1).isEmpty());
+    QVERIFY(tt::buildRollHold(3).isEmpty());
+    QVERIFY(tt::buildRollHold(1).isEmpty());
+    QVERIFY(tt::buildRollHold(1,3).isEmpty());
+    QVERIFY(tt::buildRollHold(2,1).isEmpty());
+    QVERIFY(tt::buildRollHold(1,2,1).isEmpty());
+    QVERIFY(tt::buildRollHold(2,0,3).isEmpty());
+    QVERIFY(tt::buildRollHold(0,0,2,tt::RollHoldPitch).isEmpty());
+    QVERIFY(tt::buildRollHold(2,0,0,tt::RollHoldPitch).isEmpty());
+    QVERIFY(tt::buildRollHold(1,2,0,2).isEmpty());
+    QVERIFY(tt::buildRollHold(1,2,0,tt::RollHoldRoll,-1).isEmpty());
+    QVERIFY(tt::buildRollHold(1,2,0,tt::RollHoldRoll,51).isEmpty());
+    QVERIFY(tt::buildRollHold(0,0,2,tt::RollHoldRoll,10).isEmpty());
+    QVERIFY(tt::buildRollHold(2,0,0,tt::RollHoldRoll,10).isEmpty());
+    QVERIFY(tt::buildRollHold(1,1,0,tt::RollHoldRoll,1,-1).isEmpty());
+    QVERIFY(tt::buildRollHold(1,1,0,tt::RollHoldRoll,1,21).isEmpty());
+    QVERIFY(tt::buildRollHold(0,0,2,tt::RollHoldRoll,0,10).isEmpty());
+    QVERIFY(tt::buildRollHold(2,0,0,tt::RollHoldRoll,0,10).isEmpty());
+}
+void ProtocolTests::rollHoldStatusAndRecovery(){
+    const auto frame=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e04030236");
+    const auto ch0=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e0407023a");
+    const auto selectableCh2=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e040b023e");
+    const auto selectableCh0=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e040f0242");
+    const auto dualRoll=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e041f0252");
+    const auto dualPitch=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e043b026e");
+    const auto minRate=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e045f0696");
+    const auto maxRate=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e047bca76");
+    const auto minGain=QByteArray::fromHex("a5a5e1021900010078563412000020c00000003e045f060199");
+    const auto maxGain=QByteArray::fromHex("a5a5e1021900010078563412000020c00000003e047bca148c");
+    for(const auto &axisFrame:{frame,ch0,selectableCh2,selectableCh0,dualRoll,dualPitch,minRate,maxRate,minGain,maxGain}){
+        const quint8 flags=quint8(axisFrame[21]);
+        for(int split=0;split<=axisFrame.size();++split){
+            tt::Parser parser;
+            auto packets=parser.feed(axisFrame.left(split));
+            packets+=parser.feed(axisFrame.mid(split));
+            QCOMPARE(packets.size(),1);
+            QCOMPARE(packets[0].kind,tt::Packet::RollHold);
+            const auto &d=packets[0].rollHold;
+            QCOMPARE(d.state,quint8(1));
+            QCOMPARE(d.reason,quint8(0));
+            QCOMPARE(d.tick,quint32(0x12345678));
+            QCOMPARE(d.rollDeg,-2.5);
+            QCOMPARE(d.commandDps,.125);
+            QCOMPARE(d.navStatus,quint8(4));
+            QCOMPARE(d.flags,flags);
+            QCOMPARE(d.direction,quint8(2));
+            QCOMPARE(d.axis,(flags&tt::RollHoldAxisCH0)?0:2);
+            QCOMPARE(d.attitude,quint8((flags&tt::RollHoldMeasurePitch)?tt::RollHoldPitch:tt::RollHoldRoll));
+            QCOMPARE(d.rateLimitDps,(axisFrame==minRate||axisFrame==minGain)?0.1:(axisFrame==maxRate||axisFrame==maxGain)?5.0:1.0);
+            QCOMPARE(d.gainSupported,axisFrame==minGain||axisFrame==maxGain);
+            QCOMPARE(d.kpPerSecond,axisFrame==minGain?0.1:axisFrame==maxGain?2.0:1.0);
+        }
+    }
+    auto badChecksum=frame;
+    badChecksum[20]=char(3);
+    auto badFlag=frame;
+    badFlag[21]=char(0x83);
+    badFlag[23]=char(tt::sum(badFlag,2,23));
+    auto badReason=frame;
+    badReason[7]=char(9);
+    badReason[23]=char(tt::sum(badReason,2,23));
+    auto badValue=frame;
+    badValue.replace(12,4,QByteArray::fromHex("0000807f"));
+    badValue[23]=char(tt::sum(badValue,2,23));
+    auto zeroRate=minRate;
+    zeroRate[22]=char(2);
+    zeroRate[23]=char(tt::sum(zeroRate,2,23));
+    auto excessiveRate=maxRate;
+    excessiveRate[22]=char((51<<2)|2);
+    excessiveRate[23]=char(tt::sum(excessiveRate,2,23));
+    auto badDirection=maxRate;
+    badDirection[22]=char((50<<2)|3);
+    badDirection[23]=char(tt::sum(badDirection,2,23));
+    auto zeroGain=minGain;
+    zeroGain[23]=char(0);
+    zeroGain[24]=char(tt::sum(zeroGain,2,24));
+    auto excessiveGain=maxGain;
+    excessiveGain[23]=char(21);
+    excessiveGain[24]=char(tt::sum(excessiveGain,2,24));
+    auto badGainLength=frame;
+    badGainLength[3]=char(2);
+    badGainLength[23]=char(tt::sum(badGainLength,2,23));
+    tt::Parser parser;
+    QCOMPARE(parser.feed(badChecksum+badFlag+badReason+badValue+zeroRate+excessiveRate+badDirection+
+                         zeroGain+excessiveGain+badGainLength+frame).size(),1);
+    QCOMPARE(parser.stats().badChecksums,quint64(1));
+    const auto conflict=QByteArray::fromHex("a5a5e1011800000878563412000020c00000003e043b0275");
+    const auto packets=parser.feed(conflict);
+    QCOMPARE(packets.size(),1);
+    QCOMPARE(packets[0].kind,tt::Packet::RollHold);
+    QCOMPARE(packets[0].rollHold.reason,quint8(8));
+    QVERIFY(tt::statusText(0x2a).contains(QStringLiteral("横滚稳定")));
+}
 void ProtocolTests::documentKnownVector(){
     // Independent wire vector, including the checksum and negative I32 fields.
     const auto b=QByteArray::fromHex("a5a500006031a0"

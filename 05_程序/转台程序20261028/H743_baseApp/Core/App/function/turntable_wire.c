@@ -46,6 +46,8 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
         if(id==0xdb)length=TT_PROTECTION_QUERY_SIZE;
         if(id==0xc8||id==0xc9)length=TT_DIRECTION_CONFIG_SIZE;
         if(id==0xdd)length=TT_DIRECTION_QUERY_SIZE;
+        if(id==0xe0)length=TT_ROLL_HOLD_REQUEST_SIZE;
+        if(id==0xe2)length=TT_DIGITAL_QUERY_SIZE;
         if(!length){drop(p);continue;}
         if(p->size<length)return 0;
         if(id==0xc1){uint8_t x=0;for(i=2;i<=16;++i)x^=p->data[i];
@@ -60,7 +62,7 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
             if(!opcode(p->data[11])||!opcode(p->data[20])||p->data[29]||p->data[30]){drop(p);continue;}
             e->kind=0;for(i=0;i<3;++i){unsigned b=2+i*9;e->command[i].opcode=p->data[b];e->command[i].p1=read_scaled(p->data+b+1);e->command[i].p2=read_scaled(p->data+b+5);}
         }else{
-            if(p->data[3]!=1||p->data[4]!=length||p->data[5]!=0){drop(p);continue;}
+            if((p->data[3]!=1u&&(id!=0xe0u||p->data[3]!=2u))||p->data[4]!=length||p->data[5]!=0){drop(p);continue;}
             if(id==0xc6||id==0xd3){e->axis=p->data[6];e->selector=p->data[7];for(i=0;i<3;++i)e->pid[i]=id==0xc6?(float)((double)read_le32(p->data+8+i*4)/100.0):read_float(p->data+8+i*4);}
             else if(id==0xd1){e->axis=p->data[6];e->selector=p->data[7];e->value=read_float(p->data+8);if(!isfinite(e->value)){drop(p);continue;}}
             else if(id==0xd2){e->enabled=p->data[6];e->rate=p->data[7];e->selector=p->data[8];if((e->selector!=0u&&e->selector!=0xd7u)||p->data[9]||p->data[10]){drop(p);continue;}}
@@ -112,6 +114,25 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
                 e->direction_request_id=(uint16_t)(p->data[7]|((uint16_t)p->data[8]<<8));
                 if(!e->direction_request_id||p->data[9]||p->data[10]){drop(p);continue;}
             }
+            else if(id==0xe0){
+                const uint8_t action=p->data[6],direction=p->data[7],axis=p->data[8];
+                const uint8_t gain_protocol=p->data[3]==2u;
+                const uint8_t attitude=gain_protocol?(uint8_t)(p->data[9]&1u):p->data[9];
+                const uint8_t kp=gain_protocol?(uint8_t)(p->data[9]>>1):0u;
+                const uint8_t rate_limit=p->data[10];
+                if(action>TT_ROLL_HOLD_STOP||axis>1u||attitude>TT_ROLL_HOLD_PITCH||
+                   rate_limit>TT_ROLL_HOLD_RATE_MAX_TENTHS||
+                   (action==TT_ROLL_HOLD_QUERY&&axis!=0u)||
+                   (action!=TT_ROLL_HOLD_START&&(attitude!=TT_ROLL_HOLD_ROLL||rate_limit!=0u))||
+                   (action==TT_ROLL_HOLD_START?(direction!=1u&&direction!=2u):direction!=0u)||
+                   (gain_protocol&&(action==TT_ROLL_HOLD_STOP||
+                    (action==TT_ROLL_HOLD_START?(kp==0u||kp>TT_ROLL_HOLD_KP_MAX_TENTHS):kp!=0u)))){
+                    drop(p);continue;
+                }
+                e->axis=axis==1u?1u:3u;e->selector=action;e->enabled=direction;e->attitude=attitude;
+                e->roll_hold_rate_tenths=rate_limit;
+                e->roll_hold_gain_protocol=gain_protocol;e->roll_hold_kp_tenths=kp;
+            }
             else if(id==0xc7){
                 /* Explicit one-click extension: the numeric field carries a request ID. */
                 if(p->data[7]!=1u||p->data[8]!=1u||p->data[11]||p->data[12]||
@@ -120,6 +141,11 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
                 }
                 e->axis=p->data[6];
                 e->zero_request_id=(uint16_t)(p->data[9]|((uint16_t)p->data[10]<<8));
+            }
+            else if(id==0xe2){
+                if(p->data[6]||p->data[7]||p->data[8]||p->data[9]||p->data[10]){
+                    drop(p);continue;
+                }
             }
             else if(id==0xd4){e->axis=p->data[6];e->selector=p->data[7];}
             else if(id==0xd6){e->axis=p->data[6];e->selector=p->data[7];
@@ -244,6 +270,37 @@ void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_Ove
     put_le32(out+12,report->target_1e5);
     put_le32(out+16,report->peak_1e7);
     out[23]=sum(out,2u,23u);
+}
+
+uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status)
+{
+    const uint8_t length=status->report_kp?TT_ROLL_HOLD_GAIN_STATUS_SIZE:TT_ROLL_HOLD_STATUS_SIZE;
+    out[0]=out[1]=0xa5;out[2]=0xe1;out[3]=status->report_kp?2u:1u;
+    put_le16(out+4,length);
+    out[6]=status->state;out[7]=status->reason;
+    put_le32(out+8,status->tick);
+    put_float(out+12,status->roll_deg);
+    put_float(out+16,status->command_dps);
+    out[20]=status->nav_status;out[21]=status->flags;out[22]=status->direction;
+    /* Configurable-rate E1 retains the original frame size. */
+    if(status->flags&TT_ROLL_HOLD_RATE_CONFIG)
+        out[22]=(uint8_t)((status->rate_limit_tenths<<2)|(status->direction&3u));
+    if(status->report_kp)out[23]=status->kp_tenths;
+    out[length-1u]=sum(out,2u,length-1u);
+    return length;
+}
+
+void TT_EncodeDigitalStatus(uint8_t out[TT_DIGITAL_STATUS_SIZE],const TT_DigitalStatus *status)
+{
+    out[0]=out[1]=0xa5;out[2]=0xe3;out[3]=1;
+    put_le16(out+4,TT_DIGITAL_STATUS_SIZE);
+    out[6]=status->din_filtered&0x3fu;
+    out[7]=status->din_active&0x3fu;
+    out[8]=status->dout_applied&0x3fu;
+    out[9]=(uint8_t)(status->valid!=0u);
+    put_le32(out+10,status->tick);
+    out[14]=0u;
+    out[15]=sum(out,2u,15u);
 }
 
 void TT_EncodeDisplay(uint8_t out[TT_DISPLAY_SIZE],const TT_Display *d){

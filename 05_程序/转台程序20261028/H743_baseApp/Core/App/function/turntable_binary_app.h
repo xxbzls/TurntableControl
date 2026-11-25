@@ -2,6 +2,9 @@
 #define TURNTABLE_BINARY_APP_H
 #include <stdint.h>
 void Binary_Init(void);
+/* Foreground publication of one new checksum-valid INS sample. */
+void Binary_UpdateRollInput(float roll_deg,uint8_t nav_status,uint32_t sample_tick);
+void Binary_UpdateAttitudeInput(float roll_deg,float pitch_deg,uint8_t nav_status,uint32_t sample_tick);
 void Binary_Task(void);
 /* Main-loop only; never erase/program Flash in the 1ms ISR. */
 void Binary_PersistenceTask(void);

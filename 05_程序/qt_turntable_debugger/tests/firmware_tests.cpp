@@ -13,6 +13,19 @@ extern "C" {
 #include "pid_store.h"
 }
 namespace {
+#if defined(TT_ROLL_HOLD_AXIS)
+constexpr quint8 rollTestAxis=TT_ROLL_HOLD_AXIS;
+#else
+constexpr quint8 rollTestAxis=2;
+#endif
+constexpr quint8 rollOtherAxis=2-rollTestAxis;
+constexpr quint8 rollOtherEnabled=rollTestAxis==2?1u:0u;
+#if defined(TT_ROLL_HOLD_SELECTABLE) && TT_ROLL_HOLD_SELECTABLE
+constexpr bool dualAttitudeEnabled=true;
+#else
+constexpr bool dualAttitudeEnabled=false;
+#endif
+
 QByteArray rx,tx;
 VelCtrl_Status_t velocity;
 PosCtrl_Status_t position;
@@ -26,8 +39,11 @@ quint32 tick;
 quint32 mainProgressTick;
 bool flashActiveAtMainProgress;
 bool fpgaReady,fpgaFault,uartBusy;
+FPGA_IO_DigitalSnapshot_t digitalSnapshot{};
 unsigned uartStartFailures;
 std::array<bool,3> enablePending{};
+std::array<bool,3> deferEnable{};
+std::array<unsigned,3> enableCalls{};
 std::array<unsigned,3> fpgaZeroCalls{},velocityRebaseCalls{},positionRebaseCalls{},stopFaultCalls{};
 const std::array<quint8,3> defaultDaDirection{{1,1,1}},defaultMeasurementDirection{{1,1,2}};
 std::array<quint8,3> daDirection,measurementDirection;
@@ -126,6 +142,30 @@ void overshootTick(const QByteArray &command={},bool fresh=true){
     Binary_BeforeControlAxes();
     Binary_AfterControlAxes();
 }
+void rollTick(float angle,quint8 status=3,const QByteArray &command={}){
+    Binary_UpdateRollInput(angle,status,tick+1);
+    overshootTick(command);
+}
+void attitudeTick(float roll,float pitch,quint8 status=3,const QByteArray &command={}){
+    Binary_UpdateAttitudeInput(roll,pitch,status,tick+1);
+    overshootTick(command);
+}
+QByteArray rollHoldCommand(int action,int direction=0){
+    return tt::buildRollHold(action,direction,rollTestAxis);
+}
+std::array<tt::RollHoldStatus,3> takeAttitudeReplies(){
+    tt::Parser parser;
+    std::array<tt::RollHoldStatus,3> results{};
+    for(auto &result:results)result.state=255;
+    for(const auto &packet:parser.feed(tx)){
+        if(packet.kind==tt::Packet::RollHold)results.at(packet.rollHold.axis)=packet.rollHold;
+    }
+    tx.clear();
+    return results;
+}
+tt::RollHoldStatus takeRollReply(){
+    return takeAttitudeReplies()[rollTestAxis];
+}
 void drainOvershootReports(){
     for(int i=0;i<12;++i)Binary_AfterControlAxes();
 }
@@ -217,6 +257,7 @@ void PosCtrl_RebaseFeedbackAxis(uint8_t axis){
 }
 uint8_t FPGA_IO_Ready(){return fpgaReady?1u:0u;}
 uint8_t FPGA_IO_Fault(){return fpgaFault?1u:0u;}
+void FPGA_IO_GetDigitalSnapshot(FPGA_IO_DigitalSnapshot_t *out){*out=digitalSnapshot;}
 uint8_t VelCtrl_FeedbackFreshAxis(uint8_t axis){return FPGA_IO_ENC_FeedbackValid(&encoders[axis]);}
 uint8_t VelCtrl_FeedbackHeldAxis(uint8_t){return 0u;}
 void VelCtrl_GetConfigAxis(uint8_t a,VelCtrl_Config_t *c){*c={};c->kp=velocityPid[a][0];c->ki=velocityPid[a][1];c->kd=velocityPid[a][2];c->acceleration=a==0?commandedAcceleration0:commandedAcceleration;c->jerk=rateJerks[a];c->shape=rateShapes[a];c->lpf_alpha=.5;c->i_limit=5;c->enable_pending=enablePending[a];}
@@ -232,7 +273,14 @@ int VelCtrl_SetShapeAxis(uint8_t a,uint8_t v){if(velocityFor(a).enabled||v>1)ret
 void VelCtrl_GetStatusAxis(uint8_t a,VelCtrl_Status_t *s){*s=velocityFor(a);}
 void PosCtrl_GetStatusAxis(uint8_t a,PosCtrl_Status_t *s){*s=positionFor(a);}
 int VelCtrl_SetTargetAxis(uint8_t a,float v){velocityFor(a).target_set=v;return 0;}
-int VelCtrl_EnableAxis(uint8_t a,uint8_t e){velocityFor(a).enabled=e;if(e)velocityFor(a).watchdog=0;return 0;}
+int VelCtrl_EnableAxis(uint8_t a,uint8_t e){
+    ++enableCalls[a];
+    auto &status=velocityFor(a);
+    enablePending[a]=e&&deferEnable[a]&&!status.enabled;
+    if(!enablePending[a])status.enabled=e;
+    if(e)status.watchdog=0;
+    return 0;
+}
 int VelCtrl_SetAccelerationAxis(uint8_t a,float v){if(v<.001f||v>100000)return -1;(a==0?commandedAcceleration0:commandedAcceleration)=v;return 0;}
 void PosCtrl_SetTargetPosAxis(uint8_t a,float v){positionFor(a).target=v;}
 int PosCtrl_SetVMaxAxis(uint8_t a,float v){if(v<.001f||v>2000)return -1;positionFor(a).vmax=v;return 0;}
@@ -259,7 +307,7 @@ class FirmwareTests:public QObject {
 private slots:
     void displayFrameRoundtripAndChecksums();
     void displayAverageIsWrapSafeAndOutputOnly();
-    void init(){PIDFlashMock_Reset();rx.clear();tx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;fpgaFault=uartBusy=false;uartStartFailures=0;enablePending.fill(false);fpgaZeroCalls.fill(0);velocityRebaseCalls.fill(0);positionRebaseCalls.fill(0);stopFaultCalls.fill(0);daDirection=defaultDaDirection;measurementDirection=defaultMeasurementDirection;directionSafeDac.fill(0);directionDacWrites.fill(0);Binary_Init();}
+    void init(){PIDFlashMock_Reset();rx.clear();tx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;fpgaFault=uartBusy=false;uartStartFailures=0;digitalSnapshot={};enablePending.fill(false);deferEnable.fill(false);fpgaZeroCalls.fill(0);velocityRebaseCalls.fill(0);positionRebaseCalls.fill(0);stopFaultCalls.fill(0);daDirection=defaultDaDirection;measurementDirection=defaultMeasurementDirection;directionSafeDac.fill(0);directionDacWrites.fill(0);Binary_Init();}
     void pidStorageOnlineSaveAndBootLoad();
     void directionFlashSaveAndBootLoad();
     void mechanicalZeroAndAngleLimitsFlashRestore_data();
@@ -303,6 +351,7 @@ private slots:
     void protectionAccelerationUsesRollingEncoderWindows();
     void protectionSettingsFlashRestore_data();
     void protectionSettingsFlashRestore();
+    void digitalStatusReadbackIsPassiveAndCoalesced();
     void deviceFeedbackDecodedByHost();
     void deviceDebugDecodedByHost();
     void oneSecondAverage();
@@ -316,6 +365,36 @@ private slots:
     void enabledPositionWithResidualCanRealign();
     void stationaryPositionCanSelectZeroSpeed_data();
     void stationaryPositionCanSelectZeroSpeed();
+    void rollHoldRequiresQualifiedNavigation_data();
+    void rollHoldRequiresQualifiedNavigation();
+    void rollHoldRejectsMovingOrExcessiveAngle();
+    void rollHoldCH0ReturnsFromManualPosition_data();
+    void rollHoldCH0ReturnsFromManualPosition();
+    void rollHoldCH0KeepsDirectionAcrossAttitudeWrap_data();
+    void rollHoldCH0KeepsDirectionAcrossAttitudeWrap();
+    void rollHoldCH0ChoosesPermittedReturnPath_data();
+    void rollHoldCH0ChoosesPermittedReturnPath();
+    void rollHoldCH0StopsBeyondReturnTravel();
+    void ordinaryCH0MovesWithNavigationUnavailable();
+    void rollHoldWaitsForDriveEnable();
+    void rollHoldStopCancelsPendingEnable_data();
+    void rollHoldStopCancelsPendingEnable();
+    void rollHoldDisarmsOnInvalidNavigation_data();
+    void rollHoldDisarmsOnInvalidNavigation();
+    void rollHoldControlsDirectionAndRate_data();
+    void rollHoldControlsDirectionAndRate();
+    void rollHoldStopsOnStaleInputWithoutRestart();
+    void rollHoldStopPreemptsQueuedStarts();
+    void rollHoldIgnoresRequestsForOtherAxis();
+    void rollHoldCH0BenchKeepsCH2Disabled();
+    void attitudeHoldBothAxesUseIndependentInputs_data();
+    void attitudeHoldBothAxesUseIndependentInputs();
+    void attitudeHoldKeepsIndependentRateLimits();
+    void attitudeHoldRejectsInvalidRate();
+    void attitudeHoldKeepsIndependentGains();
+    void attitudeHoldRejectsInvalidGain_data();
+    void attitudeHoldRejectsInvalidGain();
+    void attitudeHoldStopPreemptsOnlySameAxis();
     void rawPositionScaleAndHostParsing();
     void simultaneousAxisControlAndEnable();
     void simultaneousAxisPositionTargets();
@@ -326,6 +405,53 @@ private slots:
     void axisDebugWirePreservesLegacyPayload();
     void stopCancelsOnlyItsOwnQueuedParameters();
 };
+void FirmwareTests::digitalStatusReadbackIsPassiveAndCoalesced(){
+    const auto query=tt::buildDigitalStatusQuery();
+    const auto priorEnableCalls=enableCalls;
+    digitalSnapshot={0x29u,0x16u,0x32u,1u};
+    velocity0.enabled=velocity.enabled=1u;
+    velocity0.target_set=.2f;
+    velocity.target_set=-.3f;
+    uartBusy=true;
+    overshootTick(query+query);
+    QVERIFY(tx.isEmpty());
+    uartBusy=false;
+    for(int i=0;i<25;++i)overshootTick();
+    tt::Parser parser;
+    QVector<tt::DigitalIoStatus> replies;
+    const auto collect=[&]{
+        for(const auto &packet:parser.feed(tx)){
+            if(packet.kind==tt::Packet::DigitalStatus)replies.append(packet.digitalStatus);
+        }
+        tx.clear();
+    };
+    collect();
+    QCOMPARE(replies.size(),1);
+    const auto first=replies.front();
+    QVERIFY(first.tick>1u&&first.tick<=tick);
+    QCOMPARE(first.dinFiltered,quint8(0x29));
+    QCOMPARE(first.dinActive,quint8(0x16));
+    QCOMPARE(first.doutApplied,quint8(0x32));
+    QVERIFY(first.valid);
+
+    digitalSnapshot={};
+    overshootTick(query);
+    while(tick+1u<first.tick+100u)overshootTick();
+    collect();
+    QCOMPARE(replies.size(),1);
+    for(int i=0;i<15;++i)overshootTick();
+    collect();
+    QCOMPARE(replies.size(),2);
+    QVERIFY(replies.back().tick>=first.tick+100u);
+    QVERIFY(!replies.back().valid);
+
+    QCOMPARE(velocity0.enabled,quint8(1));
+    QCOMPARE(velocity.enabled,quint8(1));
+    QCOMPARE(velocity0.target_set,.2f);
+    QCOMPARE(velocity.target_set,-.3f);
+    QVERIFY(enableCalls==priorEnableCalls);
+}
+
 void FirmwareTests::manualCaptureWrapExportAndGuards(){
     QString error;deliverAxes(tt::buildFinePid(1,false,.001,.02,0,&error));deliverAxes(tt::buildMotionParameter(1,6,10,&error));
     deliverAxes(tt::buildCaptureCommand(1,0,0,0,0));
@@ -1443,6 +1569,765 @@ void FirmwareTests::stationaryPositionCanSelectZeroSpeed(){
     a[axis].p2=10;v.target_ramp=cascaded?.1f:0;deliverAxes(tt::buildControl(a,fixedContract(),&error));QCOMPARE(Binary_VelocityMode(uint8_t(axis)),uint8_t(1));QCOMPARE(v.enabled,uint8_t(1));QCOMPARE(v.target_set,0.f);
     QCOMPARE(Binary_VelocityMode(uint8_t(axis==0?2:0)),uint8_t(1)); // other axis untouched
 }
+void FirmwareTests::rollHoldRequiresQualifiedNavigation_data(){
+    QTest::addColumn<int>("navigation");
+    QTest::addColumn<bool>("accepted");
+    QTest::newRow("preparation")<<0<<false;
+    QTest::newRow("coarse-alignment")<<1<<false;
+    QTest::newRow("fine-alignment")<<2<<true;
+    QTest::newRow("standalone-navigation")<<3<<true;
+    QTest::newRow("integrated-navigation")<<4<<true;
+    QTest::newRow("unrecognized-raw-status")<<0x13<<false;
+}
+
+void FirmwareTests::rollHoldRequiresQualifiedNavigation(){
+    QFETCH(int,navigation);
+    QFETCH(bool,accepted);
+    const auto status=quint8(navigation);
+    auto &actuator=velocityFor(rollTestAxis);
+    const auto start=rollHoldCommand(TT_ROLL_HOLD_START,1);
+    const auto query=rollHoldCommand(TT_ROLL_HOLD_QUERY);
+
+    for(int n=0;n<98;++n)rollTick(.2f,status);
+    rollTick(.2f,status,start);
+    auto reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(reply.reason,quint8(TT_ROLL_HOLD_INS_NOT_READY));
+    QCOMPARE(reply.navStatus,status);
+    QVERIFY(!(reply.flags&TT_ROLL_HOLD_READY));
+    QCOMPARE(actuator.enabled,uint8_t(0));
+
+    rollTick(.2f,status,query);
+    reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(bool(reply.flags&TT_ROLL_HOLD_READY),accepted);
+    QCOMPARE(reply.axis,int(rollTestAxis));
+    QCOMPARE(bool(reply.flags&TT_ROLL_HOLD_AXIS_CH0),rollTestAxis==0);
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+
+    rollTick(.2f,status,start);
+    rollTick(.2f,status,query);
+    reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(accepted?TT_ROLL_HOLD_ACTIVE:TT_ROLL_HOLD_OFF));
+    QCOMPARE(reply.reason,quint8(accepted?TT_ROLL_HOLD_NONE:TT_ROLL_HOLD_INS_NOT_READY));
+    QCOMPARE(actuator.enabled,uint8_t(accepted));
+    QCOMPARE(velocityFor(rollOtherAxis).enabled,uint8_t(0));
+}
+
+void FirmwareTests::rollHoldRejectsMovingOrExcessiveAngle(){
+    auto &actuator=velocityFor(rollTestAxis);
+    const auto start=rollHoldCommand(TT_ROLL_HOLD_START,1);
+    for(int n=0;n<100;++n)rollTick(.2f,4);
+    actuator.vel_dps=.2f;
+    rollTick(.2f,4,start);
+    QCOMPARE(takeRollReply().reason,quint8(TT_ROLL_HOLD_CH2_NOT_READY));
+    QCOMPARE(actuator.enabled,uint8_t(0));
+
+    if(rollTestAxis!=2)return;
+    actuator.vel_dps=0.f;
+    rollTick(5.1f,4,start);
+    QCOMPARE(takeRollReply().reason,quint8(TT_ROLL_HOLD_EXCESSIVE_ANGLE));
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+}
+
+void FirmwareTests::rollHoldCH0ReturnsFromManualPosition_data(){
+    QTest::addColumn<float>("startRoll");
+    QTest::newRow("positive-roll")<<30.f;
+    QTest::newRow("negative-roll")<<-30.f;
+}
+
+void FirmwareTests::rollHoldCH0ReturnsFromManualPosition(){
+    if(rollTestAxis!=0)QSKIP("Applies to the CH0 bench firmware");
+    QFETCH(float,startRoll);
+    const double origin=-double(startRoll);
+    const double sign=startRoll>0.f?1.0:-1.0;
+    setPosition(0,origin);
+    for(int n=0;n<100;++n)rollTick(startRoll,4);
+    QCOMPARE(velocity0.enabled,quint8(0));
+    QCOMPARE(velocity.enabled,quint8(0));
+
+    rollTick(startRoll,4,rollHoldCommand(TT_ROLL_HOLD_START,2));
+    rollTick(startRoll,4,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    auto reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.axis,0);
+    QCOMPARE(velocity0.enabled,quint8(1));
+    QVERIFY(sign*velocity0.target_set>0.f);
+
+    // Advance both mocked feedback sources together, past the old five-degree
+    // cutoff and through the mechanical zero. The rate command should return to zero.
+    for(int step=1;step<=60;++step){
+        const double travel=sign*step*.5;
+        setPosition(0,origin+travel);
+        for(int n=0;n<25;++n)rollTick(float(startRoll-travel),4);
+        QCOMPARE(velocity0.enabled,quint8(1));
+    }
+    for(int n=0;n<510;++n)rollTick(0.f,4);
+    rollTick(0.f,4,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.commandDps,0.0);
+    QCOMPARE(velocity.enabled,quint8(0));
+
+    rollTick(0.f,4,rollHoldCommand(TT_ROLL_HOLD_STOP));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(velocity0.enabled,quint8(0));
+}
+
+void FirmwareTests::rollHoldCH0KeepsDirectionAcrossAttitudeWrap_data(){
+    QTest::addColumn<float>("startRoll");
+    QTest::newRow("positive-to-negative-cut")<<179.999f;
+    QTest::newRow("negative-to-positive-cut")<<-179.999f;
+}
+
+void FirmwareTests::rollHoldCH0KeepsDirectionAcrossAttitudeWrap(){
+    if(rollTestAxis!=0)QSKIP("Applies to the CH0 bench firmware");
+    QFETCH(float,startRoll);
+    const double sign=startRoll>0.f?1.0:-1.0;
+    setPosition(0,-startRoll);
+    for(int n=0;n<100;++n)rollTick(startRoll);
+    rollTick(startRoll,3,rollHoldCommand(TT_ROLL_HOLD_START,2));
+    rollTick(startRoll);
+    QVERIFY(sign*velocity0.target_set>0.f);
+
+    // Shaft movement and small angle noise may take the measured roll across
+    // the +/-180-degree cut before the drive has moved in the selected direction.
+    setPosition(0,startRoll);
+    rollTick(-startRoll,3,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    const auto reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QVERIFY(sign*reply.commandDps>0.f);
+    QCOMPARE(stopFaultCalls[0],0u);
+}
+
+void FirmwareTests::rollHoldCH0ChoosesPermittedReturnPath_data(){
+    QTest::addColumn<float>("sign");
+    QTest::addColumn<float>("magnitude");
+    QTest::newRow("blocked-both-ways-near-upper")<<1.f<<22.f;
+    QTest::newRow("blocked-both-ways-near-lower")<<-1.f<<22.f;
+    QTest::newRow("alternate-inward-from-upper")<<1.f<<30.f;
+    QTest::newRow("alternate-inward-from-lower")<<-1.f<<30.f;
+}
+
+void FirmwareTests::rollHoldCH0ChoosesPermittedReturnPath(){
+    if(rollTestAxis!=0)QSKIP("Applies to the CH0 bench firmware");
+    QFETCH(float,sign);
+    QFETCH(float,magnitude);
+    constexpr quint8 both=TT_LIMIT_LOWER|TT_LIMIT_UPPER;
+    constexpr qint32 bound=17500000;
+    const float startRoll=sign*magnitude;
+    setPosition(0,sign*160.0);
+    rollTick(startRoll,4,limitRequest(TT_LIMIT_SET,1,-bound,bound));
+    QVERIFY(tx.contains(limitReply(1,TT_LIMIT_OK,both,TT_LIMIT_NO_ALARM,-bound,bound)));
+    tx.clear();
+
+    for(int n=0;n<100;++n)rollTick(startRoll,4);
+    rollTick(startRoll,4,rollHoldCommand(TT_ROLL_HOLD_START,2));
+    rollTick(startRoll,4,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    const auto reply=takeRollReply();
+    if(magnitude==22.f){
+        // +160 + 22 = +182, equivalent to -178. Neither endpoint is inside +/-175.
+        QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_OFF));
+        QCOMPARE(reply.reason,quint8(TT_ROLL_HOLD_LIMITS_OR_PROTECTION));
+        QCOMPARE(velocity0.enabled,quint8(0));
+        QCOMPARE(velocity0.target_set,0.f);
+        return;
+    }
+
+    // +160 + 30 = +190. Its equivalent -170 is reachable entirely inside
+    // the configured interval by moving inward along the other arc.
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QVERIFY(sign*reply.commandDps<0.f);
+    // Test both the inertial angle cut and encoder travel beyond half a turn.
+    for(int travel=5;travel<=185;travel+=5){
+        const float continuousRoll=magnitude+float(travel);
+        const float rawRoll=continuousRoll>=180.f?continuousRoll-360.f:continuousRoll;
+        setPosition(0,sign*(160.0-travel));
+        rollTick(sign*rawRoll,4);
+        QCOMPARE(velocity0.enabled,quint8(1));
+        QVERIFY(sign*velocity0.target_set<0.f);
+    }
+    QCOMPARE(stopFaultCalls[0],0u);
+    QCOMPARE(velocity.enabled,quint8(0));
+}
+
+void FirmwareTests::rollHoldCH0StopsBeyondReturnTravel(){
+    if(rollTestAxis!=0)QSKIP("Applies to the CH0 bench firmware");
+    constexpr float startRoll=30.f;
+    setPosition(0,-startRoll);
+    for(int n=0;n<100;++n)rollTick(startRoll);
+    rollTick(startRoll,3,rollHoldCommand(TT_ROLL_HOLD_START,2));
+
+    for(int travel=1;travel<=34;++travel){
+        setPosition(0,travel-startRoll);
+        rollTick(startRoll-travel);
+        QCOMPARE(velocity0.enabled,quint8(1));
+    }
+    setPosition(0,6.0);
+    rollTick(-6.f,3,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    const auto reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_FAULT));
+    QCOMPARE(reply.reason,quint8(TT_ROLL_HOLD_EXCESSIVE_ANGLE));
+    QCOMPARE(velocity0.enabled,quint8(0));
+    QCOMPARE(velocity0.target_set,0.f);
+}
+
+void FirmwareTests::ordinaryCH0MovesWithNavigationUnavailable(){
+    setPosition(0,12.0);
+    overshootTick(overshootCommand(0x64,0.f,0.f,0)); // no inertial input seen
+    QCOMPARE(velocity0.enabled,quint8(1));
+    overshootTick(overshootCommand(0x61,20.f,.25f,0));
+    QCOMPARE(Binary_VelocityMode(0),quint8(0));
+    QCOMPARE(position0.target,20.f);
+
+    rollTick(30.f,0,overshootCommand(0x62,0.f,0.f,0));
+    QCOMPARE(velocity0.enabled,quint8(0));
+    rollTick(30.f,0,overshootCommand(0x64,0.f,0.f,0)); // INS reports preparation
+    rollTick(30.f,0,overshootCommand(0x69,.25f,1.f,0));
+    QCOMPARE(velocity0.enabled,quint8(1));
+    QCOMPARE(Binary_VelocityMode(0),quint8(1));
+    QCOMPARE(velocity0.target_set,.25f);
+    QCOMPARE(velocity.enabled,quint8(0));
+}
+
+void FirmwareTests::rollHoldWaitsForDriveEnable(){
+    auto &actuator=velocityFor(rollTestAxis);
+    auto &other=velocityFor(rollOtherAxis);
+    deferEnable[rollTestAxis]=true;
+    other.enabled=rollOtherEnabled;
+    other.target_set=.25f;
+    const auto start=rollHoldCommand(TT_ROLL_HOLD_START,1);
+    const auto query=rollHoldCommand(TT_ROLL_HOLD_QUERY);
+    for(int n=0;n<100;++n)rollTick(.2f,2);
+
+    rollTick(.2f,2,start);
+    rollTick(.2f,2,query);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QVERIFY(enablePending[rollTestAxis]);
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+
+    enablePending[rollTestAxis]=false;
+    actuator.enabled=1;
+    rollTick(.2f,2,query);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(actuator.target_set,-.002f);
+    QCOMPARE(other.target_set,.25f);
+
+    for(int n=0;n<12;++n)rollTick(.2f,2);
+    tt::Parser parser;
+    bool activeModeReported=false;
+    for(const auto &packet:parser.feed(tx)){
+        if(packet.kind!=tt::Packet::Feedback)continue;
+        QCOMPARE(int(packet.telemetry.status[rollTestAxis]&0x0f),int(TT_ROLL_HOLD_MODE));
+        QVERIFY(packet.telemetry.status[rollTestAxis]&0x20);
+        QCOMPARE(bool(packet.telemetry.status[rollOtherAxis]&0x20),bool(rollOtherEnabled));
+        activeModeReported=true;
+    }
+    QVERIFY(activeModeReported);
+}
+
+void FirmwareTests::rollHoldStopCancelsPendingEnable_data(){
+    QTest::addColumn<bool>("dedicatedStop");
+    QTest::newRow("dedicated-stop")<<true;
+    QTest::newRow("ordinary-axis-stop")<<false;
+}
+
+void FirmwareTests::rollHoldStopCancelsPendingEnable(){
+    QFETCH(bool,dedicatedStop);
+    auto &actuator=velocityFor(rollTestAxis);
+    deferEnable[rollTestAxis]=true;
+    velocityFor(rollOtherAxis).enabled=rollOtherEnabled;
+    for(int n=0;n<100;++n)rollTick(.2f,2);
+    rollTick(.2f,2,rollHoldCommand(TT_ROLL_HOLD_START,1));
+    QVERIFY(enablePending[rollTestAxis]);
+
+    const auto stop=dedicatedStop?rollHoldCommand(TT_ROLL_HOLD_STOP):overshootCommand(0x62,0,0,rollTestAxis);
+    rollTick(.2f,2,stop);
+    rollTick(.2f,2,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QVERIFY(!enablePending[rollTestAxis]);
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+    QCOMPARE(velocityFor(rollOtherAxis).enabled,rollOtherEnabled);
+}
+
+void FirmwareTests::rollHoldDisarmsOnInvalidNavigation_data(){
+    QTest::addColumn<int>("invalidStatus");
+    QTest::addColumn<bool>("arming");
+    QTest::newRow("preparation-while-active")<<0<<false;
+    QTest::newRow("coarse-while-active")<<1<<false;
+    QTest::newRow("unrecognized-while-active")<<0x13<<false;
+    QTest::newRow("coarse-while-arming")<<1<<true;
+    QTest::newRow("stale-while-arming")<<-1<<true;
+}
+
+void FirmwareTests::rollHoldDisarmsOnInvalidNavigation(){
+    QFETCH(int,invalidStatus);
+    QFETCH(bool,arming);
+    auto &actuator=velocityFor(rollTestAxis);
+    deferEnable[rollTestAxis]=arming;
+    actuator.enabled=arming?0u:1u;
+    velocityFor(rollOtherAxis).enabled=rollOtherEnabled;
+    const auto query=rollHoldCommand(TT_ROLL_HOLD_QUERY);
+    for(int n=0;n<100;++n)rollTick(.2f,2);
+    rollTick(.2f,2,rollHoldCommand(TT_ROLL_HOLD_START,1));
+    QCOMPARE(takeRollReply().state,quint8(arming?TT_ROLL_HOLD_OFF:TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(enablePending[rollTestAxis],arming);
+
+    if(invalidStatus<0){
+        for(int age=1;age<5;++age){
+            overshootTick();
+            QVERIFY(enablePending[rollTestAxis]);
+        }
+        overshootTick(query);
+    }else{
+        rollTick(.2f,quint8(invalidStatus),query);
+    }
+    const auto fault=takeRollReply();
+    QCOMPARE(fault.state,quint8(TT_ROLL_HOLD_FAULT));
+    QCOMPARE(fault.reason,quint8(TT_ROLL_HOLD_INS_LOST));
+    QVERIFY(!(fault.flags&TT_ROLL_HOLD_READY));
+    QVERIFY(!enablePending[rollTestAxis]);
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+    QCOMPARE(velocityFor(rollOtherAxis).enabled,rollOtherEnabled);
+
+    for(int n=0;n<120;++n)rollTick(.2f,2);
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QVERIFY(!enablePending[rollTestAxis]);
+}
+
+void FirmwareTests::rollHoldControlsDirectionAndRate_data(){
+    QTest::addColumn<int>("direction");
+    QTest::addColumn<float>("sign");
+    QTest::newRow("positive-axis-increases-roll")<<1<<-1.f;
+    QTest::newRow("positive-axis-decreases-roll")<<2<<1.f;
+}
+
+void FirmwareTests::rollHoldControlsDirectionAndRate(){
+    QFETCH(int,direction);
+    QFETCH(float,sign);
+    auto &actuator=velocityFor(rollTestAxis);
+    auto &other=velocityFor(rollOtherAxis);
+    actuator.enabled=1;
+    other.enabled=rollOtherEnabled;
+    other.target_set=.25f;
+    for(int n=0;n<100;++n)rollTick(.2f);
+    rollTick(.2f,3,rollHoldCommand(TT_ROLL_HOLD_START,direction));
+    auto reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.direction,quint8(direction));
+    QCOMPARE(Binary_VelocityMode(rollTestAxis),uint8_t(1));
+    QCOMPARE(actuator.target_set,0.f);
+
+    rollTick(.2f);
+    QCOMPARE(actuator.target_set,sign*.002f);
+    for(int n=0;n<110;++n)rollTick(.2f);
+    QVERIFY(qAbs(actuator.target_set-sign*.2f)<.000001f);
+    rollTick(.2f,3,overshootCommand(0x69,-3.f,10.f,rollTestAxis));
+    QVERIFY(qAbs(actuator.target_set-sign*.2f)<.000001f);
+
+    for(int n=0;n<420;++n){
+        const auto previous=actuator.target_set;
+        rollTick(4.f);
+        QVERIFY(qAbs(actuator.target_set-previous)<=.002001f);
+        QVERIFY(qAbs(actuator.target_set)<=1.f);
+    }
+    QCOMPARE(actuator.target_set,sign*1.f);
+    rollTick(4.f,3,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.commandDps,double(sign));
+    QCOMPARE(reply.rateLimitDps,1.0);
+    QCOMPARE(other.enabled,rollOtherEnabled);
+    QCOMPARE(other.target_set,.25f);
+}
+
+void FirmwareTests::rollHoldStopsOnStaleInputWithoutRestart(){
+    auto &actuator=velocityFor(rollTestAxis);
+    actuator.enabled=1;
+    velocityFor(rollOtherAxis).enabled=rollOtherEnabled;
+    for(int n=0;n<100;++n)rollTick(.4f);
+    rollTick(.4f,3,rollHoldCommand(TT_ROLL_HOLD_START,1));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_ACTIVE));
+
+    const auto lastSampleTick=tick;
+    for(int age=1;age<20;++age){
+        if(age%2)Binary_UpdateRollInput(.4f,3,lastSampleTick);
+        overshootTick();
+        QCOMPARE(actuator.enabled,uint8_t(1));
+    }
+    overshootTick();
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+    QCOMPARE(velocityFor(rollOtherAxis).enabled,rollOtherEnabled);
+    QCOMPARE(stopFaultCalls[rollTestAxis],1u);
+    const auto fault=takeRollReply();
+    QCOMPARE(fault.state,quint8(TT_ROLL_HOLD_FAULT));
+    QCOMPARE(fault.reason,quint8(TT_ROLL_HOLD_INS_LOST));
+
+    for(int n=0;n<120;++n)rollTick(.4f);
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+    rollTick(.4f,3,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_FAULT));
+}
+
+void FirmwareTests::rollHoldStopPreemptsQueuedStarts(){
+    auto &actuator=velocityFor(rollTestAxis);
+    const auto start=rollHoldCommand(TT_ROLL_HOLD_START,1);
+    const auto stop=rollHoldCommand(TT_ROLL_HOLD_STOP);
+    actuator.enabled=1;
+    velocityFor(rollOtherAxis).enabled=rollOtherEnabled;
+    for(int n=0;n<100;++n)rollTick(.5f);
+    rollTick(.5f,3,start.repeated(7)+stop);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    for(int n=0;n<7;++n)rollTick(.5f);
+    QCOMPARE(actuator.target_set,0.f);
+
+    rollTick(.5f,3,start);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_ACTIVE));
+    rollTick(.5f,3,start+overshootCommand(0x62,0,0,rollTestAxis));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(actuator.target_set,0.f);
+    QCOMPARE(velocityFor(rollOtherAxis).enabled,rollOtherEnabled);
+}
+
+void FirmwareTests::rollHoldIgnoresRequestsForOtherAxis(){
+    if(dualAttitudeEnabled)QSKIP("Applies to fixed-axis stabilization");
+    auto &actuator=velocityFor(rollTestAxis);
+    auto &other=velocityFor(rollOtherAxis);
+    other.enabled=rollOtherEnabled;
+    const auto previousOtherEnableCalls=enableCalls[rollOtherAxis];
+    const auto query=rollHoldCommand(TT_ROLL_HOLD_QUERY);
+    for(int n=0;n<100;++n)rollTick(.2f);
+
+    rollTick(.2f,3,tt::buildRollHold(TT_ROLL_HOLD_START,1,rollOtherAxis));
+    rollTick(.2f,3,query);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QVERIFY(!enablePending[rollTestAxis]);
+    QCOMPARE(other.enabled,rollOtherEnabled);
+
+    rollTick(.2f,3,rollHoldCommand(TT_ROLL_HOLD_START,1));
+    rollTick(.2f,3,query);
+    auto reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.axis,int(rollTestAxis));
+    rollTick(.2f,3,tt::buildRollHold(TT_ROLL_HOLD_START,2,rollOtherAxis));
+    rollTick(.2f,3,query);
+    reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.axis,int(rollTestAxis));
+    rollTick(.2f,3,tt::buildRollHold(TT_ROLL_HOLD_STOP,0,rollOtherAxis));
+    rollTick(.2f,3,query);
+    reply=takeRollReply();
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.axis,int(rollTestAxis));
+    QCOMPARE(actuator.enabled,uint8_t(1));
+
+    rollTick(.2f,3,rollHoldCommand(TT_ROLL_HOLD_STOP));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(actuator.enabled,uint8_t(0));
+    QCOMPARE(other.enabled,rollOtherEnabled);
+    QCOMPARE(enableCalls[rollOtherAxis],previousOtherEnableCalls);
+}
+
+void FirmwareTests::rollHoldCH0BenchKeepsCH2Disabled(){
+    if(dualAttitudeEnabled||rollTestAxis!=0)QSKIP("Applies to fixed CH0 bench firmware");
+
+    const auto start=rollHoldCommand(TT_ROLL_HOLD_START,2);
+    const auto query=rollHoldCommand(TT_ROLL_HOLD_QUERY);
+    const auto previousCH2EnableCalls=enableCalls[2];
+    setPosition(2,90.0);
+    position.target=90.f;
+    for(int n=0;n<100;++n)rollTick(.2f);
+
+    velocity.enabled=1;
+    rollTick(.2f,3,start);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(velocity0.enabled,uint8_t(0));
+    QCOMPARE(velocity.enabled,uint8_t(1));
+
+    velocity.enabled=0;
+    enablePending[2]=true;
+    rollTick(.2f,3,start);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(velocity0.enabled,uint8_t(0));
+    QVERIFY(!enablePending[0]);
+    QVERIFY(enablePending[2]);
+
+    enablePending[2]=false;
+    rollTick(.2f,3,start);
+    rollTick(.2f,3,query);
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(velocity0.enabled,uint8_t(1));
+
+    rollTick(.2f,3,overshootCommand(0x64,0,0,2));
+    rollTick(.2f,3,overshootCommand(0x61,88.f,.25f,2));
+    QCOMPARE(velocity.enabled,uint8_t(0));
+    QVERIFY(!enablePending[2]);
+    QCOMPARE(position.target,90.f);
+    QCOMPARE(velocity.target_set,0.f);
+
+    rollTick(.2f,3,rollHoldCommand(TT_ROLL_HOLD_STOP));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(velocity0.enabled,uint8_t(0));
+    QCOMPARE(velocity.enabled,uint8_t(0));
+    QCOMPARE(enableCalls[2],previousCH2EnableCalls);
+}
+
+void FirmwareTests::attitudeHoldBothAxesUseIndependentInputs_data(){
+    QTest::addColumn<int>("ch0Attitude");
+    QTest::addColumn<float>("ch0Angle");
+    QTest::addColumn<float>("ch2Angle");
+    QTest::newRow("ch0-roll-ch2-pitch")<<int(tt::RollHoldRoll)<<.2f<<-.4f;
+    QTest::newRow("ch0-pitch-ch2-roll")<<int(tt::RollHoldPitch)<<-.4f<<.2f;
+}
+
+void FirmwareTests::attitudeHoldBothAxesUseIndependentInputs(){
+    if(!dualAttitudeEnabled)QSKIP("Applies to firmware with dual-axis stabilization");
+    QFETCH(int,ch0Attitude);
+    QFETCH(float,ch0Angle);
+    QFETCH(float,ch2Angle);
+    const auto ch2Attitude=ch0Attitude==tt::RollHoldRoll?tt::RollHoldPitch:tt::RollHoldRoll;
+    const auto query=rollHoldCommand(TT_ROLL_HOLD_QUERY);
+    const auto startCH0=tt::buildRollHold(TT_ROLL_HOLD_START,1,0,ch0Attitude);
+    const auto startCH2=tt::buildRollHold(TT_ROLL_HOLD_START,1,2,ch2Attitude);
+    const auto duplicate=tt::buildRollHold(TT_ROLL_HOLD_START,1,2,ch0Attitude);
+    const auto stopCH0=tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0);
+    const float roll=.2f,pitch=-.4f;
+
+    for(int n=0;n<100;++n)attitudeTick(roll,pitch);
+    attitudeTick(roll,pitch,3,startCH0);
+    QCOMPARE(velocity0.enabled,quint8(1));
+    QCOMPARE(velocity.enabled,quint8(0));
+
+    attitudeTick(roll,pitch,3,duplicate);
+    attitudeTick(roll,pitch);
+    auto replies=takeAttitudeReplies();
+    QCOMPARE(replies[2].state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(replies[2].reason,quint8(TT_ROLL_HOLD_ATTITUDE_IN_USE));
+    QCOMPARE(velocity0.enabled,quint8(1));
+    QCOMPARE(velocity.enabled,quint8(0));
+
+    attitudeTick(roll,pitch,3,startCH2);
+    for(int n=0;n<250;++n)attitudeTick(roll,pitch);
+    takeAttitudeReplies();
+    attitudeTick(roll,pitch,3,query);
+    attitudeTick(roll,pitch);
+    replies=takeAttitudeReplies();
+    QVERIFY(replies[0].flags&TT_ROLL_HOLD_DUAL_AXIS);
+    QVERIFY(replies[2].flags&TT_ROLL_HOLD_DUAL_AXIS);
+    QCOMPARE(bool(replies[0].flags&TT_ROLL_HOLD_MEASURE_PITCH),ch0Attitude==tt::RollHoldPitch);
+    QCOMPARE(bool(replies[2].flags&TT_ROLL_HOLD_MEASURE_PITCH),ch2Attitude==tt::RollHoldPitch);
+    QCOMPARE(replies[0].state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(replies[2].state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QVERIFY(qAbs(replies[0].rollDeg-ch0Angle)<.000001);
+    QVERIFY(qAbs(replies[2].rollDeg-ch2Angle)<.000001);
+    QVERIFY(qAbs(velocity0.target_set+ch0Angle)<.000001f);
+    QVERIFY(qAbs(velocity.target_set+ch2Angle)<.000001f);
+
+    attitudeTick(roll,pitch,3,stopCH0);
+    QCOMPARE(velocity0.enabled,quint8(0));
+    QCOMPARE(velocity.enabled,quint8(1));
+    QCOMPARE(velocity0.target_set,0.f);
+    QVERIFY(qAbs(velocity.target_set+ch2Angle)<.000001f);
+
+    attitudeTick(roll,pitch,3,startCH0);
+    QCOMPARE(velocity0.enabled,quint8(1));
+    attitudeTick(roll,pitch,1,query); // Coarse navigation is invalid for both sources.
+    attitudeTick(roll,pitch,1);
+    replies=takeAttitudeReplies();
+    for(const auto axis:{0,2}){
+        QCOMPARE(replies[axis].state,quint8(TT_ROLL_HOLD_FAULT));
+        QCOMPARE(replies[axis].reason,quint8(TT_ROLL_HOLD_INS_LOST));
+        QVERIFY(!(replies[axis].flags&TT_ROLL_HOLD_READY));
+        QCOMPARE(velocityFor(axis).enabled,quint8(0));
+        QCOMPARE(velocityFor(axis).target_set,0.f);
+    }
+
+    for(int n=0;n<120;++n)attitudeTick(roll,pitch);
+    QCOMPARE(velocity0.enabled,quint8(0));
+    QCOMPARE(velocity.enabled,quint8(0));
+}
+
+void FirmwareTests::attitudeHoldKeepsIndependentRateLimits(){
+    if(!dualAttitudeEnabled)QSKIP("Applies to firmware with dual-axis stabilization");
+    const auto startCH0=tt::buildRollHold(TT_ROLL_HOLD_START,2,0,tt::RollHoldRoll,50);
+    const auto startCH2=tt::buildRollHold(TT_ROLL_HOLD_START,2,2,tt::RollHoldPitch,1);
+    const auto query=rollHoldCommand(TT_ROLL_HOLD_QUERY);
+    const float roll=8.f,pitch=-3.f;
+    for(int n=0;n<100;++n)attitudeTick(roll,pitch);
+    attitudeTick(roll,pitch,3,startCH0);
+    attitudeTick(roll,pitch,3,startCH2);
+    for(int n=0;n<2550;++n){
+        const float previousCH0=velocity0.target_set,previousCH2=velocity.target_set;
+        attitudeTick(roll,pitch);
+        QVERIFY(velocity0.target_set-previousCH0<=.002001f);
+        QVERIFY(previousCH2-velocity.target_set<=.002001f);
+        QVERIFY(velocity0.target_set<=5.f);
+        QVERIFY(velocity.target_set>=-.1f);
+    }
+    takeAttitudeReplies();
+    attitudeTick(roll,pitch,3,query);
+    attitudeTick(roll,pitch);
+    const auto replies=takeAttitudeReplies();
+    QCOMPARE(replies[0].state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(replies[2].state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QVERIFY(replies[0].flags&tt::RollHoldRateConfig);
+    QVERIFY(replies[2].flags&tt::RollHoldRateConfig);
+    QCOMPARE(replies[0].rateLimitDps,5.0);
+    QVERIFY(qAbs(replies[2].rateLimitDps-.1)<.000001);
+    QCOMPARE(velocity0.target_set,5.f);
+    QVERIFY(qAbs(velocity.target_set+.1f)<.000001f);
+    QCOMPARE(replies[0].commandDps,5.0);
+    QVERIFY(qAbs(replies[2].commandDps+.1)<.000001);
+
+    // Increasing the speed limit must not change the proportional correction near level.
+    for(int n=0;n<2600;++n)attitudeTick(.04f,-.06f);
+    QVERIFY(qAbs(velocity0.target_set-.04f)<.000001f);
+    QVERIFY(qAbs(velocity.target_set+.06f)<.000001f);
+
+    // A new session with the legacy request returns to the default rate.
+    attitudeTick(roll,pitch,3,tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
+    attitudeTick(roll,pitch,3,tt::buildRollHold(TT_ROLL_HOLD_START,2,0));
+    takeAttitudeReplies();
+    for(int n=0;n<520;++n)attitudeTick(roll,pitch);
+    attitudeTick(roll,pitch,3,query);
+    attitudeTick(roll,pitch);
+    const auto restarted=takeAttitudeReplies();
+    QCOMPARE(restarted[0].rateLimitDps,1.0);
+    QCOMPARE(velocity0.target_set,1.f);
+    QVERIFY(qAbs(restarted[2].rateLimitDps-.1)<.000001);
+    QVERIFY(qAbs(velocity.target_set+.1f)<.000001f);
+}
+
+void FirmwareTests::attitudeHoldRejectsInvalidRate(){
+    for(int n=0;n<100;++n)rollTick(.4f);
+    const auto priorEnableCalls=enableCalls[rollTestAxis];
+    QByteArray request=rollHoldCommand(TT_ROLL_HOLD_START,1);
+    request[10]=char(51);
+    request[11]=char(tt::sum(request,2,11));
+    rollTick(.4f,3,request);
+    rollTick(.4f,3,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    QCOMPARE(takeRollReply().state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(velocityFor(rollTestAxis).target_set,0.f);
+    QCOMPARE(enableCalls[rollTestAxis],priorEnableCalls);
+    QVERIFY(!enablePending[rollTestAxis]);
+}
+
+void FirmwareTests::attitudeHoldKeepsIndependentGains(){
+    if(!dualAttitudeEnabled)QSKIP("Applies to firmware with dual-axis stabilization");
+    const auto query=tt::buildRollHoldGainQuery();
+    const auto startCH0=tt::buildRollHold(TT_ROLL_HOLD_START,2,0,tt::RollHoldRoll,50,6);
+    const auto startCH2=tt::buildRollHold(TT_ROLL_HOLD_START,2,2,tt::RollHoldPitch,15,18);
+    const float roll=2.f,pitch=-.4f;
+    for(int n=0;n<100;++n)attitudeTick(roll,pitch);
+    attitudeTick(roll,pitch,3,query);
+    attitudeTick(roll,pitch);
+    const auto ready=takeAttitudeReplies();
+    for(int axis:{0,2}){
+        QVERIFY(ready[axis].gainSupported);
+        QCOMPARE(ready[axis].state,quint8(TT_ROLL_HOLD_OFF));
+        QCOMPARE(ready[axis].kpPerSecond,1.0);
+    }
+
+    attitudeTick(roll,pitch,3,startCH0);
+    attitudeTick(roll,pitch,3,startCH2);
+    for(int n=0;n<680;++n)attitudeTick(roll,pitch);
+    takeAttitudeReplies();
+    attitudeTick(roll,pitch,3,query);
+    attitudeTick(roll,pitch);
+    const auto active=takeAttitudeReplies();
+    for(int axis:{0,2}){
+        QVERIFY(active[axis].gainSupported);
+        QCOMPARE(active[axis].state,quint8(TT_ROLL_HOLD_ACTIVE));
+    }
+    QCOMPARE(active[0].kpPerSecond,.6);
+    QCOMPARE(active[2].kpPerSecond,1.8);
+    QVERIFY(qAbs(active[0].commandDps-1.2)<.000001);
+    QVERIFY(qAbs(active[2].commandDps+.72)<.000001);
+    QVERIFY(qAbs(velocity0.target_set-1.2f)<.000001f);
+    QVERIFY(qAbs(velocity.target_set+.72f)<.000001f);
+
+    for(int n=0;n<800;++n)attitudeTick(.2f,-2.f);
+    QVERIFY(qAbs(velocity0.target_set-.12f)<.000001f);
+    QCOMPARE(velocity.target_set,-1.5f);
+
+    // A legacy status reader still receives v1, and a legacy start uses the default gain.
+    attitudeTick(.2f,-2.f,3,rollHoldCommand(TT_ROLL_HOLD_QUERY));
+    attitudeTick(.2f,-2.f);
+    const auto legacy=takeAttitudeReplies();
+    for(int axis:{0,2}){
+        QVERIFY(!legacy[axis].gainSupported);
+        QCOMPARE(legacy[axis].state,quint8(TT_ROLL_HOLD_ACTIVE));
+    }
+    attitudeTick(.2f,-2.f,3,tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
+    attitudeTick(.2f,-2.f,3,tt::buildRollHold(TT_ROLL_HOLD_START,2,0));
+    for(int n=0;n<120;++n)attitudeTick(.2f,-2.f);
+    takeAttitudeReplies();
+    attitudeTick(.2f,-2.f,3,query);
+    attitudeTick(.2f,-2.f);
+    const auto restarted=takeAttitudeReplies();
+    for(int axis:{0,2})QVERIFY(restarted[axis].gainSupported);
+    QCOMPARE(restarted[0].kpPerSecond,1.0);
+    QCOMPARE(restarted[2].kpPerSecond,1.8);
+    QVERIFY(qAbs(velocity0.target_set-.2f)<.000001f);
+    QCOMPARE(velocity.target_set,-1.5f);
+}
+
+void FirmwareTests::attitudeHoldRejectsInvalidGain_data(){
+    QTest::addColumn<int>("kpTenths");
+    QTest::newRow("zero")<<0;
+    QTest::newRow("one-above-maximum")<<21;
+}
+
+void FirmwareTests::attitudeHoldRejectsInvalidGain(){
+    QFETCH(int,kpTenths);
+    for(int n=0;n<100;++n)rollTick(.4f);
+    const auto priorEnableCalls=enableCalls[rollTestAxis];
+    auto request=tt::buildRollHold(TT_ROLL_HOLD_START,1,rollTestAxis,tt::RollHoldRoll,10,10);
+    QCOMPARE(request.size(),12);
+    request[9]=char(kpTenths<<1);
+    request[11]=char(tt::sum(request,2,11));
+    rollTick(.4f,3,request);
+    rollTick(.4f,3,tt::buildRollHoldGainQuery());
+    const auto reply=takeRollReply();
+    QVERIFY(reply.gainSupported);
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_OFF));
+    QCOMPARE(velocityFor(rollTestAxis).target_set,0.f);
+    QCOMPARE(enableCalls[rollTestAxis],priorEnableCalls);
+    QVERIFY(!enablePending[rollTestAxis]);
+}
+
+void FirmwareTests::attitudeHoldStopPreemptsOnlySameAxis(){
+    if(!dualAttitudeEnabled)QSKIP("Applies to firmware with dual-axis stabilization");
+    const auto startCH0=tt::buildRollHold(TT_ROLL_HOLD_START,1,0,tt::RollHoldRoll);
+    const auto startCH2=tt::buildRollHold(TT_ROLL_HOLD_START,1,2,tt::RollHoldPitch);
+    const auto stopCH0=tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0);
+    const float roll=.2f,pitch=-.4f;
+    for(int n=0;n<100;++n)attitudeTick(roll,pitch);
+
+    // Stopping idle CH0 must not discard a queued CH2 start.
+    attitudeTick(roll,pitch,3,startCH2+stopCH0);
+    for(int n=0;n<4;++n)attitudeTick(roll,pitch);
+    QCOMPARE(velocity0.enabled,quint8(0));
+    QCOMPARE(velocity.enabled,quint8(1));
+
+    attitudeTick(roll,pitch,3,startCH0+stopCH0);
+    for(int n=0;n<4;++n)attitudeTick(roll,pitch);
+    QCOMPARE(velocity0.enabled,quint8(0));
+    QCOMPARE(velocity.enabled,quint8(1));
+
+    attitudeTick(roll,pitch,3,tt::buildRollHold(TT_ROLL_HOLD_STOP,0,2));
+    QCOMPARE(velocity.enabled,quint8(0));
+}
+
 void FirmwareTests::rawPositionScaleAndHostParsing(){
     // Exercise channels independently: CH0/CH2 use 25 bits, CH1 retains 24 bits.
     const quint32 counts[2][6]={{0,1,8388608,16777216,25165824,33554431},

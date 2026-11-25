@@ -22,6 +22,7 @@
 
 /* USER CODE BEGIN 0 */
 #include "../App/function/turntable_wire.h"
+#include "../App/function/ins_receiver.h"
 
 /* USER CODE END 0 */
 
@@ -59,7 +60,11 @@ void MX_UART4_Init(void)
 
   /* USER CODE END UART4_Init 1 */
   huart4.Instance = UART4;
+#if TT_INS_RS422_3_RX
+  huart4.Init.BaudRate = 460800; /* RS422-3 INS navigation output. */
+#else
   huart4.Init.BaudRate = 115200;
+#endif
   huart4.Init.WordLength = UART_WORDLENGTH_8B;
   huart4.Init.StopBits = UART_STOPBITS_1;
   huart4.Init.Parity = UART_PARITY_NONE;

@@ -38,7 +38,7 @@ void TT_TestFPGAWrite(uint16_t address, uint16_t value);
 /*=============================================================================
  * 内部状态
  *
- * 上下文归属：标注[ISR]的变量由1ms中断写、主循环读（8/16位访问原子，
+ * 上下文归属：标注[ISR]的变量由1ms中断写、主循环读（8/16/32位对齐访问原子，
  * volatile禁止编译器缓存读取）；enc_cache为结构体，主循环读取存在
  * 撕裂可能，当前消费者仅每秒一次的调试读取可接受，电机闭环接入时
  * 改双缓冲发布（见docs/电机闭环控制分步实施计划_20261003.md步骤4）。
@@ -118,10 +118,10 @@ static void fpga_io_enc_sync_diag_tick(volatile FPGA_IO_EncoderSyncDiag_t *diag,
 }
 #endif
 
-/* [ISR]回读缓存：DOUT安全态(1ms)、DAC/DOUT实际生效值(100ms)，
- * 供主循环零FMC成本查询 */
+/* [ISR]回读缓存：数字量及DOUT安全态(1ms)、DAC实际生效值(100ms)。 */
+/* 用一次对齐的32位读写发布三个电平字节及有效位。 */
+static volatile uint32_t digital_snapshot_cache;
 static volatile uint8_t  dout_status_cache;
-static volatile uint8_t  dout_applied_cache;
 static volatile uint16_t dac_applied_cache[FPGA_IO_DAC_CH_COUNT];
 static uint8_t dout_expected_enabled;  /* [ISR] 上一拍设置的DOUT总使能，含主动关闭 */
 
@@ -447,6 +447,7 @@ int FPGA_IO_Init(void)
     dac_direction_flips = 0u;
     dout_expected_enabled = 0u;
     dout_status_cache = 0u;
+    digital_snapshot_cache = 0u;
 
     /* 1. 就绪等待与身份/版本校验；版本不匹配只允许诊断，直接返回。 */
     if (!fpga_io_wait_ready(500u)) {
@@ -492,7 +493,6 @@ int FPGA_IO_Init(void)
     req_dac_flag = 0u;
     req_dout_flag = 0u;
     req_dout_en_flag = 0u;
-    dout_applied_cache = 0u;
     dac_applied_cache[0] = 0u;
     dac_applied_cache[1] = 0u;
     dac_applied_cache[2] = 0u;
@@ -765,11 +765,15 @@ void FPGA_IO_1msIsrService(void)
     fpga_io_enc_start_synchronized();
 #endif
 
-    /* 2. DIN刷新：电平缓存直取最新值；边沿事件先留存再按读到的掩码W1C回写
+    /* 2. 刷新DIN电平和DOUT实际生效值；输入边沿先留存再按读到的掩码W1C回写
      *（只清已处理位，清除同拍的新事件FPGA优先保留，不丢失）。 */
     rising = FPGA_FMC_READ(FPGA_REG_DIN_RISING) & FPGA_DIN_VALID_MASK;
     falling = FPGA_FMC_READ(FPGA_REG_DIN_FALLING) & FPGA_DIN_VALID_MASK;
-    din_level_cache = (uint8_t)(FPGA_FMC_READ(FPGA_REG_DIN_ACTIVE) & FPGA_DIN_VALID_MASK);
+    const uint32_t filtered = FPGA_FMC_READ(FPGA_REG_DIN_FILTERED) & FPGA_DIN_VALID_MASK;
+    const uint32_t active = FPGA_FMC_READ(FPGA_REG_DIN_ACTIVE) & FPGA_DIN_VALID_MASK;
+    const uint32_t applied = FPGA_FMC_READ(FPGA_REG_DOUT_APPLIED) & FPGA_DOUT_VALID_MASK;
+    din_level_cache = (uint8_t)active;
+    digital_snapshot_cache = filtered | (active << 8) | (applied << 16) | (1u << 24);
     if (rising != 0u) {
         din_rising_cache |= (uint8_t)rising;
         FPGA_FMC_WRITE(FPGA_REG_DIN_RISING, rising);
@@ -779,15 +783,22 @@ void FPGA_IO_1msIsrService(void)
         FPGA_FMC_WRITE(FPGA_REG_DIN_FALLING, falling);
     }
 
-    /* 3. 每100ms缓存DAC/DOUT实际生效值，供主循环查询。 */
+    /* 3. 每100ms缓存DAC实际生效值，供主循环查询。 */
     service_cycle++;
     if ((service_cycle % 100u) == 0u) {
-        dout_applied_cache = (uint8_t)(FPGA_FMC_READ(FPGA_REG_DOUT_APPLIED) &
-                                       FPGA_DOUT_VALID_MASK);
         dac_applied_cache[0] = FPGA_FMC_READ(FPGA_REG_DAC0_VALUE_APPLIED);
         dac_applied_cache[1] = FPGA_FMC_READ(FPGA_REG_DAC1_VALUE_APPLIED);
         dac_applied_cache[2] = FPGA_FMC_READ(FPGA_REG_DAC2_VALUE_APPLIED);
     }
+}
+
+void FPGA_IO_GetDigitalSnapshot(FPGA_IO_DigitalSnapshot_t *out)
+{
+    const uint32_t snapshot = digital_snapshot_cache;
+    out->din_filtered = (uint8_t)snapshot;
+    out->din_active = (uint8_t)(snapshot >> 8);
+    out->dout_applied = (uint8_t)(snapshot >> 16);
+    out->valid = (uint8_t)(snapshot >> 24);
 }
 
 /*=============================================================================
@@ -846,7 +857,7 @@ uint8_t FPGA_IO_DOUT_GetShadow(void)
 
 uint8_t FPGA_IO_DOUT_GetApplied(void)
 {
-    return dout_applied_cache;   /* ISR每100ms回读的实际生效值缓存 */
+    return (uint8_t)(digital_snapshot_cache >> 16);
 }
 
 void FPGA_IO_DOUT_Enable(uint8_t enable)

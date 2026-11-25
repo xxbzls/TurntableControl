@@ -59,6 +59,23 @@ const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中�
 const QStringList protectionNames={QStringLiteral("位置误差"),QStringLiteral("速度"),QStringLiteral("加速度")};
 const QStringList protectionUnits={QStringLiteral("°"),QStringLiteral("°/s"),QStringLiteral("°/s²")};
 enum FlashOperation { QueryFlash=0, SavePid=1, SaveZero=2, SaveLimits=3, SaveProtection=4, SaveDirections=5 };
+enum RollHoldAction { QueryRollHold=0, StartRollHold=1, StopRollHold=2 };
+constexpr int RollHoldMotionMode=10;
+constexpr double DigitalIoPollInterval=.2;
+constexpr double DigitalIoFeedbackTimeout=1.2;
+const QStringList rollHoldAttitudes={QStringLiteral("横滚"),QStringLiteral("俯仰")};
+int rollHoldActionAxis(const QByteArray &frame,RollHoldAction action) {
+    if(frame.size()!=12||quint8(frame.at(0))!=0xa5||quint8(frame.at(1))!=0xa5||
+       quint8(frame.at(2))!=0xe0||quint8(frame.at(6))!=action)return -1;
+    const quint8 encoded=quint8(frame.at(8));
+    return encoded==1?0:(encoded==0?2:-1);
+}
+const QStringList rollHoldReasons={QString(),QStringLiteral("惯导未就绪"),QStringLiteral("执行轴未就绪"),
+    QStringLiteral("限位或联锁未满足"),QStringLiteral("姿态角或回正行程超出范围"),QStringLiteral("惯导反馈失效"),
+    QStringLiteral("执行轴反馈失效"),QStringLiteral("主板不支持所请求的稳定控制"),
+    QStringLiteral("另一轴已在使用此惯导姿态分量")};
+const QStringList rollNavigationStates={QStringLiteral("准备"),QStringLiteral("粗对准"),QStringLiteral("精对准"),
+    QStringLiteral("自主"),QStringLiteral("组合")};
 const QStringList flashSections={QString(),QStringLiteral("PID"),QStringLiteral("机械零位"),
     QStringLiteral("上下限"),QStringLiteral("防护阈值"),QStringLiteral("DA 与测角方向")};
 const QStringList flashResults={QStringLiteral("保存完成"),QStringLiteral("参数相同，未重复擦写"),
@@ -250,10 +267,11 @@ void MainWindow::buildUi() {
     auto *diagnosticLayout=new QVBoxLayout(diagnostics);
     auto *diagnosticTools=new QHBoxLayout;diagnosticLayout->addLayout(diagnosticTools);
     auto *diagnosticMode=new QComboBox;diagnosticMode->setObjectName("diagnosticViewChoice");
-    diagnosticMode->addItems({QStringLiteral("当前轴跟踪"),QStringLiteral("三轴总览")});
+    diagnosticMode->addItems({QStringLiteral("当前轴跟踪"),QStringLiteral("三轴总览"),QStringLiteral("FPGA I/O 状态")});
     diagnosticTools->addWidget(diagnosticMode);diagnosticTools->addStretch();
     auto *feedbackScroll=new QScrollArea;feedbackScroll->setWidgetResizable(true);feedbackScroll->setWidget(allFeedback);
     auto *diagnosticViews=new QStackedWidget;diagnosticViews->addWidget(debugScroll);diagnosticViews->addWidget(feedbackScroll);
+    diagnosticViews->addWidget(buildDigitalIoView());
     diagnosticLayout->addWidget(diagnosticViews,1);views->addTab(diagnostics,QStringLiteral("跟踪诊断"));
     connect(diagnosticMode,QOverload<int>::of(&QComboBox::currentIndexChanged),diagnosticViews,&QStackedWidget::setCurrentIndex);
     auto *support=new QTabWidget;views->addTab(support,QStringLiteral("通信日志"));auto *logPage=new QWidget;auto *logLayout=new QVBoxLayout(logPage);
@@ -296,6 +314,97 @@ void MainWindow::buildUi() {
     connect(saveLog,&QPushButton::clicked,this,[this]{const QString path=chooseSavePath(this,QStringLiteral("导出通信日志"),"turntable_log.txt","Text (*.txt)");if(path.isEmpty())return;
         QFile f(path);if(!f.open(QIODevice::WriteOnly|QIODevice::Truncate))log(f.errorString());else f.write(m_log->toPlainText().toUtf8());});
 }
+QWidget *MainWindow::buildDigitalIoView(){
+    m_digitalIoView=new QWidget;
+    m_digitalIoView->setObjectName("digitalIoView");
+    auto *layout=new QVBoxLayout(m_digitalIoView);
+    auto *tools=new QHBoxLayout;
+    m_readDigitalIo=button(QStringLiteral("读取 I/O"),tools);
+    m_readDigitalIo->setObjectName("readDigitalIo");
+    m_autoDigitalIo=new QCheckBox(QStringLiteral("连续读取"));
+    m_autoDigitalIo->setObjectName("autoDigitalIo");
+    tools->addWidget(m_autoDigitalIo);
+    tools->addStretch();
+    layout->addLayout(tools);
+    connect(m_readDigitalIo,&QPushButton::clicked,this,[this]{requestDigitalIoStatus(true);});
+
+    m_digitalIoStatus=new QLabel;
+    m_digitalIoStatus->setObjectName("digitalIoStatus");
+    m_digitalIoStatus->setWordWrap(true);
+    layout->addWidget(m_digitalIoStatus);
+    m_digitalIoTable=new QTableWidget(3,4);
+    m_digitalIoTable->setObjectName("digitalIoTable");
+    m_digitalIoTable->setHorizontalHeaderLabels({QStringLiteral("轴"),
+        QStringLiteral("DIN 滤波后电平"),QStringLiteral("DIN 有效位"),QStringLiteral("DOUT 实际电平")});
+    m_digitalIoTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_digitalIoTable->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);
+    m_digitalIoTable->verticalHeader()->hide();
+    m_digitalIoTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    const QStringList groups={QStringLiteral("内框 CH0"),QStringLiteral("中框 CH1"),QStringLiteral("外框 CH2")};
+    for(int axis=0;axis<3;++axis){
+        m_digitalIoTable->setItem(axis,0,new QTableWidgetItem(groups.at(axis)));
+        for(int column=1;column<4;++column){
+            auto *item=new QTableWidgetItem;
+            item->setTextAlignment(Qt::AlignCenter);
+            m_digitalIoTable->setItem(axis,column,item);
+        }
+    }
+    layout->addWidget(m_digitalIoTable);
+    auto *hint=new QLabel(QStringLiteral("DIN 有效位经 FPGA 极性转换。锁紧、限位的实际通道以现场接线核对为准。"));
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    layout->addStretch();
+    return m_digitalIoView;
+}
+
+bool MainWindow::digitalIoQueryReady() const{
+    return profile()==tt::Profile::Document&&(m_serial.isOpen()||m_demo)&&!m_exporting&&
+        !m_pidStorePending&&!m_pidStoreUncertain&&!m_waiting&&m_queue.isEmpty()&&m_serial.bytesToWrite()==0;
+}
+
+void MainWindow::requestDigitalIoStatus(bool manual){
+    if(!digitalIoQueryReady())return;
+    const double now=m_clock.nsecsElapsed()/1e9;
+    if(!manual&&(!m_serial.isOpen()||(m_lastDigitalIoPoll>=0&&now-m_lastDigitalIoPoll<DigitalIoPollInterval)))
+        return;
+    if(send(tt::buildDigitalStatusQuery(),manual?QStringLiteral("FPGA I/O 状态查询"):QString()))
+        m_lastDigitalIoPoll=now;
+    if(manual)refreshDigitalIo(now);
+}
+
+void MainWindow::refreshDigitalIo(double now){
+    const bool document=profile()==tt::Profile::Document;
+    const bool connected=m_serial.isOpen()||m_demo;
+    const bool received=m_lastDigitalIo>=0;
+    const bool fresh=received&&now-m_lastDigitalIo<=DigitalIoFeedbackTimeout;
+    const bool usable=document&&connected&&fresh&&m_digitalIo.valid;
+    m_readDigitalIo->setEnabled(digitalIoQueryReady());
+    m_autoDigitalIo->setEnabled(document&&m_serial.isOpen()&&!m_exporting);
+    if(!document)m_digitalIoStatus->setText(QStringLiteral("FPGA I/O 回读需要文档协议。"));
+    else if(!connected)m_digitalIoStatus->setText(QStringLiteral("连接主板后读取 FPGA I/O 状态。"));
+    else if(m_exporting)m_digitalIoStatus->setText(QStringLiteral("采样导出中，FPGA I/O 查询已暂停。"));
+    else if(!received)m_digitalIoStatus->setText(m_lastDigitalIoPoll>=0?
+        QStringLiteral("等待主板 FPGA I/O 回读。旧固件可能不支持此查询。"):
+        QStringLiteral("尚未读取 FPGA I/O 状态。"));
+    else if(!fresh)m_digitalIoStatus->setText(QStringLiteral("FPGA I/O 回读已超时。"));
+    else if(!m_digitalIo.valid)m_digitalIoStatus->setText(QStringLiteral("主板 FPGA I/O 快照无效。"));
+    else m_digitalIoStatus->setText(QStringLiteral("主板回读时间 %1 ms").arg(m_digitalIo.tick));
+
+    const quint8 masks[]={m_digitalIo.dinFiltered,m_digitalIo.dinActive,m_digitalIo.doutApplied};
+    for(int axis=0;axis<3;++axis){
+        const int first=axis*2;
+        for(int column=0;column<3;++column){
+            const quint8 mask=masks[column];
+            const QString prefix=column==2?QStringLiteral("DOUT"):QStringLiteral("DIN");
+            const QString a=usable?QString::number((mask>>first)&1u):QStringLiteral("—");
+            const QString b=usable?QString::number((mask>>(first+1))&1u):QStringLiteral("—");
+            const QString value=QStringLiteral("%1%2=%3  %1%4=%5").arg(prefix).arg(first).arg(a).arg(first+1).arg(b);
+            auto *item=m_digitalIoTable->item(axis,column+1);
+            if(item->text()!=value)item->setText(value);
+        }
+    }
+}
+
 QWidget *MainWindow::buildControlTab() {
     auto *w=new QWidget;auto *layout=new QVBoxLayout(w);
     w->setObjectName("standardControlPage");
@@ -330,7 +439,96 @@ QWidget *MainWindow::buildControlTab() {
     const QList<QPair<QString,QByteArray>> commands={{QStringLiteral("流开"),"$set,STREAM,1\n"},{QStringLiteral("流关"),"$set,STREAM,0\n"},{QStringLiteral("状态"),"$get,STATUS\n"},{QStringLiteral("规划"),"$get,PMOTION\n"},{QStringLiteral("残差统计"),"$get,POSSTAT\n"}};
     for(const auto &c:commands){auto *b=button(c.first,queries);m_legacyOnlyButtons<<b;connect(b,&QPushButton::clicked,this,[this,c]{sendSimple(c.second,c.first);});}
     layout->addWidget(motionTabs);
+    layout->addWidget(buildRollHoldPanel());
     layout->addStretch();return w;
+}
+QWidget *MainWindow::buildRollHoldPanel(){
+    m_rollHoldPanel=new QGroupBox(QStringLiteral("横滚稳定（惯导）"));
+    m_rollHoldPanel->setObjectName("rollHoldPanel");
+    m_rollHoldPanel->hide();
+    auto *layout=new QVBoxLayout(m_rollHoldPanel);
+    m_rollHoldAxisChoice=new QComboBox;
+    m_rollHoldAxisChoice->setObjectName("rollHoldAxisChoice");
+    m_rollHoldAxisChoice->addItem(QStringLiteral("执行轴 CH0"),0);
+    m_rollHoldAxisChoice->addItem(QStringLiteral("执行轴 CH2"),2);
+    m_rollHoldAxisChoice->setToolTip(QStringLiteral("选择稳定闭环的执行轴。普通位置和速度指令使用上方轴页签。"));
+    m_rollHoldAxisChoice->hide();
+    layout->addWidget(m_rollHoldAxisChoice);
+    m_rollHoldAttitude=new QComboBox;
+    m_rollHoldAttitude->setObjectName("rollHoldAttitude");
+    m_rollHoldAttitude->addItem(QStringLiteral("惯导横滚 → 0°"),int(tt::RollHoldRoll));
+    m_rollHoldAttitude->addItem(QStringLiteral("惯导俯仰 → 0°"),int(tt::RollHoldPitch));
+    m_rollHoldAttitude->hide();
+    layout->addWidget(m_rollHoldAttitude);
+    m_rollHoldDirection=new QComboBox;
+    m_rollHoldDirection->setObjectName("rollHoldDirection");
+    m_rollHoldDirection->addItem(QStringLiteral("请选择现场已核对的方向"),0);
+    m_rollHoldDirection->addItem(QStringLiteral("正向使横滚角增大"),1);
+    m_rollHoldDirection->addItem(QStringLiteral("正向使横滚角减小"),2);
+    layout->addWidget(m_rollHoldDirection);
+    m_rollHoldRateRow=new QWidget;
+    auto *rateLayout=new QHBoxLayout(m_rollHoldRateRow);
+    rateLayout->setContentsMargins(0,0,0,0);
+    rateLayout->addWidget(new QLabel(QStringLiteral("回零限速")));
+    m_rollHoldRate=number(0.1,tt::RollHoldMaxRateTenths/10.0,tt::RollHoldDefaultRateTenths/10.0,1);
+    m_rollHoldRate->setObjectName("rollHoldRate");
+    m_rollHoldRate->setSingleStep(0.1);
+    m_rollHoldRate->setSuffix(QStringLiteral(" °/s"));
+    m_rollHoldRate->setToolTip(QStringLiteral("仅作用于当前轴，下次投入稳定闭环时生效。"));
+    rateLayout->addWidget(m_rollHoldRate,1);
+    m_rollHoldRateRow->hide();
+    layout->addWidget(m_rollHoldRateRow);
+    m_rollHoldKpRow=new QWidget;
+    auto *kpLayout=new QHBoxLayout(m_rollHoldKpRow);
+    kpLayout->setContentsMargins(0,0,0,0);
+    kpLayout->addWidget(new QLabel(QStringLiteral("姿态外环比例")));
+    m_rollHoldKp=number(0.1,tt::RollHoldMaxKpTenths/10.0,tt::RollHoldDefaultKpTenths/10.0,1);
+    m_rollHoldKp->setObjectName("rollHoldKp");
+    m_rollHoldKp->setSingleStep(0.1);
+    m_rollHoldKp->setSuffix(QStringLiteral(" s⁻¹"));
+    m_rollHoldKp->setToolTip(QStringLiteral("按惯导姿态偏差计算修正速度，受回零限速约束。当前轴下次投入稳定闭环时生效。"));
+    kpLayout->addWidget(m_rollHoldKp,1);
+    m_rollHoldKpRow->hide();
+    layout->addWidget(m_rollHoldKpRow);
+    auto *row=new QHBoxLayout;
+    layout->addLayout(row);
+    m_queryRollHold=button(QStringLiteral("读取状态"),row);
+    m_queryRollHold->setObjectName("queryRollHold");
+    m_startRollHold=button(QStringLiteral("投入稳定闭环"),row);
+    m_startRollHold->setObjectName("startRollHold");
+    m_stopRollHold=button(QStringLiteral("退出稳定"),row);
+    m_stopRollHold->setObjectName("stopRollHold");
+    m_stopRollHold->setToolTip(QStringLiteral("退出稳定后，重新投入普通闭环即可发送位置或速率指令。"));
+    m_rollHoldStatus=new QLabel;
+    m_rollHoldStatus->setObjectName("rollHoldStatus");
+    m_rollHoldStatus->setWordWrap(true);
+    m_rollHoldStatus->setToolTip(QStringLiteral("惯导数据由主板 RS422-3 接收并回读。"));
+    layout->addWidget(m_rollHoldStatus);
+    connect(m_rollHoldAxisChoice,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{refreshRollHold(m_clock.nsecsElapsed()/1e9);});
+    connect(m_rollHoldAttitude,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{
+        if(!m_rollHoldDual)return;
+        auto &axis=m_dualRollHold[m_selectedAxis];
+        axis.attitude=m_rollHoldAttitude->currentData().toInt();
+        axis.direction=0;
+        updateRollHoldAxis(m_selectedAxis);
+        refreshRollHold(m_clock.nsecsElapsed()/1e9);
+    });
+    connect(m_rollHoldDirection,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{
+        if(m_rollHoldDual)m_dualRollHold[m_selectedAxis].direction=m_rollHoldDirection->currentData().toInt();
+        refreshRollHold(m_clock.nsecsElapsed()/1e9);
+    });
+    connect(m_rollHoldRate,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this](double rate){
+        const int axis=rollHoldAxis();
+        if(axis>=0)m_rollHoldRateDps[axis]=rate;
+    });
+    connect(m_rollHoldKp,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this](double kp){
+        const int axis=rollHoldAxis();
+        if(axis>=0)m_rollHoldKpPerSecond[axis]=kp;
+    });
+    connect(m_queryRollHold,&QPushButton::clicked,this,[this]{requestRollHold(QueryRollHold);});
+    connect(m_startRollHold,&QPushButton::clicked,this,[this]{requestRollHold(StartRollHold);});
+    connect(m_stopRollHold,&QPushButton::clicked,this,[this]{requestRollHold(StopRollHold);});
+    return m_rollHoldPanel;
 }
 QWidget *MainWindow::buildAngleLimitTab(){
     auto *page=new QWidget;
@@ -627,6 +825,19 @@ void MainWindow::resetSession(){finishCaptureExport(QStringLiteral("会话重置
         axis.haveDirections=false;axis.parkPositionInputOnFeedback=false;axis.directions={};axis.directionMessage.clear();
     }
     m_lastDisplay=-1;m_displayClock={};m_displayGaps=0;m_numbersFromDisplay=false;for(auto &mean:m_displayNumbers)mean.clear();
+    m_digitalIo={};m_lastDigitalIo=m_lastDigitalIoPoll=-1;m_autoDigitalIo->setChecked(false);
+    refreshDigitalIo(0);
+    m_rollHold={};m_lastRollHold=-1;m_lastRollHoldPoll=-1;m_rollHoldStartRequested=-1;
+    m_lastRollHoldGainStatus=-1;m_probeRollHoldGain=true;
+    m_rollHoldRequestedAxis=-1;
+    m_rollHoldDual=false;
+    m_dualRollHold={};
+    m_dualRollHold[2].attitude=tt::RollHoldPitch;
+    m_rollHoldRateDps.fill(1.0);
+    m_rollHoldKpPerSecond.fill(tt::RollHoldDefaultKpTenths/10.0);
+    {const QSignalBlocker block(m_rollHoldAxisChoice);m_rollHoldAxisChoice->setCurrentIndex(0);}
+    updateRollHoldAxis(-1);
+    refreshRollHold(0);
     m_dashboard->reset();refreshDebugView();refreshMechanicalZero();refreshAngleLimits();refreshProtection();loadDirectionInput();refreshDirections();
     for(int r=0;r<3;++r)for(int c=0;c<6;++c){m_feedback->item(r,c)->setText(QStringLiteral("—"));m_feedback->item(r,c)->setToolTip(QString());}}
 void MainWindow::saveAxisInputs(){
@@ -683,6 +894,7 @@ void MainWindow::disconnectSerial(){m_pidStoreTimer.stop();if(m_pidStorePending&
         m_axes[m_directionRequestAxis].directionMessage=QStringLiteral("连接中断，方向装订结果待核对。");
         m_directionRequestAxis=-1;
     }
+    m_autoDigitalIo->setChecked(false);refreshDigitalIo(m_clock.nsecsElapsed()/1e9);
     refreshMechanicalZero();refreshAngleLimits();refreshProtection();refreshDirections();m_haveFeedback=false;m_dirty=true;log(QStringLiteral("已关闭本机串口连接。转台运动与使能状态以主板为准。"));}
 void MainWindow::startDemo(){
     if(m_serial.isOpen())return;if(m_demo){disconnectSerial();return;}QString error;if(!lockSession(&error)){log(error);return;}resetSession();m_demo=true;m_demoCounter=0;
@@ -719,6 +931,12 @@ void MainWindow::receive(const QByteArray &bytes){
         else if(p.kind==tt::Packet::Protection)ingestProtection(p.protection);
         else if(p.kind==tt::Packet::AxisDirection)ingestDirection(p.direction);
         else if(p.kind==tt::Packet::Overshoot)m_dashboard->ingestOvershoot(p.overshoot,now*.001);
+        else if(p.kind==tt::Packet::RollHold)ingestRollHold(p.rollHold);
+        else if(p.kind==tt::Packet::DigitalStatus){
+            m_digitalIo=p.digitalStatus;
+            m_lastDigitalIo=m_clock.nsecsElapsed()/1e9;
+            refreshDigitalIo(m_lastDigitalIo);
+        }
         else if(p.kind==tt::Packet::Capture)ingestCapture(p.capture);
         else if(p.kind==tt::Packet::Parameters)log(QStringLiteral("RX 参数回读 0x%1（字段映射待确认） %2").arg(p.parameterId,2,16,QChar('0')).arg(QString::fromLatin1(p.raw.toHex(' '))));
         else handleText(p.text);
@@ -752,6 +970,234 @@ void MainWindow::ingest(const tt::Telemetry &t){
         line+=","+(t.legacy?QString::number(t.din):QString())+","+(t.legacy?QString::number(t.encoderErrors):QString())+","+(t.legacy?display(t.speedCommand,9):QString())+"\n";
         const QByteArray encoded=line.toUtf8();if(m_csv.write(encoded)!=encoded.size()){log(QStringLiteral("CSV写入失败，停止记录。"));stopRecording();}
     }
+}
+void MainWindow::ingestRollHold(const tt::RollHoldStatus &status){
+    if(status.axis!=0&&status.axis!=2)return;
+    const double now=m_clock.nsecsElapsed()/1e9;
+    if(status.gainSupported)m_lastRollHoldGainStatus=now;
+    if(status.flags&tt::RollHoldDualAxis){
+        auto &axis=m_dualRollHold[status.axis];
+        const auto &previous=axis.status;
+        const bool updateControls=status.axis==m_selectedAxis&&
+            (!m_rollHoldDual||previous.state!=status.state||previous.direction!=status.direction||previous.attitude!=status.attitude);
+        if(!m_rollHoldDual)m_rollHoldPanelAxis=-1;
+        m_rollHoldDual=true;
+        axis.status=status;
+        axis.received=now;
+        if(status.state!=0||status.reason!=0)axis.startRequested=-1;
+        if(updateControls)updateRollHoldAxis(status.axis);
+        refreshRollHold(now);
+        return;
+    }
+    if(m_rollHoldDual)return;
+    if(status.state!=0||status.reason!=0||((m_rollHold.flags^status.flags)&tt::RollHoldSelectableAxis)||
+       (!(status.flags&tt::RollHoldSelectableAxis)&&m_rollHold.axis!=status.axis)){
+        m_rollHoldStartRequested=-1;
+        m_rollHoldRequestedAxis=-1;
+    }
+    if((status.flags&tt::RollHoldSelectableAxis)&&status.state==1){
+        const QSignalBlocker block(m_rollHoldAxisChoice);
+        m_rollHoldAxisChoice->setCurrentIndex(m_rollHoldAxisChoice->findData(status.axis));
+    }
+    m_rollHold=status;
+    m_lastRollHold=now;
+    refreshRollHold(now);
+}
+void MainWindow::updateRollHoldAxis(int axis){
+    m_rollHoldPanelAxis=axis;
+    const QSignalBlocker directionBlock(m_rollHoldDirection),attitudeBlock(m_rollHoldAttitude),rateBlock(m_rollHoldRate);
+    const QSignalBlocker kpBlock(m_rollHoldKp);
+    int direction=0,attitude=tt::RollHoldRoll;
+    if(m_rollHoldDual){
+        const auto &data=m_dualRollHold[axis];
+        const bool active=data.status.state==1;
+        direction=active?data.status.direction:data.direction;
+        attitude=active?data.status.attitude:data.attitude;
+    }
+    m_rollHoldDirection->setCurrentIndex(m_rollHoldDirection->findData(direction));
+    m_rollHoldAttitude->setCurrentIndex(m_rollHoldAttitude->findData(attitude));
+    m_rollHoldRate->setValue(axis>=0?m_rollHoldRateDps[axis]:1.0);
+    m_rollHoldKp->setValue(axis>=0?m_rollHoldKpPerSecond[axis]:tt::RollHoldDefaultKpTenths/10.0);
+    const QString prefix=axis<0?QString():QStringLiteral("CH%1 ").arg(axis);
+    const QString component=rollHoldAttitudes.value(attitude);
+    m_rollHoldDirection->setItemText(1,prefix+QStringLiteral("正向使%1角增大").arg(component));
+    m_rollHoldDirection->setItemText(2,prefix+QStringLiteral("正向使%1角减小").arg(component));
+    m_rollHoldPanel->setTitle((m_rollHoldDual?QStringLiteral("稳定平台（惯导）"):QStringLiteral("横滚稳定（惯导）"))+
+        (axis<0?QString():QStringLiteral(" · 执行轴 CH%1").arg(axis)));
+    m_startRollHold->setToolTip(m_rollHoldDual?
+        QStringLiteral("用上方轴页签切换执行轴。手动摆位前先撤使能；确认该轴可转动且停稳后，投入闭环使所选姿态角回到 0°。"):
+        (axis==0?QStringLiteral("手动摆位前先撤使能。CH0 停稳且 CH2 撤使能后，直接投入稳定闭环，目标为惯导横滚 0°。"):
+        QStringLiteral("确认执行轴可自由转动并停稳后投入稳定闭环，目标为惯导横滚 0°。")));
+}
+int MainWindow::rollHoldAxis() const{
+    if(m_rollHoldDual)return m_selectedAxis;
+    if(m_lastRollHold<0)return -1;
+    if(!(m_rollHold.flags&tt::RollHoldSelectableAxis)||m_rollHold.state==1)return m_rollHold.axis;
+    if(m_rollHoldRequestedAxis>=0)return m_rollHoldRequestedAxis;
+    if(m_haveFeedback&&m_latest.hasStatus){
+        for(int axis:{0,2})if((m_latest.status[axis]&0x0f)==RollHoldMotionMode)return axis;
+    }
+    return m_rollHoldAxisChoice->currentData().toInt();
+}
+bool MainWindow::rollHoldOwnsAxis(int axis) const{
+    if(m_haveFeedback&&m_latest.hasStatus&&(m_latest.status[axis]&0x0f)==RollHoldMotionMode)return true;
+    if(m_rollHoldDual){
+        const auto &data=m_dualRollHold[axis];
+        return data.startRequested>=0||(data.received>=0&&data.status.state==1);
+    }
+    return axis==m_rollHoldRequestedAxis||(m_lastRollHold>=0&&axis==m_rollHold.axis&&m_rollHold.state==1);
+}
+QString MainWindow::rollHoldStartBlockReason(double now) const{
+    if(profile()!=tt::Profile::Document)return QStringLiteral("请使用文档协议连接主板。");
+    if(!m_serial.isOpen()&&!m_demo)return QStringLiteral("请连接串口。");
+    const int axis=rollHoldAxis();
+    const auto &status=m_rollHoldDual?m_dualRollHold[axis].status:m_rollHold;
+    const double received=m_rollHoldDual?m_dualRollHold[axis].received:m_lastRollHold;
+    const double requested=m_rollHoldDual?m_dualRollHold[axis].startRequested:m_rollHoldStartRequested;
+    if(requested>=0)return QStringLiteral("等待主板确认启动结果。");
+    if(received<0||now-received>.6)return QStringLiteral("等待主板稳定状态。");
+    if(!m_rollHoldDual&&!(status.flags&tt::RollHoldSelectableAxis)&&m_selectedAxis!=axis)
+        return QStringLiteral("请切换到执行轴 CH%1。").arg(axis);
+    if(status.state==1)return QStringLiteral("正在稳定%1。").arg(rollHoldAttitudes.value(status.attitude));
+    if(!(status.flags&tt::RollHoldHasSample))return QStringLiteral("等待有效惯导反馈。");
+    if(status.navStatus<0x02||status.navStatus>0x04)
+        return QStringLiteral("惯导需处于精对准、自主或组合状态。");
+    if(!(status.flags&tt::RollHoldReady))return QStringLiteral("等待有效惯导反馈。");
+    QString why;
+    if(!binaryReady(true,&why)||!motionReady(axis,&why,false))return why;
+    if((m_latest.status[axis]&0x0f)==RollHoldMotionMode)return QStringLiteral("等待 CH%1 退出稳定的反馈。").arg(axis);
+    if(m_latest.status[axis]&0x10)return QStringLiteral("请先让 CH%1 停稳。").arg(axis);
+    if(!m_rollHoldDual&&axis==0&&((m_latest.status[2]&0x30)||m_feedbackGeneration<m_axes[2].requiredFeedbackGeneration))
+        return QStringLiteral("CH2 须退出闭环并停稳。");
+    if(m_rollHoldDirection->currentData().toInt()==0)
+        return QStringLiteral("请选择已核对的安装方向。");
+    if(m_exporting||m_pidStorePending||m_pidStoreUncertain||m_mechanicalZeroAxis==axis||
+       (m_angleLimitRequestAxis==axis&&m_angleLimitWriting)||
+       (m_protectionRequestAxis==axis&&m_protectionWriting)||
+       (m_directionRequestAxis==axis&&m_directionKind!=tt::DirectionKind::Query))
+        return QStringLiteral("请先完成采样导出或装订回读。");
+    if(m_waiting||!m_queue.isEmpty()||m_serial.bytesToWrite()>0)
+        return QStringLiteral("等待串口发送完成。");
+    return {};
+}
+void MainWindow::refreshRollHold(double now){
+    const bool show=profile()==tt::Profile::Document;
+    m_rollHoldPanel->setVisible(show);
+    if(m_rollHoldStartRequested>=0&&now-m_rollHoldStartRequested>1.0){
+        m_rollHoldStartRequested=-1;
+        m_rollHoldRequestedAxis=-1;
+        log(QStringLiteral("横滚稳定启动结果未确认，请核对主板状态。"));
+    }
+    for(int axis:{0,2}){
+        auto &data=m_dualRollHold[axis];
+        if(data.startRequested>=0&&now-data.startRequested>1.0){
+            data.startRequested=-1;
+            log(QStringLiteral("CH%1 稳定启动结果未确认，请核对主板状态。").arg(axis));
+        }
+    }
+    if(!show)return;
+    const bool connected=m_serial.isOpen()||m_demo;
+    const int axis=rollHoldAxis();
+    const auto &status=m_rollHoldDual?m_dualRollHold[axis].status:m_rollHold;
+    const double received=m_rollHoldDual?m_dualRollHold[axis].received:m_lastRollHold;
+    const bool fresh=received>=0&&now-received<=.6;
+    const bool active=fresh&&status.state==1;
+    const bool selectable=!m_rollHoldDual&&m_lastRollHold>=0&&(status.flags&tt::RollHoldSelectableAxis);
+    const bool adjustableRate=status.flags&tt::RollHoldRateConfig;
+    if(axis!=m_rollHoldPanelAxis)updateRollHoldAxis(axis);
+    const bool selected=axis>=0&&(selectable||m_selectedAxis==axis);
+    const QString block=rollHoldStartBlockReason(now);
+    m_rollHoldAxisChoice->setVisible(selectable);
+    m_rollHoldAxisChoice->setEnabled(connected&&fresh&&!rollHoldOwnsAxis(0)&&!rollHoldOwnsAxis(2));
+    m_rollHoldAttitude->setVisible(m_rollHoldDual);
+    m_queryRollHold->setEnabled(connected);
+    m_startRollHold->setEnabled(block.isEmpty());
+    m_stopRollHold->setEnabled(connected&&selected);
+    const bool canConfigure=connected&&fresh&&selected&&!rollHoldOwnsAxis(axis);
+    m_rollHoldDirection->setEnabled(canConfigure);
+    m_rollHoldAttitude->setEnabled(canConfigure);
+    m_rollHoldRateRow->setVisible(adjustableRate);
+    m_rollHoldRate->setEnabled(canConfigure&&adjustableRate);
+    m_rollHoldKpRow->setVisible(status.gainSupported);
+    m_rollHoldKp->setEnabled(canConfigure&&status.gainSupported);
+    if(!fresh){
+        m_rollHoldStatus->setText(block);
+        return;
+    }
+    const QString component=rollHoldAttitudes.value(status.attitude);
+    QString state=active?QStringLiteral("稳定中"):(status.state==2?QStringLiteral("已故障退出"):QStringLiteral("未启动"));
+    if(status.reason!=0)
+        state+=QStringLiteral(" · ")+rollHoldReasons.value(status.reason,QStringLiteral("原因码 %1").arg(status.reason));
+    if(active)
+        state+=QStringLiteral(" · CH%1 正向使%2角%3").arg(status.axis).arg(component,
+            status.direction==1?QStringLiteral("增大"):QStringLiteral("减小"));
+    const QString angle=(status.flags&tt::RollHoldHasSample)?display(status.rollDeg,4)+QStringLiteral("°"):QStringLiteral("—");
+    const QString nav=(status.flags&tt::RollHoldHasSample)?
+        QStringLiteral("%1（0x%2）").arg(rollNavigationStates.value(status.navStatus,QStringLiteral("未知")),
+            QString::number(status.navStatus,16).rightJustified(2,QChar('0')).toUpper()):QStringLiteral("—");
+    QString details=QStringLiteral("%1\n惯导%2 %3 · 目标 0° · 导航 %4\n速度指令 %5°/s")
+        .arg(state,component,angle,nav,display(status.commandDps,3));
+    if(active||!adjustableRate)
+        details+=QStringLiteral(" · 稳定限速 ±%1°/s").arg(display(status.rateLimitDps,1));
+    if(active&&status.gainSupported)
+        details+=QStringLiteral("\n外环比例 %1 s⁻¹").arg(display(status.kpPerSecond,1));
+    if(m_rollHoldDual){
+        const int otherAxis=axis==0?2:0;
+        const auto &other=m_dualRollHold[otherAxis];
+        QString otherState;
+        if(other.startRequested>=0)otherState=QStringLiteral("等待稳定启动确认");
+        else if(other.received<0||now-other.received>.6)otherState=QStringLiteral("稳定状态待回读");
+        else if(other.status.state==1)otherState=QStringLiteral("正在稳定%1").arg(rollHoldAttitudes.value(other.status.attitude));
+        else if(other.status.state==2)otherState=QStringLiteral("稳定故障退出");
+        else otherState=QStringLiteral("稳定未投入");
+        details+=QStringLiteral("\nCH%1 %2").arg(otherAxis).arg(otherState);
+    }
+    if((!active||!selected)&&!block.isEmpty())details+=QStringLiteral("\n")+block;
+    m_rollHoldStatus->setText(details);
+}
+void MainWindow::sendRollHoldStatusQuery(double now,const QString &description){
+    m_lastRollHoldPoll=now;
+    const bool gainConfirmed=m_lastRollHoldGainStatus>=0&&now-m_lastRollHoldGainStatus<=.6;
+    // Probe extended status while keeping legacy status polls available.
+    const bool gainQuery=gainConfirmed||m_probeRollHoldGain;
+    if(!gainConfirmed)m_probeRollHoldGain=!m_probeRollHoldGain;
+    send(gainQuery?tt::buildRollHoldGainQuery():tt::buildRollHold(QueryRollHold),description);
+}
+void MainWindow::requestRollHold(int action){
+    if(profile()!=tt::Profile::Document)return;
+    const double now=m_clock.nsecsElapsed()/1e9;
+    const int axis=rollHoldAxis();
+    if(action==StartRollHold){
+        const QString block=rollHoldStartBlockReason(now);
+        if(!block.isEmpty()){log(block);return;}
+        const int attitude=m_rollHoldDual?m_dualRollHold[axis].attitude:tt::RollHoldRoll;
+        const auto &status=m_rollHoldDual?m_dualRollHold[axis].status:m_rollHold;
+        m_rollHoldRate->interpretText();
+        m_rollHoldKp->interpretText();
+        const int rateTenths=(status.flags&tt::RollHoldRateConfig)?int(std::lround(m_rollHoldRate->value()*10)):0;
+        const int kpTenths=status.gainSupported?int(std::lround(m_rollHoldKp->value()*10)):0;
+        if(send(tt::buildRollHold(StartRollHold,m_rollHoldDirection->currentData().toInt(),axis,attitude,rateTenths,kpTenths),
+                QStringLiteral("CH%1 投入稳定闭环").arg(axis))){
+            if(m_rollHoldDual)m_dualRollHold[axis].startRequested=now;
+            else{
+                m_rollHoldStartRequested=now;
+                m_rollHoldRequestedAxis=axis;
+            }
+        }
+    }else if(action==StopRollHold){
+        if(axis<0||(!m_rollHoldDual&&!(m_rollHold.flags&tt::RollHoldSelectableAxis)&&m_selectedAxis!=axis))return;
+        if(send(tt::buildRollHold(StopRollHold,0,axis),QStringLiteral("CH%1 退出稳定").arg(axis),true)){
+            if(m_rollHoldDual)m_dualRollHold[axis].startRequested=-1;
+            else{
+                m_rollHoldStartRequested=-1;
+                m_rollHoldRequestedAxis=-1;
+            }
+            m_axes[axis].requiredFeedbackGeneration=m_feedbackGeneration+1;
+        }
+    }else if(action==QueryRollHold){
+        sendRollHoldStatusQuery(now,QStringLiteral("读取稳定状态"));
+    }
+    refreshRollHold(now);
 }
 void MainWindow::ingestDisplay(const tt::DisplayData &d){
     const double now=m_clock.nsecsElapsed()/1e9;
@@ -829,6 +1275,16 @@ void MainWindow::updateUi(){
     refreshAngleLimits();
     refreshProtection();
     const double now=m_clock.nsecsElapsed()/1e9;const auto &s=m_parser.stats();
+    refreshRollHold(now);
+    if(m_rollHoldPanel->isVisible()&&m_serial.isOpen()&&!m_exporting&&!m_pidStorePending&&!m_pidStoreUncertain&&
+       !m_waiting&&m_queue.isEmpty()&&m_serial.bytesToWrite()==0&&
+       (m_lastRollHoldPoll<0||now-m_lastRollHoldPoll>=.2)){
+        sendRollHoldStatusQuery(now);
+    }
+    if(m_digitalIoView->isVisible()){
+        if(m_autoDigitalIo->isChecked())requestDigitalIoStatus(false);
+        refreshDigitalIo(now);
+    }
     if(now-m_lastRateTime>=1){m_frameRate=(s.frames-m_lastFrameCount)/(now-m_lastRateTime);m_lastFrameCount=s.frames;m_lastRateTime=now;
         if(m_csv.isOpen() && (!m_csv.flush() || !m_raw.flush() || !m_debugCsv.flush() || (m_displayCsv.isOpen()&&!m_displayCsv.flush()))){log(QStringLiteral("记录刷新失败，停止记录。"));stopRecording();}}
     const bool stale=!m_haveFeedback || m_lastFeedback<0 || now-m_lastFeedback>.5;
@@ -886,6 +1342,10 @@ bool MainWindow::send(const QByteArray &b,const QString &description,bool priori
             bool motion=false,safety=false,enable=false;
             for(int axis=0;axis<3;++axis){const quint8 op=quint8(b.at(2+9*axis));
                 if(axis==1&&op!=0){log(QStringLiteral("未发送：CH1仅测角，不支持控制。"));return false;}
+                if(op!=0&&op!=0x62&&op!=0x65&&rollHoldOwnsAxis(axis)){
+                    log(QStringLiteral("CH%1 正在启动或执行稳定，请先退出稳定。").arg(axis));return false;}
+                if(!m_rollHoldDual&&axis==2&&op!=0&&op!=0x62&&op!=0x65&&rollHoldOwnsAxis(0)){
+                    log(QStringLiteral("CH0 稳定期间，CH2 须保持退出闭环。"));return false;}
                 if(axis==m_mechanicalZeroAxis&&op!=0&&op!=0x62&&op!=0x65){
                     log(axisNames[axis]+QStringLiteral(" · 等待机械零位确认后再使能或运动。"));return false;}
                 if(axis==m_angleLimitRequestAxis&&m_angleLimitWriting&&op!=0&&op!=0x62&&op!=0x65){
@@ -906,7 +1366,11 @@ bool MainWindow::send(const QByteArray &b,const QString &description,bool priori
             if(safety)priority=true;
         }else if(b.size()==24&&b.startsWith(QByteArray::fromHex("a5a5"))){
             const quint8 type=quint8(b.at(2)),axis=quint8(b.at(6));
-            if((type==0xc6||type==0xd1||type==0xd3)&&axis!=1&&axis!=3){log(QStringLiteral("未发送：参数轴仅支持方位CH0或横滚CH2。"));return false;}
+            if(type==0xc6||type==0xd1||type==0xd3){
+                if(axis!=1&&axis!=3){log(QStringLiteral("未发送：参数轴仅支持方位CH0或横滚CH2。"));return false;}
+                if(rollHoldOwnsAxis(axis-1)){
+                    log(QStringLiteral("CH%1 正在启动或执行稳定，请退出稳定后再装订参数。").arg(axis-1));return false;}
+            }
         }
     }
     auto requireNewFeedback=[&]{for(int axis:{0,2})if(needsFeedback[axis])m_axes[axis].requiredFeedbackGeneration=m_feedbackGeneration+1;};
@@ -923,10 +1387,14 @@ bool MainWindow::queueTx(const QByteArray &b,const QString &description,bool pri
         if(profile()==tt::Profile::Document&&b.size()==32&&b.startsWith(QByteArray::fromHex("a5a5"))){
             for(int axis:{0,2}){const quint8 op=quint8(b.at(2+9*axis));cancelAxis[axis]=op==0x62||op==0x65;}
         }
+        const int rollStopAxis=rollHoldActionAxis(b,StopRollHold);
+        if(profile()==tt::Profile::Document&&rollStopAxis>=0)cancelAxis[rollStopAxis]=true;
         const bool scoped=cancelAxis[0]||cancelAxis[2];
         auto remaining=[&](const Pending &pending){
             Pending kept=pending;
             if(!scoped)return Pending{}; // 旧ASCII的停车/开环只控制CH2，沿用原先的整队取消。
+            const int rollStartAxis=rollHoldActionAxis(kept.bytes,StartRollHold);
+            if(rollStartAxis>=0&&cancelAxis[rollStartAxis])return Pending{};
             if(kept.bytes.startsWith(QByteArray::fromHex("a5a5"))){
                 if(kept.bytes.size()==32){
                     bool changed=false,hasCommand=false;
@@ -966,6 +1434,9 @@ void MainWindow::finishSubmittedWrite(){
         for(int axis:{0,2}){const quint8 op=quint8(m_pending.bytes.at(2+9*axis));
             if(op==0x62||op==0x64||op==0x65)m_axes[axis].requiredFeedbackGeneration=m_feedbackGeneration+1;}
     }
+    const int rollStopAxis=rollHoldActionAxis(m_pending.bytes,StopRollHold);
+    if(profile()==tt::Profile::Document&&rollStopAxis>=0)
+        m_axes[rollStopAxis].requiredFeedbackGeneration=m_feedbackGeneration+1;
     if(profile()==tt::Profile::Document||m_priorityAfterPending){
         m_txTimer.stop();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;
         QTimer::singleShot(0,this,[this]{pumpTx();});
@@ -980,7 +1451,7 @@ void MainWindow::pumpTx(){
             m_queue.clear();m_waiting=false;m_priorityAfterPending=false;m_pending={};m_writeOffset=0;m_txTimer.stop();return;}
         m_writeOffset+=n;m_txBytes+=quint64(n);
         if(m_writeOffset<m_pending.bytes.size()){m_txTimer.start();return;}
-        log(QStringLiteral("TX已提交 [%1] %2%3").arg(m_pending.description,QString::fromLatin1(m_pending.bytes.toHex(' ').toUpper()),
+        if(!m_pending.description.isEmpty())log(QStringLiteral("TX已提交 [%1] %2%3").arg(m_pending.description,QString::fromLatin1(m_pending.bytes.toHex(' ').toUpper()),
             profile()==tt::Profile::Document?QStringLiteral("；协议无通用ACK，执行未确认"):
                 (m_priorityAfterPending?QStringLiteral("；优先指令待发，跳过本帧ACK等待"):QStringLiteral("；等待固件应答"))));
         m_txTimer.start();
@@ -1021,14 +1492,17 @@ bool MainWindow::binaryReady(bool mapping,QString *why)const{
         *why=QStringLiteral("未发送：配套H743使用32字节小端补码、位置P1=角度/P2=速度、速率P1=速度/P2=加速度。其他候选仅供预览，不能连接发送。");return false;}
     return true;
 }
-bool MainWindow::motionReady(int axis,QString *why)const{
+bool MainWindow::motionReady(int axis,QString *why,bool requireClosedLoop)const{
     const double age=m_clock.nsecsElapsed()/1e9-m_lastFeedback;
     if(!m_haveFeedback||!m_latest.hasStatus||m_lastFeedback<0||age>.5){
-        *why=QStringLiteral("未发送运动：CH%1闭环反馈缺失或已超时，请等待新鲜状态反馈后重新操作；指令未缓存。").arg(axis);return false;}
-    if(m_feedbackGeneration<m_axes[axis].requiredFeedbackGeneration||!(m_latest.status[axis]&0x20)){
-        *why=QStringLiteral("未发送运动：尚未收到CH%1已闭环的新反馈；使能提交不代表已执行，请确认反馈后重新操作，指令未缓存。").arg(axis);return false;}
+        *why=(requireClosedLoop?QStringLiteral("未发送运动：CH%1闭环反馈缺失或已超时，请等待新鲜状态反馈后重新操作；指令未缓存。"):
+            QStringLiteral("等待 CH%1 新鲜状态反馈。")).arg(axis);return false;}
+    if(m_feedbackGeneration<m_axes[axis].requiredFeedbackGeneration||(requireClosedLoop&&!(m_latest.status[axis]&0x20))){
+        *why=(requireClosedLoop?QStringLiteral("未发送运动：尚未收到CH%1已闭环的新反馈；使能提交不代表已执行，请确认反馈后重新操作，指令未缓存。"):
+            QStringLiteral("等待 CH%1 新鲜状态反馈。")).arg(axis);return false;}
     if(m_latest.status[axis]&0x80){
-        *why=QStringLiteral("未发送运动：CH%1反馈报警，请先检查本轴状态。").arg(axis);return false;}
+        *why=(requireClosedLoop?QStringLiteral("未发送运动：CH%1反馈报警，请先检查本轴状态。"):
+            QStringLiteral("CH%1 反馈报警，请先检查本轴状态。")).arg(axis);return false;}
     return true;
 }
 bool MainWindow::directPositionCandidate(int axis)const{

@@ -37,6 +37,7 @@ private slots:
     void dashboardSeparatesMotionAndTuning();
     void dashboardShowsDeviceOvershootPerAxis();
     void workspaceKeepsStopControlsAndOrganizesDiagnostics();
+    void digitalIoDiagnosticsShowsReadOnlyGroupedSnapshot();
     void dashboardCascadeHoldIsNotMicrostep();
     void dashboardReadbackIsActualAndStaleAware();
     void dashboardVelocityStatisticsExcludeRamps();
@@ -57,6 +58,12 @@ private slots:
     void rawMotionCannotBypassFeedbackGate();
     void ch2AllowsCommandsAboveFiveDegreesPerSecond();
     void ch2OverspeedProtectionIsVisible();
+    void rollHoldRequiresDirectionAndFreshFeedback();
+    void rollHoldFollowsReportedCh0Axis();
+    void rollHoldCanSelectEitherAxis();
+    void rollHoldCanControlBothAxes();
+    void rollHoldProbesGainWithLegacyFallback();
+    void rollHoldStopOnlyCancelsMatchingAxisWork();
     void motionIsNeverQueuedForLaterReplay();
     void priorityCommandsRespectPartialFrameBoundaries();
     void partialWriteTimeoutCancelsUrgentAndMotionQueue();
@@ -473,6 +480,52 @@ void GuiTests::workspaceKeepsStopControlsAndOrganizesDiagnostics(){
     QVERIFY(!da->isHidden());
     QCOMPARE(w.m_txBytes,quint64(0));
 }
+void GuiTests::digitalIoDiagnosticsShowsReadOnlyGroupedSnapshot(){
+    MainWindow w;
+    w.show();
+    auto *views=w.findChild<QTabWidget *>("dataViews");
+    views->setCurrentWidget(w.findChild<QWidget *>("diagnosticsView"));
+    w.findChild<QComboBox *>("diagnosticViewChoice")->setCurrentIndex(2);
+    QVERIFY(w.m_digitalIoView->isVisibleTo(&w));
+    QVERIFY(!w.m_readDigitalIo->isEnabled());
+    QVERIFY(!w.m_autoDigitalIo->isChecked());
+
+    w.startDemo();
+    w.m_demoTimer.stop();
+    w.refreshDigitalIo(w.m_clock.nsecsElapsed()/1e9);
+    QVERIFY(w.m_readDigitalIo->isEnabled());
+    w.m_readDigitalIo->click();
+    const QString query=QString::fromLatin1(tt::buildDigitalStatusQuery().toHex(' ').toUpper());
+    QVERIFY(w.m_log->toPlainText().contains(query));
+    QCOMPARE(w.m_txBytes,quint64(0));
+
+    QByteArray reply=QByteArray::fromHex("a5 a5 e3 01 10 00 29 16 0c 01 78 56 34 12 00");
+    quint8 checksum=0;
+    for(int i=2;i<reply.size();++i)checksum=quint8(checksum+quint8(reply.at(i)));
+    reply.append(char(checksum));
+    w.receive(reply.left(8));
+    w.receive(reply.mid(8));
+    QCOMPARE(w.m_digitalIoTable->item(0,0)->text(),QStringLiteral("内框 CH0"));
+    QCOMPARE(w.m_digitalIoTable->item(1,0)->text(),QStringLiteral("中框 CH1"));
+    QCOMPARE(w.m_digitalIoTable->item(2,0)->text(),QStringLiteral("外框 CH2"));
+    QCOMPARE(w.m_digitalIoTable->item(0,1)->text(),QStringLiteral("DIN0=1  DIN1=0"));
+    QCOMPARE(w.m_digitalIoTable->item(1,2)->text(),QStringLiteral("DIN2=1  DIN3=0"));
+    QCOMPARE(w.m_digitalIoTable->item(1,3)->text(),QStringLiteral("DOUT2=1  DOUT3=1"));
+    QCOMPARE(w.m_digitalIoTable->item(2,3)->text(),QStringLiteral("DOUT4=0  DOUT5=0"));
+    QVERIFY(w.m_digitalIoStatus->text().contains(QString::number(quint32(0x12345678u))));
+
+    w.refreshDigitalIo(w.m_lastDigitalIo+1.3);
+    QCOMPARE(w.m_digitalIoTable->item(0,1)->text(),QStringLiteral("DIN0=—  DIN1=—"));
+    QVERIFY(w.m_digitalIoStatus->text().contains(QStringLiteral("超时")));
+
+    w.m_exporting=true;
+    w.refreshDigitalIo(w.m_clock.nsecsElapsed()/1e9);
+    QVERIFY(!w.m_readDigitalIo->isEnabled());
+    w.m_log->clear();
+    w.requestDigitalIoStatus(true);
+    QVERIFY(!w.m_log->toPlainText().contains(query));
+    w.m_exporting=false;
+}
 void GuiTests::dashboardReadbackIsActualAndStaleAware(){
     DebugDashboard dashboard;auto *table=dashboard.findChild<QTableWidget *>("dashboardActualParameters");
     QCOMPARE(table->item(0,0)->text(),QStringLiteral("—"));
@@ -793,6 +846,398 @@ void GuiTests::ch2OverspeedProtectionIsVisible(){
     QVERIFY(w.m_actualValues->text().contains(message));
     QVERIFY(w.m_debugLabel->text().contains(message));
     QVERIFY(w.m_dashboard->m_liveStatus->text().contains(message));
+}
+void GuiTests::rollHoldRequiresDirectionAndFreshFeedback(){
+    MainWindow w;
+    w.startDemo();
+    w.m_demoTimer.stop();
+    QVERIFY(!w.m_rollHoldPanel->isHidden());
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    QVERIFY(!w.m_stopRollHold->isEnabled());
+    w.m_axis->setCurrentIndex(2);
+    QVERIFY(!w.m_rollHoldPanel->isHidden());
+    QVERIFY(!w.m_startRollHold->isEnabled());
+
+    tt::Telemetry telemetry;
+    telemetry.status[2]=0x09; // Healthy, stopped and not yet enabled.
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    tt::RollHoldStatus roll;
+    roll.flags=3;
+    roll.rollDeg=0.125;
+    roll.navStatus=0xA1;
+    w.ingestRollHold(roll);
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    QVERIFY(w.m_rollHoldRateRow->isHidden());
+    QVERIFY(w.m_rollHoldKpRow->isHidden());
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("0.1250°")));
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("0xA1")));
+
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(1));
+    for(quint8 state:{0x00,0x01,0x05,0xA1}){
+        roll.navStatus=state;
+        w.ingestRollHold(roll);
+        QVERIFY(!w.m_startRollHold->isEnabled());
+    }
+    for(quint8 state:{0x02,0x03,0x04}){
+        roll.navStatus=state;
+        w.ingestRollHold(roll);
+        QVERIFY(w.m_startRollHold->isEnabled());
+    }
+    roll.navStatus=0x02;
+    w.ingestRollHold(roll);
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("精对准（0x02）")));
+    QString why;
+    QVERIFY(!w.motionReady(2,&why)); // Ordinary motion still needs an enabled axis.
+    roll.flags=2;
+    w.ingestRollHold(roll);
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    roll.flags=3;
+    for(quint8 axisStatus:{0x89,0x19}){
+        telemetry.status[2]=axisStatus;
+        w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+        w.ingestRollHold(roll);
+        QVERIFY(!w.m_startRollHold->isEnabled());
+    }
+    telemetry.status[2]=0x09;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    w.ingestRollHold(roll);
+    QVERIFY(w.m_startRollHold->isEnabled());
+    w.refreshRollHold(w.m_lastRollHold+.601);
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    w.ingestRollHold(roll);
+    w.m_log->clear();
+    w.m_startRollHold->click();
+    const auto frame=QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());
+    QCOMPARE(frame,tt::buildRollHold(1,1));
+
+    roll.state=1;
+    roll.direction=1;
+    w.ingestRollHold(roll);
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    QVERIFY(!w.m_rollHoldDirection->isEnabled());
+    w.m_log->clear();
+    w.sendNumber("VSEL",w.m_vel);
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("请先退出稳定")));
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));
+
+    roll.state=2;
+    roll.reason=5;
+    roll.flags=2;
+    w.ingestRollHold(roll);
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("惯导反馈失效")));
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    QVERIFY(w.m_stopRollHold->isEnabled());
+    QCOMPARE(w.m_txBytes,quint64(0));
+}
+void GuiTests::rollHoldFollowsReportedCh0Axis(){
+    MainWindow w;
+    w.startDemo();
+    w.m_demoTimer.stop();
+    w.m_axis->setCurrentIndex(2);
+    tt::Telemetry telemetry;
+    telemetry.status[0]=0x09;
+    telemetry.status[2]=0x09;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    tt::RollHoldStatus roll;
+    roll.axis=0;
+    roll.flags=7;
+    roll.navStatus=4;
+    roll.rollDeg=0.5;
+    w.ingestRollHold(roll);
+    QVERIFY(w.m_rollHoldPanel->title().contains(QStringLiteral("执行轴 CH0")));
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("切换到执行轴 CH0")));
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    QVERIFY(!w.m_stopRollHold->isEnabled());
+    w.m_log->clear();
+    w.requestRollHold(2);
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));
+
+    w.m_axis->setCurrentIndex(0);
+    const int decreasing=w.m_rollHoldDirection->findData(2);
+    QVERIFY(decreasing>=0);
+    QVERIFY(w.m_rollHoldDirection->itemText(decreasing).startsWith("CH0"));
+    w.m_rollHoldDirection->setCurrentIndex(decreasing);
+    telemetry.status[2]=0x29;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    w.updateUi();
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("CH2 须退出闭环")));
+    telemetry.status[2]=0x09;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    w.updateUi();
+    QVERIFY(w.m_startRollHold->isEnabled());
+    w.m_log->clear();
+    w.m_startRollHold->click();
+    auto preview=[&]{return QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());};
+    QCOMPARE(preview(),tt::buildRollHold(1,2,0));
+
+    roll.state=1;
+    roll.direction=2;
+    w.ingestRollHold(roll);
+    w.m_log->clear();
+    w.sendNumber("VSEL",w.m_vel);
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("CH0 正在启动或执行稳定")));
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    w.m_axis->setCurrentIndex(2);
+    w.m_log->clear();
+    w.sendBinaryAction(0x64,0,0,QStringLiteral("投入闭环"));
+    QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("CH2 须保持退出闭环")));
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    w.m_axis->setCurrentIndex(0);
+    w.m_log->clear();
+    w.m_stopRollHold->click();
+    QCOMPARE(preview(),tt::buildRollHold(2,0,0));
+}
+void GuiTests::rollHoldCanSelectEitherAxis(){
+    MainWindow w;
+    w.startDemo();
+    w.m_demoTimer.stop();
+    tt::Telemetry telemetry;
+    telemetry.status[0]=0x09;
+    telemetry.status[2]=0x09;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    tt::RollHoldStatus roll;
+    roll.axis=0;
+    roll.flags=0x0f;
+    roll.navStatus=4;
+    roll.rollDeg=35;
+    w.ingestRollHold(roll);
+    QVERIFY(!w.m_rollHoldAxisChoice->isHidden());
+    QVERIFY(w.m_rollHoldAxisChoice->isEnabled());
+    QCOMPARE(w.m_rollHoldAxisChoice->currentData().toInt(),0);
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(2));
+    QVERIFY(w.m_startRollHold->isEnabled());
+
+    roll.rollDeg=0.5;
+    w.ingestRollHold(roll);
+    w.m_log->clear();
+    w.m_rollHoldAxisChoice->setCurrentIndex(w.m_rollHoldAxisChoice->findData(2));
+    QCOMPARE(w.m_rollHoldDirection->currentData().toInt(),0);
+    QVERIFY(w.m_rollHoldPanel->title().contains(QStringLiteral("执行轴 CH2")));
+    QVERIFY(!w.m_log->toPlainText().contains("TX"));
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(1));
+    w.m_startRollHold->click();
+    const auto lastFrame=[&]{return QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());};
+    QCOMPARE(lastFrame(),tt::buildRollHold(1,1,2));
+    // Demo previews the write; represent an issued request awaiting its E1 reply.
+    w.m_rollHoldStartRequested=w.m_clock.nsecsElapsed()/1e9;
+    w.m_rollHoldRequestedAxis=2;
+    w.refreshRollHold(w.m_rollHoldStartRequested);
+    QVERIFY(w.rollHoldOwnsAxis(2));
+    QVERIFY(!w.rollHoldOwnsAxis(0));
+    QVERIFY(!w.m_rollHoldAxisChoice->isEnabled());
+
+    roll.axis=2;
+    roll.flags=0x0b;
+    w.ingestRollHold(roll);
+    QVERIFY(w.rollHoldOwnsAxis(2));
+    roll.state=1;
+    roll.direction=1;
+    w.ingestRollHold(roll);
+    QCOMPARE(w.m_rollHoldAxisChoice->currentData().toInt(),2);
+    QVERIFY(!w.m_rollHoldAxisChoice->isEnabled());
+    QVERIFY(w.m_stopRollHold->isEnabled());
+    w.m_log->clear();
+    w.m_stopRollHold->click();
+    QCOMPARE(lastFrame(),tt::buildRollHold(2,0,2));
+
+    roll.state=0;
+    roll.direction=0;
+    w.ingestRollHold(roll);
+    telemetry.status[0]=0x29;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    w.m_log->clear();
+    w.sendBinaryAction(0x61,27.,.5,QStringLiteral("普通位置"));
+    const auto position=lastFrame();
+    QCOMPARE(position.size(),32);
+    QCOMPARE(quint8(position.at(2)),quint8(0x61));
+
+    w.m_rollHoldAxisChoice->setCurrentIndex(w.m_rollHoldAxisChoice->findData(0));
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(2));
+    QVERIFY(w.m_startRollHold->isEnabled());
+    w.m_log->clear();
+    w.m_startRollHold->click();
+    QCOMPARE(lastFrame(),tt::buildRollHold(1,2,0));
+}
+void GuiTests::rollHoldCanControlBothAxes(){
+    MainWindow w;
+    w.startDemo();
+    w.m_demoTimer.stop();
+    tt::Telemetry telemetry;
+    telemetry.status[0]=0x09;
+    telemetry.status[2]=0x29;
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+
+    tt::RollHoldStatus roll;
+    roll.axis=0;
+    roll.flags=0x1f|tt::RollHoldRateConfig;
+    roll.navStatus=4;
+    roll.rollDeg=35;
+    roll.gainSupported=true;
+    tt::RollHoldStatus pitch=roll;
+    pitch.axis=2;
+    pitch.flags=0x3b|tt::RollHoldRateConfig;
+    pitch.attitude=tt::RollHoldPitch;
+    pitch.rollDeg=-1.5;
+    w.ingestRollHold(roll);
+    w.ingestRollHold(pitch);
+
+    const auto lastFrame=[&]{return QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());};
+    QVERIFY(w.m_rollHoldAxisChoice->isHidden());
+    QVERIFY(!w.m_rollHoldAttitude->isHidden());
+    QVERIFY(!w.m_rollHoldRateRow->isHidden());
+    QVERIFY(w.m_rollHoldRate->isEnabled());
+    QCOMPARE(w.m_rollHoldRate->value(),1.0);
+    w.m_rollHoldRate->setValue(2.6);
+    QVERIFY(!w.m_rollHoldKpRow->isHidden());
+    QVERIFY(w.m_rollHoldKp->isEnabled());
+    QCOMPARE(w.m_rollHoldKp->value(),1.0);
+    QCOMPARE(w.m_rollHoldKp->minimum(),0.1);
+    QCOMPARE(w.m_rollHoldKp->maximum(),2.0);
+    w.m_rollHoldKp->setValue(.8);
+    QCOMPARE(w.m_rollHoldAttitude->currentData().toInt(),int(tt::RollHoldRoll));
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(2));
+    QVERIFY(w.m_startRollHold->isEnabled());
+    w.m_log->clear();
+    w.m_startRollHold->click();
+    QCOMPARE(lastFrame(),tt::buildRollHold(1,2,0,tt::RollHoldRoll,26,8));
+
+    // The other axis remains configurable while the first start is awaiting E1.
+    w.m_dualRollHold[0].startRequested=w.m_clock.nsecsElapsed()/1e9;
+    w.refreshRollHold(w.m_dualRollHold[0].startRequested);
+    QVERIFY(!w.m_rollHoldRate->isEnabled());
+    QVERIFY(!w.m_rollHoldKp->isEnabled());
+    w.m_axis->setCurrentIndex(2);
+    QCOMPARE(w.m_rollHoldAttitude->currentData().toInt(),int(tt::RollHoldPitch));
+    QVERIFY(w.m_rollHoldRate->isEnabled());
+    QCOMPARE(w.m_rollHoldRate->value(),1.0);
+    w.m_rollHoldRate->setValue(3.2);
+    QVERIFY(w.m_rollHoldKp->isEnabled());
+    QCOMPARE(w.m_rollHoldKp->value(),1.0);
+    w.m_rollHoldKp->setValue(1.7);
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("惯导俯仰 -1.5000°")));
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(1));
+    QVERIFY(w.rollHoldOwnsAxis(0));
+    QVERIFY(w.m_startRollHold->isEnabled());
+    roll.state=1;
+    roll.direction=2;
+    w.ingestRollHold(roll);
+    QVERIFY(w.m_rollHoldPanel->title().contains(QStringLiteral("执行轴 CH2")));
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("CH0 正在稳定横滚")));
+
+    w.m_rollHoldAttitude->setCurrentIndex(w.m_rollHoldAttitude->findData(int(tt::RollHoldRoll)));
+    QCOMPARE(w.m_rollHoldDirection->currentData().toInt(),0);
+    pitch.state=0;
+    pitch.reason=8;
+    w.ingestRollHold(pitch);
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("另一轴已在使用此惯导姿态分量")));
+    w.m_rollHoldAttitude->setCurrentIndex(w.m_rollHoldAttitude->findData(int(tt::RollHoldPitch)));
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(1));
+    QVERIFY(w.m_startRollHold->isEnabled());
+    w.m_log->clear();
+    w.m_startRollHold->click();
+    QCOMPARE(lastFrame(),tt::buildRollHold(1,1,2,tt::RollHoldPitch,32,17));
+
+    pitch.state=1;
+    pitch.reason=0;
+    pitch.direction=1;
+    pitch.rateLimitDps=3.2;
+    pitch.kpPerSecond=1.4;
+    w.ingestRollHold(pitch);
+    QVERIFY(w.rollHoldOwnsAxis(0));
+    QVERIFY(w.rollHoldOwnsAxis(2));
+    QVERIFY(!w.m_rollHoldAttitude->isEnabled());
+    QVERIFY(!w.m_rollHoldDirection->isEnabled());
+    QVERIFY(!w.m_rollHoldRate->isEnabled());
+    QVERIFY(!w.m_rollHoldKp->isEnabled());
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("稳定限速 ±3.2°/s")));
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("外环比例 1.4 s⁻¹")));
+    QVERIFY(w.m_stopRollHold->isEnabled());
+    w.m_log->clear();
+    w.m_stopRollHold->click();
+    QCOMPARE(lastFrame(),tt::buildRollHold(2,0,2));
+
+    pitch.state=0;
+    pitch.direction=0;
+    w.ingestRollHold(pitch);
+    w.receive(tt::demoFeedback(tt::Profile::Document,telemetry));
+    QVERIFY(w.rollHoldOwnsAxis(0));
+    QVERIFY(!w.rollHoldOwnsAxis(2));
+    QVERIFY(w.m_rollHoldRate->isEnabled());
+    QCOMPARE(w.m_rollHoldRate->value(),3.2);
+    QVERIFY(w.m_rollHoldKp->isEnabled());
+    QCOMPARE(w.m_rollHoldKp->value(),1.7);
+    w.m_axis->setCurrentIndex(0);
+    QCOMPARE(w.m_rollHoldRate->value(),2.6);
+    QCOMPARE(w.m_rollHoldKp->value(),.8);
+    w.m_axis->setCurrentIndex(2);
+    w.m_log->clear();
+    w.sendBinaryAction(0x61,27.,.5,QStringLiteral("普通位置"));
+    const auto position=lastFrame();
+    QCOMPARE(position.size(),32);
+    QCOMPARE(quint8(position.at(20)),quint8(0x61));
+}
+void GuiTests::rollHoldProbesGainWithLegacyFallback(){
+    MainWindow w;
+    w.startDemo();
+    w.m_demoTimer.stop();
+    w.refreshRollHold(0.0);
+    const auto readStatus=[&]{
+        w.m_log->clear();
+        w.m_queryRollHold->click();
+        return QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());
+    };
+    QCOMPARE(readStatus(),tt::buildRollHoldGainQuery());
+    QCOMPARE(readStatus(),tt::buildRollHold(0));
+    QCOMPARE(readStatus(),tt::buildRollHoldGainQuery());
+
+    tt::RollHoldStatus status;
+    status.axis=0;
+    status.flags=tt::RollHoldDualAxis|tt::RollHoldAxisCH0;
+    status.gainSupported=true;
+    w.ingestRollHold(status);
+    QCOMPARE(readStatus(),tt::buildRollHoldGainQuery());
+    QCOMPARE(readStatus(),tt::buildRollHoldGainQuery());
+
+    w.m_lastRollHoldGainStatus=w.m_clock.nsecsElapsed()/1e9-.7;
+    QCOMPARE(readStatus(),tt::buildRollHold(0));
+    QCOMPARE(readStatus(),tt::buildRollHoldGainQuery());
+}
+void GuiTests::rollHoldStopOnlyCancelsMatchingAxisWork(){
+    MainWindow w;
+    QString error;
+    for(int axis:{0,2}){
+        const int other=2-axis;
+        std::array<tt::AxisCommand,3> commands;
+        commands[axis]={0x61,17,3};
+        const auto sameMotion=tt::buildControl(commands,w.contract(),&error);
+        commands[axis]={};
+        commands[other]={0x61,18,3};
+        const auto otherMotion=tt::buildControl(commands,w.contract(),&error);
+        const auto otherStart=tt::buildRollHold(1,2,other,tt::RollHoldRoll,0,10);
+        const auto stop=tt::buildRollHold(2,0,axis);
+        QVERIFY(!sameMotion.isEmpty()&&!otherMotion.isEmpty());
+        w.m_queue.clear();
+        QVERIFY(w.queueTx(sameMotion,QStringLiteral("本轴位置"),false));
+        QVERIFY(w.queueTx(otherMotion,QStringLiteral("另一轴位置"),false));
+        QVERIFY(w.queueTx(tt::buildRollHold(1,2,axis,tt::RollHoldRoll,0,10),QStringLiteral("本轴启动稳定"),false));
+        QVERIFY(w.queueTx(otherStart,QStringLiteral("另一轴启动稳定"),false));
+        QVERIFY(w.queueTx(stop,QStringLiteral("退出横滚稳定"),true));
+        QCOMPARE(w.m_queue.size(),3);
+        QCOMPARE(w.m_queue.at(0).bytes,stop);
+        QCOMPARE(w.m_queue.at(1).bytes,otherMotion);
+        QCOMPARE(w.m_queue.at(2).bytes,otherStart);
+
+        w.m_pending={stop,QStringLiteral("退出横滚稳定")};
+        w.m_waiting=true;
+        w.m_writeOffset=stop.size();
+        w.m_axes[axis].requiredFeedbackGeneration=0;
+        w.m_axes[other].requiredFeedbackGeneration=0;
+        w.finishSubmittedWrite();
+        QCOMPARE(w.m_axes[axis].requiredFeedbackGeneration,w.m_feedbackGeneration+1);
+        QCOMPARE(w.m_axes[other].requiredFeedbackGeneration,quint64(0));
+    }
 }
 void GuiTests::motionIsNeverQueuedForLaterReplay(){
     MainWindow w;w.m_axis->setCurrentIndex(2);w.startDemo();w.m_demoTimer.stop();tt::Telemetry t;t.status[2]=0x20;w.receive(tt::demoFeedback(tt::Profile::Document,t));

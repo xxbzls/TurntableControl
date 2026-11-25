@@ -122,6 +122,35 @@ struct OvershootStatus {
     double target=0; // 度，单圈范围 [0,360)。
     double peakArcseconds=0;
 };
+enum RollHoldStatusFlag : quint8 {
+    RollHoldReady = 1u << 0,
+    RollHoldHasSample = 1u << 1,
+    RollHoldAxisCH0 = 1u << 2,
+    RollHoldSelectableAxis = 1u << 3,
+    RollHoldDualAxis = 1u << 4,
+    RollHoldMeasurePitch = 1u << 5,
+    RollHoldRateConfig = 1u << 6
+};
+constexpr int RollHoldDefaultRateTenths=10;
+constexpr int RollHoldMaxRateTenths=50;
+constexpr int RollHoldDefaultKpTenths=10;
+constexpr int RollHoldMaxKpTenths=20;
+enum RollHoldAttitude : quint8 { RollHoldRoll, RollHoldPitch };
+struct RollHoldStatus {
+    quint8 state=0,reason=0,navStatus=0,flags=0,direction=0;
+    quint32 tick=0;
+    double rollDeg=0,commandDps=0; // rollDeg carries the angle selected by attitude.
+    int axis=2; // 正在执行或上次选择的稳定控制轴，CH0 或 CH2。
+    quint8 attitude=RollHoldRoll;
+    double rateLimitDps=1.0;
+    bool gainSupported=false;
+    double kpPerSecond=1.0;
+};
+struct DigitalIoStatus {
+    quint8 dinFiltered=0,dinActive=0,doutApplied=0;
+    bool valid=false;
+    quint32 tick=0;
+};
 struct CaptureSample {
     quint32 tick=0,rawPosition=0;
     quint16 sequence=0,flags=0;
@@ -136,7 +165,7 @@ struct CaptureChunk {
     QVector<CaptureSample> samples;
 };
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot, RollHold, DigitalStatus } kind = Text;
     ActualParameters actual;
     PidStorageStatus storage;
     CaptureChunk capture;
@@ -148,6 +177,8 @@ struct Packet {
     ProtectionStatus protection;
     DirectionStatus direction;
     OvershootStatus overshoot;
+    RollHoldStatus rollHold;
+    DigitalIoStatus digitalStatus;
     QByteArray raw;
     QString text;
     quint8 parameterId = 0;
@@ -193,6 +224,10 @@ QByteArray buildProtectionThreshold(int axis,bool enabled,ProtectionType type,do
 QByteArray buildProtectionQuery(int axis,quint16 requestId);
 QByteArray buildDirectionConfig(int axis,DirectionKind kind,Direction direction);
 QByteArray buildDirectionQuery(int axis,quint16 requestId);
+QByteArray buildRollHold(int action,int direction=0,int axis=2,int attitude=RollHoldRoll,
+                         int rateTenths=0,int kpTenths=0);
+QByteArray buildRollHoldGainQuery();
+QByteArray buildDigitalStatusQuery();
 enum CaptureMode { CaptureManual, CaptureRateSettled, CaptureCh0Hold };
 QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=CaptureRateSettled);
 QString statusText(quint8 status);

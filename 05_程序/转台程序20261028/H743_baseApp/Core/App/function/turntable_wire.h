@@ -16,7 +16,8 @@ extern "C" {
 #define TT_DEBUG_AXIS_SIZE 89u /* D0版本3：索引87为物理轴号，索引88校验 */
 typedef struct { uint8_t opcode; float p1,p2; } TT_AxisCommand;
 typedef struct {
-    uint8_t kind, axis, selector, enabled, rate;
+    uint8_t kind, axis, selector, enabled, rate, attitude, roll_hold_rate_tenths;
+    uint8_t roll_hold_gain_protocol,roll_hold_kp_tenths;
     TT_AxisCommand command[3];
     float value, pid[3];
     uint32_t storage_token,storage_revision;
@@ -156,6 +157,49 @@ typedef struct {
     uint32_t move_id,target_1e5,peak_1e7;
 } TT_OvershootReport;
 void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_OvershootReport *report);
+#define TT_ROLL_HOLD_REQUEST_SIZE 12u
+#define TT_ROLL_HOLD_STATUS_SIZE 24u
+#define TT_ROLL_HOLD_GAIN_STATUS_SIZE 25u
+/* E0 byte 8 is zero on a query. For start/stop, 0 is CH2 and 1 is CH0.
+ * Bytes 9 and 10 select the measured angle and limit in 0.1 deg/s on start.
+ * E0 v2 START stores the attitude in byte 9 bit 0 and Kp in 0.1 s^-1 in bits 1..7.
+ * A zero rate requests the default. Both bytes are zero on query/stop. */
+enum { TT_ROLL_HOLD_QUERY, TT_ROLL_HOLD_START, TT_ROLL_HOLD_STOP };
+enum { TT_ROLL_HOLD_ROLL, TT_ROLL_HOLD_PITCH };
+enum { TT_ROLL_HOLD_RATE_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_RATE_MAX_TENTHS = 50u };
+enum { TT_ROLL_HOLD_KP_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_KP_MAX_TENTHS = 20u };
+enum { TT_ROLL_HOLD_OFF, TT_ROLL_HOLD_ACTIVE, TT_ROLL_HOLD_FAULT };
+enum {
+    TT_ROLL_HOLD_NONE, TT_ROLL_HOLD_INS_NOT_READY, TT_ROLL_HOLD_CH2_NOT_READY,
+    TT_ROLL_HOLD_LIMITS_OR_PROTECTION, TT_ROLL_HOLD_EXCESSIVE_ANGLE,
+    TT_ROLL_HOLD_INS_LOST, TT_ROLL_HOLD_CH2_LOST, TT_ROLL_HOLD_UNSUPPORTED,
+    TT_ROLL_HOLD_ATTITUDE_IN_USE
+};
+enum {
+    TT_ROLL_HOLD_READY = 1u << 0,
+    TT_ROLL_HOLD_HAS_SAMPLE = 1u << 1,
+    TT_ROLL_HOLD_AXIS_CH0 = 1u << 2,
+    TT_ROLL_HOLD_SELECTABLE_AXIS = 1u << 3,
+    TT_ROLL_HOLD_DUAL_AXIS = 1u << 4,
+    TT_ROLL_HOLD_MEASURE_PITCH = 1u << 5,
+    TT_ROLL_HOLD_RATE_CONFIG = 1u << 6,
+    TT_ROLL_HOLD_MODE = 10u
+};
+typedef struct {
+    uint32_t tick;
+    float roll_deg,command_dps; /* With MEASURE_PITCH, roll_deg carries measured pitch. */
+    uint8_t state,reason,nav_status,flags,direction,rate_limit_tenths;
+    uint8_t kp_tenths,report_kp;
+} TT_RollHoldStatus;
+uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status);
+#define TT_DIGITAL_QUERY_SIZE 12u
+#define TT_DIGITAL_STATUS_SIZE 16u
+/* E2 requests a diagnostic snapshot. E3 returns FPGA channel masks in bits 0–5. */
+typedef struct {
+    uint8_t din_filtered,din_active,dout_applied,valid;
+    uint32_t tick;
+} TT_DigitalStatus;
+void TT_EncodeDigitalStatus(uint8_t out[TT_DIGITAL_STATUS_SIZE],const TT_DigitalStatus *status);
 #define TT_DISPLAY_SIZE 32u
 /* D7 display-only frame: both controlled axes, 100Hz, 10ms means. */
 typedef struct {

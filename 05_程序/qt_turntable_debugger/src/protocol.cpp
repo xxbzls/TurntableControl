@@ -14,6 +14,8 @@ constexpr int directionConfigSize=20;
 constexpr int directionQuerySize=12;
 constexpr int directionStatusSize=16;
 constexpr int overshootStatusSize=24;
+constexpr int digitalQuerySize=12;
+constexpr int digitalStatusSize=16;
 
 bool validDirection(Direction direction) {
     return direction==Direction::Positive||direction==Direction::Negative;
@@ -86,7 +88,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             if(header>0) discard(header);
             if(m_buffer.size()<3) break;
             const quint8 type=quint8(m_buffer.at(2));
-            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf;
+            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3;
             int size=type==0xba?75:((type==0 || type==1)?44:0);
             if(type==0xd0){
                 if(m_buffer.size()<6)break;
@@ -122,6 +124,17 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==overshootStatusSize)
                     size=overshootStatusSize;
             }
+            if(type==0xe1){
+                if(m_buffer.size()<6)break;
+                const quint8 version=quint8(m_buffer[3]);
+                const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
+                if((version==1&&n==24)||(version==2&&n==25))size=n;
+            }
+            if(type==0xe3){
+                if(m_buffer.size()<6)break;
+                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==digitalStatusSize)
+                    size=digitalStatusSize;
+            }
             if(type==0xd4||type==0xd5||type==0xd6){
                 if(m_buffer.size()<6)break;
                 const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
@@ -134,7 +147,54 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             // 数据反馈第4字节为保留0，拒绝碰巧校验相等的未知帧。
             if(type!=0xba && !versioned && raw.at(3)!=0) { discard(1); continue; }
             Packet p; p.raw=raw;
-            if(type==0xdf){
+            if(type==0xe3){
+                const auto *data=reinterpret_cast<const uchar *>(raw.constData());
+                if((data[6]|data[7]|data[8])>0x3f||data[9]>1||data[14]!=0){
+                    discard(1);continue;
+                }
+                auto &status=p.digitalStatus;
+                status.dinFiltered=data[6];
+                status.dinActive=data[7];
+                status.doutApplied=data[8];
+                status.valid=data[9]!=0;
+                status.tick=qFromLittleEndian<quint32>(data+10);
+                p.kind=Packet::DigitalStatus;++m_stats.parameterFrames;
+            }else if(type==0xe1){
+                auto &d=p.rollHold;
+                const auto *data=reinterpret_cast<const uchar *>(raw.constData());
+                const auto readFloat=[data](int offset){
+                    const quint32 bits=qFromLittleEndian<quint32>(data+offset);
+                    float value;
+                    std::memcpy(&value,&bits,sizeof(value));
+                    return double(value);
+                };
+                d.state=data[6];d.reason=data[7];d.tick=qFromLittleEndian<quint32>(data+8);
+                d.rollDeg=readFloat(12);d.commandDps=readFloat(16);
+                d.navStatus=data[20];d.flags=data[21];d.direction=data[22];
+                const unsigned knownFlags=RollHoldReady|RollHoldHasSample|RollHoldAxisCH0|RollHoldSelectableAxis|
+                                          RollHoldDualAxis|RollHoldMeasurePitch|RollHoldRateConfig;
+                if(d.flags&RollHoldRateConfig){
+                    const unsigned rateTenths=data[22]>>2;
+                    if(rateTenths==0||rateTenths>RollHoldMaxRateTenths){
+                        discard(1);continue;
+                    }
+                    d.direction=data[22]&3u;
+                    d.rateLimitDps=rateTenths/10.0;
+                }
+                if(d.state>2||d.reason>8||(d.flags&~knownFlags)||d.direction>2||
+                   !std::isfinite(d.rollDeg)||!std::isfinite(d.commandDps)){
+                    discard(1);continue;
+                }
+                d.axis=(d.flags&RollHoldAxisCH0)?0:2;
+                d.attitude=(d.flags&RollHoldMeasurePitch)?RollHoldPitch:RollHoldRoll;
+                if(data[3]==2){
+                    const int kpTenths=data[23];
+                    if(kpTenths==0||kpTenths>RollHoldMaxKpTenths){discard(1);continue;}
+                    d.gainSupported=true;
+                    d.kpPerSecond=kpTenths/10.0;
+                }
+                p.kind=Packet::RollHold;++m_stats.parameterFrames;
+            }else if(type==0xdf){
                 auto &d=p.overshoot;
                 const auto *data=reinterpret_cast<const uchar *>(raw.constData());
                 d.axis=data[6];
@@ -474,6 +534,29 @@ QByteArray buildDirectionQuery(int axis,quint16 requestId){
     b[11]=char(sum(b,2,11));
     return b;
 }
+QByteArray buildRollHold(int action,int direction,int axis,int attitude,int rateTenths,int kpTenths){
+    if((axis!=0&&axis!=2)||action<0||action>2||(action==1?(direction!=1&&direction!=2):direction!=0)||
+       (attitude!=RollHoldRoll&&(action!=1||attitude!=RollHoldPitch))||
+       rateTenths<0||rateTenths>RollHoldMaxRateTenths||kpTenths<0||kpTenths>RollHoldMaxKpTenths||
+       (action!=1&&(rateTenths!=0||kpTenths!=0)))return {};
+    QByteArray b(12,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xe0);b[3]=kpTenths==0?1:2;b[4]=12;
+    b[6]=char(action);b[7]=char(direction);b[8]=char(action!=0&&axis==0);
+    b[9]=char((kpTenths<<1)|attitude);b[10]=char(rateTenths);
+    b[11]=char(sum(b,2,11));
+    return b;
+}
+QByteArray buildRollHoldGainQuery(){
+    QByteArray b=buildRollHold(0);
+    b[3]=2;b[11]=char(sum(b,2,11));
+    return b;
+}
+QByteArray buildDigitalStatusQuery(){
+    QByteArray b(digitalQuerySize,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xe2);b[3]=1;b[4]=digitalQuerySize;
+    b[11]=char(sum(b,2,11));
+    return b;
+}
 QByteArray buildCaptureCommand(int axis,int op,quint32 id,quint16 index,int mode){
     if((axis!=1&&axis!=3)||op<0||op>3||mode<CaptureManual||mode>CaptureCh0Hold||index>=2048)return {};
     if(op==0&&mode==CaptureCh0Hold&&axis!=1)return {};
@@ -488,16 +571,20 @@ QString rejectionCodeText(quint8 code) {
     if(code==20)return QStringLiteral("20 · 限位位置反馈中断");
     if(code==21)return QStringLiteral("21 · 本轴防护已触发，请查看防护报警");
     if(code==22)return QStringLiteral("22 · DA 与测角方向不匹配，已禁止重新使能");
+    if(code==23)return QStringLiteral("23 · 横滚稳定联锁禁止本轴指令");
+    if(code==24)return QStringLiteral("24 · 横滚稳定保护停车");
     return QString::number(code);
 }
 QString statusText(quint8 s) {
     const QStringList modes={QStringLiteral("位置"),QStringLiteral("速率"),QStringLiteral("摇摆"),QStringLiteral("阶跃"),
-        QStringLiteral("仿真"),QStringLiteral("位置方波"),QStringLiteral("位置三角波"),QStringLiteral("速率梯形波"),QStringLiteral("找零"),QStringLiteral("停车")};
+        QStringLiteral("仿真"),QStringLiteral("位置方波"),QStringLiteral("位置三角波"),QStringLiteral("速率梯形波"),QStringLiteral("找零"),QStringLiteral("停车"),
+        QStringLiteral("横滚稳定")};
     const int mode=s&15;
     QString progress;
     if(mode==0)progress=s&64?QStringLiteral("已到位"):QStringLiteral("未到位");
     else if(mode==1)progress=s&64?QStringLiteral("已稳速"):QStringLiteral("加减速中");
     else if(mode==2)progress=s&64?QStringLiteral("已达目标幅值和频率"):QStringLiteral("起摇中");
+    else if(mode==10)progress=QStringLiteral("姿态外环运行");
     else progress=QStringLiteral("第7位=%1（该模式未定义）").arg(s&64?1:0);
     return QStringLiteral("%1 | %2 | %3 | %4 | %5").arg(mode<modes.size()?modes[mode]:QStringLiteral("未知模式%1").arg(mode))
         .arg(s&16?QStringLiteral("运动"):QStringLiteral("停止"))

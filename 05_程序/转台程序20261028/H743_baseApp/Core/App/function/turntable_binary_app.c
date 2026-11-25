@@ -1,5 +1,6 @@
 #include "turntable_binary_app.h"
 #include "turntable_wire.h"
+#include "ins_receiver.h"
 #include "pid_store.h"
 #include "display_average.h"
 #include "../vel_ctrl/pid_core.h"
@@ -29,6 +30,29 @@
 #define ANGLE_LIMIT_STATUS_MS 1000u
 #define PROTECTION_TRIPPED 21u
 #define DIRECTION_UNMATCHED 22u
+#define ROLL_HOLD_OWNS_AXIS 23u
+#define ROLL_HOLD_STOPPED_ON_FAULT 24u
+#ifndef TT_ROLL_HOLD_AXIS
+#define TT_ROLL_HOLD_AXIS 2u
+#endif
+#if TT_ROLL_HOLD_AXIS != 0 && TT_ROLL_HOLD_AXIS != 2
+#error TT_ROLL_HOLD_AXIS must be 0 or 2
+#endif
+#ifndef TT_ROLL_HOLD_SELECTABLE
+#define TT_ROLL_HOLD_SELECTABLE 0
+#endif
+#define ROLL_READY_MS 100u
+#define ROLL_READY_SAMPLE_AGE_MS 5u
+#define ROLL_TIMEOUT_MS 20u
+#define ROLL_NEAR_HOLD_DEG 5.0f
+#define ROLL_INS_ANGLE_MAX_DEG 180.0f
+#define ROLL_FULL_TURN_DEG 360.0f
+#define ROLL_RATE_STEP_DPS 0.002f
+#if defined(TT_HOST_TEST) || TT_INS_RS422_3_RX
+#define ROLL_HOLD_SUPPORTED 1
+#else
+#define ROLL_HOLD_SUPPORTED 0
+#endif
 #define OVERSHOOT_SETTLE_MS 1000u
 #define OVERSHOOT_LIVE_REPORT_MS 500u
 #define OVERSHOOT_IDLE_REPORT_MS 1000u
@@ -36,6 +60,7 @@
 #define PROTECTION_ACCEL_WINDOW_MS 10u
 #define PROTECTION_ACCEL_HISTORY_MS (2u*PROTECTION_ACCEL_WINDOW_MS)
 #define PROTECTION_STATUS_MS 1000u
+#define DIGITAL_STATUS_MIN_INTERVAL_MS 100u
 #define CAPTURE_HOLD_QUALIFY_MS 10000u
 #define CAPTURE_HOLD_ERROR_DEG (0.6 / 3600.0)
 #define STORAGE_SECTION_BIT(section) (1u<<((section)-1u))
@@ -48,6 +73,58 @@ static AxisState axis_state[3];
 static TT_Parser parser;
 static TT_Event queue[COMMAND_QUEUE_SIZE];
 static volatile uint8_t queue_read,queue_write,urgent_stop_mask;
+static volatile uint8_t roll_stop_mask;
+static volatile uint8_t digital_status_pending;
+static uint32_t last_digital_status_tick;
+static uint8_t digital_status_frame[TT_DIGITAL_STATUS_SIZE];
+static uint8_t roll_status_mask,roll_report_gain;
+static uint8_t roll_status_frame[TT_ROLL_HOLD_GAIN_STATUS_SIZE];
+static struct {
+    float angle[2];
+    uint32_t tick;
+    uint8_t status,seen;
+} roll_input;
+typedef struct {
+    uint32_t previous_count;
+    int32_t travel_count;
+    float command,previous_angle,travel_limit_deg;
+    int32_t attitude_turns;
+    uint8_t attitude,state,reason,direction,arming,rate_limit_tenths,kp_tenths;
+} RollHold;
+static RollHold roll_holds[3];
+static uint16_t roll_ready_ms[2];
+
+static int roll_axis_allowed(unsigned axis)
+{
+    return (axis==0u||axis==2u)&&(TT_ROLL_HOLD_SELECTABLE||axis==TT_ROLL_HOLD_AXIS);
+}
+
+static uint8_t roll_axis_mask(void)
+{
+    return TT_ROLL_HOLD_SELECTABLE?5u:(uint8_t)(1u<<TT_ROLL_HOLD_AXIS);
+}
+
+static int roll_hold_owns_axis(unsigned axis)
+{
+    return roll_holds[axis].arming||roll_holds[axis].state==TT_ROLL_HOLD_ACTIVE;
+}
+
+void Binary_UpdateAttitudeInput(float roll_deg,float pitch_deg,uint8_t nav_status,uint32_t sample_tick)
+{
+    const uint32_t mask=__get_PRIMASK();
+    __disable_irq();
+    roll_input.angle[TT_ROLL_HOLD_ROLL]=roll_deg;
+    roll_input.angle[TT_ROLL_HOLD_PITCH]=pitch_deg;
+    roll_input.tick=sample_tick;
+    roll_input.status=nav_status;
+    roll_input.seen=1u;
+    __DMB();
+    __set_PRIMASK(mask);
+}
+void Binary_UpdateRollInput(float roll_deg,uint8_t nav_status,uint32_t sample_tick)
+{
+    Binary_UpdateAttitudeInput(roll_deg,0.0f,nav_status,sample_tick);
+}
 static TT_ZeroReply zero_replies[COMMAND_QUEUE_SIZE];
 static volatile uint8_t zero_reply_read,zero_reply_write;
 static uint8_t zero_reply_frame[TT_ZERO_REPLY_SIZE];
@@ -475,6 +552,8 @@ static void load_boot_axis_settings(uint8_t axis){
 void Binary_Init(void){
     unsigned a;float boot_pid[6];TT_ParserInit(&parser);queue_read=queue_write=urgent_stop_mask=0;
     zero_reply_read=zero_reply_write=0u;
+    digital_status_pending=0u;
+    last_digital_status_tick=App_Timer1_GetTick()-DIGITAL_STATUS_MIN_INTERVAL_MS;
     limit_reply_read=limit_reply_write=0u;
     memset(angle_limit,0,sizeof(angle_limit));
     memset(limit_status_tick,0,sizeof(limit_status_tick));
@@ -501,6 +580,14 @@ void Binary_Init(void){
     }
     memset(axis_state,0,sizeof(axis_state));memset(&capture,0,sizeof(capture));
     parameter_pending=5;last_parameter_tick=0;next_parameter_axis=0;
+    memset(&roll_input,0,sizeof(roll_input));memset(roll_holds,0,sizeof(roll_holds));
+    memset(roll_ready_ms,0,sizeof(roll_ready_ms));
+    for(a=0u;a<=2u;a+=2u){
+        roll_holds[a].rate_limit_tenths=TT_ROLL_HOLD_RATE_DEFAULT_TENTHS;
+        roll_holds[a].kp_tenths=TT_ROLL_HOLD_KP_DEFAULT_TENTHS;
+    }
+    if(TT_ROLL_HOLD_SELECTABLE)roll_holds[2].attitude=TT_ROLL_HOLD_PITCH;
+    roll_stop_mask=roll_status_mask=roll_report_gain=0u;
     for(a=0;a<3;++a){axis_state[a].motion_mode=9;axis_state[a].velocity_mode=1;axis_state[a].last_error=FPGA_IO_Ready()?0u:8u;}
     debug_enabled=1;debug_rate=10;next_debug_axis=0;
     memset(display_average,0,sizeof(display_average));display_head=display_tail=display_sequence=display_enabled=0;display_dropped=0;
@@ -513,6 +600,9 @@ void Binary_Init(void){
 static void cancel_queued_axis(unsigned a,int cancel_parameters){
     uint8_t i;for(i=queue_read;i!=queue_write;i=(uint8_t)((i+1u)%COMMAND_QUEUE_SIZE)){
         if(queue[i].kind==0)queue[i].command[a].opcode=0;
+        else if(queue[i].kind==0xe0u&&queue[i].axis==a+1u&&queue[i].selector==TT_ROLL_HOLD_START){
+            memset(&queue[i],0,sizeof(queue[i]));
+        }
         else if(cancel_parameters&&queue[i].axis==a+1u&&
                 (queue[i].kind==0xd1||queue[i].kind==0xc6||queue[i].kind==0xd3||
                  queue[i].kind==0xd6||queue[i].kind==0xc4||queue[i].kind==0xc8||
@@ -1154,8 +1244,16 @@ void Binary_Task(void){
     uint8_t bytes[USART_MAX_SEND_LEN];uint16_t n,i;TT_Event e;
     n=Uart_rxData_get(UART_RS422_1,bytes,sizeof(bytes));
     for(i=0;i<n;++i)if(TT_Feed(&parser,bytes[i],&e)){
+        /* Coalesce readback requests outside the motion queue. */
+        if(e.kind==0xe2u){digital_status_pending=1u;continue;}
         uint32_t mask=__get_PRIMASK();uint8_t next;unsigned a;int work=e.kind!=0;
         __disable_irq();
+        if(e.kind==0xe0u&&e.selector==TT_ROLL_HOLD_STOP&&roll_axis_allowed(e.axis-1u)){
+            const unsigned axis=e.axis-1u;
+            cancel_queued_axis(axis,0);
+            roll_stop_mask|=(uint8_t)(1u<<axis);
+            work=0;
+        }
         if(e.kind==0)for(a=0;a<3;++a){
             if(safe_command(e.command[a].opcode)){
                 if(controlled(a)){cancel_queued_axis(a,1);urgent_stop_mask|=(uint8_t)(1u<<a);}
@@ -1334,6 +1432,8 @@ static uint8_t validate_angle_limit(uint8_t axis,const TT_AxisCommand *command,
 static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc){
     const uint8_t op=c->opcode;const float p1=c->p1,p2=c->p2;
     if(op==0||safe_command(op))return 0;
+    if(roll_hold_owns_axis(a)||(!TT_ROLL_HOLD_SELECTABLE&&TT_ROLL_HOLD_AXIS==0u&&a==2u&&roll_hold_owns_axis(0u)))
+        return ROLL_HOLD_OWNS_AXIS;
     if(op!=0x64&&!moving_command(op))return 3u;
     if(!FPGA_IO_Ready()||FPGA_IO_Fault())return 8u;
     if(angle_limit[a].tracking_lost||angle_limit[a].stale_ticks||angle_limit[a].needs_seed||
@@ -1376,11 +1476,245 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
     }else if(p1< -2000.f||p1>2000.f||p2<.001f||p2>100000.f)return 2u;
     return validate_angle_limit((uint8_t)a,c,pc);
 }
+static void roll_hold_exit(unsigned axis,uint8_t reason)
+{
+    RollHold *const hold=&roll_holds[axis];
+    hold->state=reason==TT_ROLL_HOLD_NONE?TT_ROLL_HOLD_OFF:TT_ROLL_HOLD_FAULT;
+    hold->reason=reason;
+    hold->command=0.0f;
+    hold->direction=0u;
+    hold->arming=0u;
+    axis_state[axis].motion_mode=9u;
+    roll_status_mask|=(uint8_t)(1u<<axis);
+}
+
+static int roll_input_usable(uint32_t now,uint32_t max_age,uint8_t attitude)
+{
+    return roll_input.seen&&now-roll_input.tick<max_age&&isfinite(roll_input.angle[attitude])&&
+           (roll_input.status==INS_NAV_FINE_ALIGNMENT||roll_input.status==INS_NAV_AUTONOMOUS||
+            roll_input.status==INS_NAV_INTEGRATED);
+}
+
+static int roll_limit_inhibit(unsigned axis)
+{
+    const AngleLimit *const limit=&angle_limit[axis];
+    return limit->alarm||limit->tracking_lost||limit->stale_ticks||
+           limit->needs_seed||limit->coordinate_error||protection[axis].alarm||
+           (!TT_ROLL_HOLD_SELECTABLE&&axis==0u&&axis_enabled_or_pending(2u));
+}
+
+static float roll_axis_sign(uint8_t direction)
+{
+    return direction==1u?-1.0f:1.0f;
+}
+
+static int roll_return_path_allowed(unsigned axis,float axis_delta)
+{
+    const AngleLimit *const limit=&angle_limit[axis];
+    if(!limit->flags)return 1;
+    const double current=limit_angle(limit);
+    const double target=current+(double)axis_delta;
+    return limit_allows_position(limit,current,target)&&limit_side(limit,target)==TT_LIMIT_NO_ALARM;
+}
+
+static int roll_wide_return(unsigned axis,uint8_t attitude)
+{
+    return axis==0u&&attitude==TT_ROLL_HOLD_ROLL;
+}
+
+static int roll_plan_return(unsigned axis,const RollHold *hold,uint8_t direction,
+                            int32_t *turns,float *travel_limit)
+{
+    *turns=0;
+    *travel_limit=ROLL_NEAR_HOLD_DEG;
+    if(!roll_wide_return(axis,hold->attitude))return 1;
+
+    const float angle=roll_input.angle[hold->attitude];
+    const float sign=roll_axis_sign(direction);
+    float correction=sign*angle;
+    if(!roll_return_path_allowed(axis,correction)){
+        if(angle==0.0f)return 0;
+        const int32_t alternate=angle>0.0f?-1:1;
+        correction=sign*(angle+ROLL_FULL_TURN_DEG*(float)alternate);
+        if(!roll_return_path_allowed(axis,correction))return 0;
+        *turns=alternate;
+    }
+    *travel_limit=fabsf(correction)+ROLL_NEAR_HOLD_DEG;
+    return 1;
+}
+
+static float roll_update_attitude(RollHold *hold,float angle)
+{
+    const float delta=angle-hold->previous_angle;
+    /* Preserve the selected route through the INS +/-180 degree wrap. */
+    if(delta>ROLL_INS_ANGLE_MAX_DEG)--hold->attitude_turns;
+    else if(delta< -ROLL_INS_ANGLE_MAX_DEG)++hold->attitude_turns;
+    hold->previous_angle=angle;
+    return angle+ROLL_FULL_TURN_DEG*(float)hold->attitude_turns;
+}
+
+static void roll_hold_request(const TT_Event *event)
+{
+    if(event->selector==TT_ROLL_HOLD_QUERY){
+        roll_report_gain=(uint8_t)(ROLL_HOLD_SUPPORTED&&event->roll_hold_gain_protocol);
+        roll_status_mask|=roll_axis_mask();
+        if(!ROLL_HOLD_SUPPORTED)roll_holds[TT_ROLL_HOLD_AXIS].reason=TT_ROLL_HOLD_UNSUPPORTED;
+        return;
+    }
+    const unsigned axis=event->axis-1u;
+    if(event->selector!=TT_ROLL_HOLD_START||!roll_axis_allowed(axis)){
+        roll_status_mask|=roll_axis_mask();
+        return;
+    }
+    const unsigned other=axis==0u?2u:0u;
+    RollHold *const hold=&roll_holds[axis];
+    if(ROLL_HOLD_SUPPORTED&&event->roll_hold_gain_protocol)roll_report_gain=1u;
+    roll_status_mask|=(uint8_t)(1u<<axis);
+    if(roll_hold_owns_axis(axis))return;
+    if(!ROLL_HOLD_SUPPORTED||(!TT_ROLL_HOLD_SELECTABLE&&event->attitude!=TT_ROLL_HOLD_ROLL)){
+        hold->reason=TT_ROLL_HOLD_UNSUPPORTED;
+        return;
+    }
+    hold->attitude=event->attitude;
+    if(roll_hold_owns_axis(other)&&roll_holds[other].attitude==hold->attitude){
+        hold->reason=TT_ROLL_HOLD_ATTITUDE_IN_USE;
+        return;
+    }
+    if(roll_ready_ms[hold->attitude]<ROLL_READY_MS){
+        hold->reason=TT_ROLL_HOLD_INS_NOT_READY;
+        return;
+    }
+    const float angle=roll_input.angle[hold->attitude];
+    const float angle_limit_deg=roll_wide_return(axis,hold->attitude)?ROLL_INS_ANGLE_MAX_DEG:ROLL_NEAR_HOLD_DEG;
+    if(fabsf(angle)>angle_limit_deg){
+        hold->reason=TT_ROLL_HOLD_EXCESSIVE_ANGLE;
+        return;
+    }
+    if(roll_limit_inhibit(axis)){
+        hold->reason=TT_ROLL_HOLD_LIMITS_OR_PROTECTION;
+        return;
+    }
+    VelCtrl_Status_t speed;
+    PosCtrl_Status_t position;
+    VelCtrl_GetStatusAxis((uint8_t)axis,&speed);
+    PosCtrl_GetStatusAxis((uint8_t)axis,&position);
+    const uint8_t velocity_mode=axis_state[axis].velocity_mode;
+    if(storage_busy||(speed.enabled&&speed.watchdog)||!isfinite(speed.vel_dps)||
+       !protection_sample_usable((uint8_t)axis,FPGA_IO_ENC_Data((uint8_t)axis))||
+       !FPGA_IO_DirectionsMatchedAxis((uint8_t)axis)||!axis_stopped(axis,&speed,&position,velocity_mode)){
+        hold->reason=TT_ROLL_HOLD_CH2_NOT_READY;
+        return;
+    }
+    int32_t turns;
+    float travel_limit;
+    if(!roll_plan_return(axis,hold,event->enabled,&turns,&travel_limit)){
+        hold->reason=TT_ROLL_HOLD_LIMITS_OR_PROTECTION;
+        return;
+    }
+    if(!speed.enabled){
+        const TT_AxisCommand enable={0x64u,0.0f,0.0f};
+        const uint8_t error=validate_command(axis,&enable,&speed,&position);
+        if(error||!axis_at_rest(&speed)||axis_enabled_or_pending((uint8_t)axis)||VelCtrl_EnableAxis((uint8_t)axis,1u)!=0){
+            hold->reason=error==PROTECTION_TRIPPED?TT_ROLL_HOLD_LIMITS_OR_PROTECTION:TT_ROLL_HOLD_CH2_NOT_READY;
+            return;
+        }
+    }
+    finish_overshoot((uint8_t)axis,TT_OVERSHOOT_INTERRUPTED);
+    if(speed.enabled&&PosCtrl_DirectAxis((uint8_t)axis)&&!velocity_mode)
+        VelCtrl_SeedIntegratorAxis((uint8_t)axis,speed.out_v);
+    hold->previous_count=FPGA_IO_ENC_Position((uint8_t)axis);
+    hold->travel_count=0;
+    hold->previous_angle=angle;
+    hold->attitude_turns=turns;
+    hold->travel_limit_deg=travel_limit;
+    hold->command=0.0f;
+    hold->direction=event->enabled;
+    hold->rate_limit_tenths=event->roll_hold_rate_tenths?event->roll_hold_rate_tenths:TT_ROLL_HOLD_RATE_DEFAULT_TENTHS;
+    hold->kp_tenths=event->roll_hold_kp_tenths?event->roll_hold_kp_tenths:TT_ROLL_HOLD_KP_DEFAULT_TENTHS;
+    hold->arming=(uint8_t)!speed.enabled;
+    hold->state=speed.enabled?TT_ROLL_HOLD_ACTIVE:TT_ROLL_HOLD_OFF;
+    hold->reason=TT_ROLL_HOLD_NONE;
+    axis_state[axis].motion_mode=TT_ROLL_HOLD_MODE;
+    axis_state[axis].velocity_mode=1u;
+    axis_state[axis].last_error=0u;
+    VelCtrl_SetTargetAxis((uint8_t)axis,0.0f);
+}
+
+static void roll_hold_control(uint8_t axis,uint32_t now)
+{
+    if(!roll_hold_owns_axis(axis))return;
+    RollHold *const hold=&roll_holds[axis];
+    VelCtrl_Status_t speed;
+    VelCtrl_GetStatusAxis(axis,&speed);
+    const int awaiting_enable=hold->arming&&!speed.enabled&&axis_enabled_or_pending(axis);
+    uint8_t reason=TT_ROLL_HOLD_NONE;
+    float correction=0.0f;
+    if(roll_limit_inhibit(axis)){
+        reason=TT_ROLL_HOLD_LIMITS_OR_PROTECTION;
+    }else if(!roll_input_usable(now,hold->arming?ROLL_READY_SAMPLE_AGE_MS:ROLL_TIMEOUT_MS,hold->attitude)){
+        reason=TT_ROLL_HOLD_INS_LOST;
+    }else if((!speed.enabled&&!awaiting_enable)||speed.watchdog||
+             !protection_sample_usable(axis,FPGA_IO_ENC_Data(axis))||!FPGA_IO_DirectionsMatchedAxis(axis)){
+        reason=TT_ROLL_HOLD_CH2_LOST;
+    }else{
+        const uint32_t position=FPGA_IO_ENC_Position(axis);
+        hold->travel_count+=signed_position_delta(position,hold->previous_count);
+        hold->previous_count=position;
+        const float travel_deg=(float)hold->travel_count*(ROLL_FULL_TURN_DEG/(FPGA_IO_ENC_CONTROL_POSITION_MASK+1u));
+        const int wide=roll_wide_return(axis,hold->attitude);
+        const float angle=roll_input.angle[hold->attitude];
+        const float angle_limit_deg=wide?ROLL_INS_ANGLE_MAX_DEG:ROLL_NEAR_HOLD_DEG;
+        if(fabsf(travel_deg)>hold->travel_limit_deg||fabsf(angle)>angle_limit_deg){
+            reason=TT_ROLL_HOLD_EXCESSIVE_ANGLE;
+        }else{
+            const float error=wide?roll_update_attitude(hold,angle):angle;
+            correction=roll_axis_sign(hold->direction)*error;
+            if(fabsf(error)>hold->travel_limit_deg)
+                reason=TT_ROLL_HOLD_EXCESSIVE_ANGLE;
+            else if(wide&&!roll_return_path_allowed(axis,correction))
+                reason=TT_ROLL_HOLD_LIMITS_OR_PROTECTION;
+        }
+    }
+    if(reason!=TT_ROLL_HOLD_NONE){
+        if(speed.enabled||awaiting_enable)stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
+        else cancel_queued_axis(axis,0);
+        roll_hold_exit(axis,reason);
+        return;
+    }
+    if(awaiting_enable)return;
+    if(hold->arming){
+        hold->arming=0u;
+        hold->state=TT_ROLL_HOLD_ACTIVE;
+        axis_state[axis].motion_mode=TT_ROLL_HOLD_MODE;
+        roll_status_mask|=(uint8_t)(1u<<axis);
+    }
+    const float rate_limit=0.1f*(float)hold->rate_limit_tenths;
+    const float desired=0.1f*(float)hold->kp_tenths*correction;
+    const float limited=fmaxf(-rate_limit,fminf(rate_limit,desired));
+    const float step=fmaxf(-ROLL_RATE_STEP_DPS,fminf(ROLL_RATE_STEP_DPS,limited-hold->command));
+    hold->command+=step;
+    VelCtrl_SetTargetAxis(axis,hold->command);
+}
+
+static void roll_hold_tick(uint32_t now)
+{
+    for(uint8_t attitude=TT_ROLL_HOLD_ROLL;attitude<=TT_ROLL_HOLD_PITCH;++attitude){
+        if(ROLL_HOLD_SUPPORTED&&roll_input_usable(now,ROLL_READY_SAMPLE_AGE_MS,attitude)){
+            if(roll_ready_ms[attitude]<ROLL_READY_MS)++roll_ready_ms[attitude];
+        }else{
+            roll_ready_ms[attitude]=0u;
+        }
+    }
+    roll_hold_control(0u,now);
+    roll_hold_control(2u,now);
+}
+
 static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Status_t *vc,
                           const PosCtrl_Status_t *pc){
     AxisState *s=&axis_state[a];const uint8_t op=c->opcode;
     if(!op)return;
     if(safe_command(op)){
+        if(roll_hold_owns_axis(a))roll_hold_exit(a,TT_ROLL_HOLD_NONE);
         finish_overshoot((uint8_t)a,TT_OVERSHOOT_INTERRUPTED);
         VelCtrl_SetTargetAxis((uint8_t)a,0);VelCtrl_EnableAxis((uint8_t)a,0);s->speed_stable_ms=0;
         angle_limit[a].recovery_armed=0u;
@@ -1439,6 +1773,20 @@ void Binary_BeforeControlAxes(void){
     measure_overshoot(0u,now);
     measure_overshoot(2u,now);
     urgent_stop_mask=0;
+    if(roll_stop_mask){
+        const uint8_t requested=roll_stop_mask;
+        roll_stop_mask=0u;
+        for(a=0;a<3;a+=2u){
+            const uint8_t mask=(uint8_t)(1u<<a);
+            if(!(requested&mask))continue;
+            if(roll_hold_owns_axis(a))stop|=mask;
+            else{
+                roll_holds[a].state=TT_ROLL_HOLD_OFF;
+                roll_holds[a].reason=TT_ROLL_HOLD_NONE;
+            }
+            roll_status_mask|=mask;
+        }
+    }
     for(a=0;a<3;++a)if(controlled(a)&&(stop&(1u<<a))){
         const TT_AxisCommand stop_command={0x62,0.0f,0.0f};
         apply_command(a,&stop_command,0,0);
@@ -1447,8 +1795,10 @@ void Binary_BeforeControlAxes(void){
     monitor_protection(2u);
     monitor_angle_limit(0u);
     monitor_angle_limit(2u);
+    roll_hold_tick(now);
     if(queue_read==queue_write)return;
     e=queue[queue_read];queue_read=(uint8_t)((queue_read+1u)%COMMAND_QUEUE_SIZE);
+    if(e.kind==0xe0u){roll_hold_request(&e);return;}
     if(e.kind==0xc3||e.kind==0xd9){
         TT_LimitReply *const reply=reserve_limit_reply(&e);
         if(reply!=NULL){
@@ -1490,6 +1840,7 @@ void Binary_BeforeControlAxes(void){
         axis_state[0].last_error=axis_state[2].last_error=0;return;}
     if(e.kind==0xd1||e.kind==0xc6||e.kind==0xd3){
         int rc=-1;if(e.axis!=1&&e.axis!=3){reject_all(1u);return;}a=e.axis-1u;
+        if(roll_hold_owns_axis(a)){reject_axis(a,ROLL_HOLD_OWNS_AXIS);return;}
         if((capture.state==1||capture.state==2)&&capture.axis==a){reject_axis(a,12u);parameter_pending|=(uint8_t)(1u<<a);return;}
         if(e.kind==0xd1&&(e.selector==6||e.selector==7)){VelCtrl_Status_t v;VelCtrl_GetStatusAxis((uint8_t)a,&v);if(v.enabled){reject_axis(a,11u);return;}}
         if(e.kind==0xd1){
@@ -1593,6 +1944,28 @@ static void after_control(int legacy_debug){
             direction_reply_read=(uint8_t)((direction_reply_read+1u)%COMMAND_QUEUE_SIZE);
         return;
     }
+    if(!legacy_debug&&roll_status_mask){
+        const unsigned axis=(roll_status_mask&1u)?0u:2u;
+        const RollHold *const hold=&roll_holds[axis];
+        const float angle=roll_input.angle[hold->attitude];
+        const TT_RollHoldStatus status={
+            .state=hold->state,.reason=hold->reason,.tick=now,
+            .roll_deg=isfinite(angle)?angle:0.0f,
+            .command_dps=hold->command,.nav_status=roll_input.status,
+            .flags=(uint8_t)((roll_ready_ms[hold->attitude]>=ROLL_READY_MS?TT_ROLL_HOLD_READY:0u)|
+                            (roll_input.seen?TT_ROLL_HOLD_HAS_SAMPLE:0u)|
+                            (axis==0u?TT_ROLL_HOLD_AXIS_CH0:0u)|
+                            (TT_ROLL_HOLD_SELECTABLE?(TT_ROLL_HOLD_SELECTABLE_AXIS|TT_ROLL_HOLD_DUAL_AXIS):0u)|
+                            (hold->attitude==TT_ROLL_HOLD_PITCH?TT_ROLL_HOLD_MEASURE_PITCH:0u)|
+                            (ROLL_HOLD_SUPPORTED?TT_ROLL_HOLD_RATE_CONFIG:0u)),
+            .direction=hold->direction,.rate_limit_tenths=hold->rate_limit_tenths,
+            .kp_tenths=hold->kp_tenths,.report_kp=roll_report_gain
+        };
+        const uint8_t length=TT_EncodeRollHoldStatus(roll_status_frame,&status);
+        if(Uart_try_send(UART_RS422_1,roll_status_frame,length))
+            roll_status_mask&=(uint8_t)~(1u<<axis);
+        return;
+    }
     if(!legacy_debug&&display_tail!=display_head){
         memcpy(display_tx,display_queue[display_tail],TT_DISPLAY_SIZE);
         Uart_send(UART_RS422_1,display_tx,TT_DISPLAY_SIZE);display_tail=(uint8_t)((display_tail+1u)%8u);return;
@@ -1650,6 +2023,20 @@ static void after_control(int legacy_debug){
         if(parameter_pending&1u)axis=0;else if(parameter_pending&4u)axis=2;
         fill_parameters(axis,&p);TT_EncodeParameters(parameter_frame,&p);Uart_send(UART_RS422_1,parameter_frame,TT_PARAM_SIZE);
         parameter_pending&=(uint8_t)~(1u<<axis);next_parameter_axis=axis==0?2u:0u;last_parameter_tick=now;return;
+    }
+    if(!legacy_debug&&digital_status_pending&&now-last_digital_status_tick>=DIGITAL_STATUS_MIN_INTERVAL_MS){
+        FPGA_IO_DigitalSnapshot_t snapshot;
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        const TT_DigitalStatus status={
+            .din_filtered=snapshot.din_filtered,.din_active=snapshot.din_active,
+            .dout_applied=snapshot.dout_applied,.valid=snapshot.valid,.tick=now
+        };
+        TT_EncodeDigitalStatus(digital_status_frame,&status);
+        if(Uart_try_send(UART_RS422_1,digital_status_frame,TT_DIGITAL_STATUS_SIZE)){
+            digital_status_pending=0u;
+            last_digital_status_tick=now;
+        }
+        return;
     }
     if(debug_enabled&&now-last_debug_tick>=1000u/(debug_rate*(legacy_debug?1u:2u))){
         TT_Debug d;const FPGA_IO_Enc_t *enc;AxisState *s;uint8_t axis=legacy_debug?2u:next_debug_axis;memset(&d,0,sizeof(d));enc=FPGA_IO_ENC_Data(axis);s=&axis_state[axis];

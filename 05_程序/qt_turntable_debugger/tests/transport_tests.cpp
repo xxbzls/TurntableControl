@@ -6,7 +6,9 @@ extern "C" {
 #include "usart.h"
 #include "bsp_fifo.h"
 #include "bsp_usart.h"
+#include "ins_receiver.h"
 #include "turntable_wire.h"
+void USART6_IRQHandler(void);
 }
 
 namespace {
@@ -23,6 +25,26 @@ DMA_HandleTypeDef *const txDmas[]={&hdma_usart1_tx,&hdma_usart2_tx,&hdma_usart3_
 FIFO_SUT_TYPE block(const QByteArray &b){FIFO_SUT_TYPE f={};f.bufLen=uint32_t(b.size());std::memcpy(f.buf,b.constData(),size_t(b.size()));return f;}
 QByteArray pattern(int length,int first=0){QByteArray r(length,0);for(int i=0;i<length;++i)r[i]=char((first+i)%251);return r;}
 QByteArray command(uint8_t opcode){QByteArray r(32,0);r[0]=r[1]=char(0xa5);r[20]=char(opcode);uint8_t sum=0;for(int i=0;i<31;++i)sum+=uint8_t(r[i]);r[31]=char(sum);return r;}
+void setInsCount(QByteArray &frame,int offset,int32_t count){
+    const uint32_t bits=uint32_t(count);
+    for(unsigned byte=0;byte<3;++byte)frame[offset+int(byte)]=char((bits>>(8u*byte))&0xffu);
+}
+void setInsChecksum(QByteArray &frame){
+    uint8_t checksum=0u;
+    for(int i=2;i<31;++i)checksum=uint8_t(checksum+uint8_t(frame[i]));
+    frame[31]=char(checksum);
+}
+QByteArray insFrame(uint8_t sequence){
+    QByteArray frame(INS_FRAME_BYTES,0);
+    frame[0]=frame[1]=char(0xaa);
+    frame[30]=char(sequence);
+    setInsChecksum(frame);
+    return frame;
+}
+void feedIns(InsReceiver &receiver,const QByteArray &bytes,uint32_t timeMs){
+    InsReceiver_Feed(&receiver,reinterpret_cast<const uint8_t *>(bytes.constData()),
+                     uint16_t(bytes.size()),timeMs);
+}
 void idle(unsigned u=0){tt_test_uart_registers[u].ISR|=UART_FLAG_IDLE;if(u==0)USART1_IRQHandler();else USART2_IRQHandler();}
 void feed(const QByteArray &bytes,bool callbacks=true,unsigned u=0){
     auto *dma=rxDmas[u];auto &stream=rxStreams[u];
@@ -80,7 +102,123 @@ private slots:
     void halStoppedReceiverRestartsAfterError();
     void invalidReadsLeaveDataQueued();
     void transmitReportsBusyOrDmaFailure();
+    void insDecodesSignedAndUnsignedFields();
+    void insRecoversAcrossFragmentationAndChecksumErrors();
+    void insReportsGapsAndDoesNotRefreshDuplicateSamples();
+    void insUsesSeparateDmaChannelFromCommands();
 };
+void TransportTests::insDecodesSignedAndUnsignedFields(){
+    InsReceiver receiver={};
+    auto frame=insFrame(7u);
+    setInsCount(frame,2,-8388608);
+    setInsCount(frame,5,-1);
+    setInsCount(frame,8,4194304);
+    setInsCount(frame,11,-4194304);
+    setInsCount(frame,14,2097152);
+    setInsCount(frame,17,8388607);
+    setInsCount(frame,20,-2097152);
+    setInsCount(frame,23,4194304);
+    setInsCount(frame,26,0xc00000);
+    frame[29]=char(0x84);
+    setInsChecksum(frame);
+
+    feedIns(receiver,frame.left(1),10u);
+    feedIns(receiver,frame.mid(1,25),11u);
+    QCOMPARE(receiver.frames,0u);
+    feedIns(receiver,frame.mid(26),12u);
+    QCOMPARE(receiver.frames,1u);
+    QCOMPARE(receiver.checksumErrors,0u);
+    QCOMPARE(receiver.lastReceiveMs,12u);
+    QCOMPARE(receiver.lastSampleMs,12u);
+    QCOMPARE(receiver.latest.sequence,uint8_t(7));
+    QCOMPARE(receiver.latest.status,uint8_t(0x84));
+    QCOMPARE(receiver.latest.gyroDps[0],-600.0f);
+    QCOMPARE(receiver.latest.gyroDps[1],-600.0f/8388608.0f);
+    QCOMPARE(receiver.latest.gyroDps[2],300.0f);
+    QCOMPARE(receiver.latest.accelG[0],-5.0f);
+    QCOMPARE(receiver.latest.accelG[1],2.5f);
+    QCOMPARE(receiver.latest.accelG[2],8388607.0f*(10.0f/8388608.0f));
+    QCOMPARE(receiver.latest.rollDeg,-45.0f);
+    QCOMPARE(receiver.latest.pitchDeg,90.0f);
+    QCOMPARE(receiver.latest.headingDeg,270.0f);
+}
+void TransportTests::insRecoversAcrossFragmentationAndChecksumErrors(){
+    InsReceiver receiver={};
+    auto damaged=insFrame(9u);
+    damaged[11]=char(1); // Leave the original checksum.
+    auto embedded=insFrame(19u);
+    setInsCount(embedded,2,0x00aaaa);
+    setInsChecksum(embedded);
+    const auto stream=QByteArray::fromHex("53aa12")+damaged+insFrame(50u).left(13)+
+        insFrame(18u)+embedded;
+    uint32_t timeMs=0u;
+    for(int offset=0;offset<stream.size();){
+        const int step=1+offset%11;
+        feedIns(receiver,stream.mid(offset,step),++timeMs);
+        offset+=step;
+    }
+    QCOMPARE(receiver.frames,2u);
+    QCOMPARE(receiver.checksumErrors,2u);
+    QCOMPARE(receiver.sequenceGaps,0u);
+    QCOMPARE(receiver.latest.sequence,uint8_t(19));
+    QCOMPARE(receiver.latest.gyroDps[0],float(0xaaaa)*(600.0f/8388608.0f));
+    QCOMPARE(receiver.lastSampleMs,timeMs);
+}
+void TransportTests::insReportsGapsAndDoesNotRefreshDuplicateSamples(){
+    InsReceiver receiver={};
+    feedIns(receiver,insFrame(254u),20u);
+    feedIns(receiver,insFrame(255u)+insFrame(0u),21u);
+    QCOMPARE(receiver.frames,3u);
+    QCOMPARE(receiver.sequenceGaps,0u);
+    auto duplicate=insFrame(0u);
+    setInsCount(duplicate,20,2097152);
+    setInsChecksum(duplicate);
+    feedIns(receiver,duplicate,22u);
+    QCOMPARE(receiver.duplicates,1u);
+    QCOMPARE(receiver.lastReceiveMs,22u);
+    QCOMPARE(receiver.lastSampleMs,21u);
+    QCOMPARE(receiver.latest.rollDeg,0.0f);
+
+    feedIns(receiver,insFrame(3u),23u);
+    auto damaged=insFrame(4u);
+    damaged[31]=char(0x44);
+    feedIns(receiver,damaged,99u);
+    QCOMPARE(receiver.frames,5u);
+    QCOMPARE(receiver.checksumErrors,1u);
+    QCOMPARE(receiver.sequenceGaps,1u);
+    QCOMPARE(receiver.latest.sequence,uint8_t(3));
+    QCOMPARE(receiver.lastReceiveMs,23u);
+    QCOMPARE(receiver.lastSampleMs,23u);
+}
+void TransportTests::insUsesSeparateDmaChannelFromCommands(){
+    constexpr unsigned insUart=5; // USART6 / RS422-2
+    InsReceiver receiver={};
+    const auto ins=insFrame(4u);
+    const auto stop=command(0x62);
+    const auto flushIns=[]{
+        tt_test_uart_registers[insUart].ISR|=UART_FLAG_IDLE;
+        USART6_IRQHandler();
+    };
+    feed(ins.left(17),true,insUart);
+    flushIns();
+    feed(stop);
+    idle();
+
+    const auto firstChunk=drain(insUart);
+    QCOMPARE(firstChunk,ins.left(17));
+    feedIns(receiver,firstChunk,10u);
+    QCOMPARE(receiver.frames,0u);
+    QCOMPARE(drain(),stop);
+
+    feed(ins.mid(17)+insFrame(5u),true,insUart);
+    flushIns();
+    feedIns(receiver,drain(insUart),11u);
+    QCOMPARE(receiver.frames,2u);
+    QCOMPARE(receiver.latest.sequence,uint8_t(5));
+    QCOMPARE(receiver.checksumErrors,0u);
+    QVERIFY(drain().isEmpty());
+}
+
 void TransportTests::transmitReportsBusyOrDmaFailure(){
     uint8_t bytes[]={0xa5,0xa5,0xd8};
     txStreams[0].CR=DMA_SxCR_EN;

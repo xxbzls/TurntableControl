@@ -178,6 +178,63 @@ private slots:
         QCOMPARE(FPGA_IO_Fault(), uint8_t(0));
         QVERIFY(registers[FPGA_REG_GLOBAL_CONTROL] & FPGA_GLOBAL_CONTROL_DOUT_ENABLE);
     }
+    void digitalSnapshotPublishesAllSixLinesOnFirstTick(){
+        QCOMPARE(FPGA_IO_Init(), 0);
+        FPGA_IO_DigitalSnapshot_t snapshot{0xff, 0xff, 0xff, 0xff};
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        QCOMPARE(snapshot.valid, uint8_t(0));
+        QCOMPARE(snapshot.din_filtered, uint8_t(0));
+        QCOMPARE(snapshot.din_active, uint8_t(0));
+        QCOMPARE(snapshot.dout_applied, uint8_t(0));
+
+        registers[FPGA_REG_DIN_FILTERED] = 0xffdau;
+        registers[FPGA_REG_DIN_ACTIVE] = 0xffe5u;
+        registers[FPGA_REG_DOUT_APPLIED] = 0xffe9u;
+        FPGA_IO_DOUT_Set(FPGA_DOUT_VALID_MASK, 0x06u);
+        FPGA_IO_1msIsrService();
+
+        const auto readsAfterService = reads;
+        const auto writesAfterService = writes;
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        QCOMPARE(snapshot.valid, uint8_t(1));
+        QCOMPARE(snapshot.din_filtered, uint8_t(0x1a));
+        QCOMPARE(snapshot.din_active, uint8_t(0x25));
+        QCOMPARE(snapshot.dout_applied, uint8_t(0x29));
+        QCOMPARE(FPGA_IO_DIN_Level(), snapshot.din_active);
+        QCOMPARE(FPGA_IO_DOUT_GetApplied(), snapshot.dout_applied);
+        QCOMPARE(FPGA_IO_DOUT_GetShadow(), uint8_t(0x06));
+        QCOMPARE(reads, readsAfterService);
+        QCOMPARE(writes, writesAfterService);
+
+        registers[FPGA_REG_DIN_FILTERED] = 0x25u;
+        registers[FPGA_REG_DIN_ACTIVE] = 0x1au;
+        registers[FPGA_REG_DOUT_APPLIED] = 0x16u;
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        QCOMPARE(snapshot.din_filtered, uint8_t(0x1a));
+        QCOMPARE(snapshot.din_active, uint8_t(0x25));
+        QCOMPARE(snapshot.dout_applied, uint8_t(0x29));
+        FPGA_IO_1msIsrService();
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        QCOMPARE(snapshot.din_filtered, uint8_t(0x25));
+        QCOMPARE(snapshot.din_active, uint8_t(0x1a));
+        QCOMPARE(snapshot.dout_applied, uint8_t(0x16));
+    }
+    void digitalSnapshotInvalidatedWhenInitializationFails(){
+        QCOMPARE(FPGA_IO_Init(), 0);
+        FPGA_IO_1msIsrService();
+        FPGA_IO_DigitalSnapshot_t snapshot{};
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        QCOMPARE(snapshot.valid, uint8_t(1));
+
+        registers[FPGA_REG_REGMAP_VERSION] ^= 1u;
+        QCOMPARE(FPGA_IO_Init(), int(FPGA_IO_ERR_GLOBAL));
+        FPGA_IO_1msIsrService();
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        QCOMPARE(snapshot.valid, uint8_t(0));
+        QCOMPARE(snapshot.din_filtered, uint8_t(0));
+        QCOMPARE(snapshot.din_active, uint8_t(0));
+        QCOMPARE(snapshot.dout_applied, uint8_t(0));
+    }
     void runtimeFaultCancelsPendingOutputs_data(){
         QTest::addColumn<quint16>("globalError");
         QTest::addColumn<quint16>("doutStatus");
@@ -225,6 +282,7 @@ private slots:
         forceDoutStatus = false;
         updateDoutStatus();
         registers[FPGA_REG_GLOBAL_ERROR] = 0;
+        registers[FPGA_REG_DIN_FILTERED] = 0x3au;
         registers[FPGA_REG_DIN_ACTIVE] = 0x05u;
         const auto latched = registerWrites;
         QCOMPARE(FPGA_IO_DAC_Set(0, queuedDacCode), -1);
@@ -235,6 +293,12 @@ private slots:
         QCOMPARE(FPGA_IO_GlobalError(), uint16_t(0));
         QCOMPARE(FPGA_IO_FaultReason(), uint8_t(reason));
         QCOMPARE(FPGA_IO_DIN_Level(), uint8_t(0x05u));
+        FPGA_IO_DigitalSnapshot_t snapshot{};
+        FPGA_IO_GetDigitalSnapshot(&snapshot);
+        QCOMPARE(snapshot.valid, uint8_t(1));
+        QCOMPARE(snapshot.din_filtered, uint8_t(0x3a));
+        QCOMPARE(snapshot.din_active, uint8_t(0x05));
+        QCOMPARE(snapshot.dout_applied, uint8_t(FPGA_DOUT_DEFAULT_SAFE_VALUE));
         for (const auto address : {FPGA_REG_DAC0_VALUE_SHADOW, FPGA_REG_DAC1_VALUE_SHADOW,
                                    FPGA_REG_DAC2_VALUE_SHADOW, FPGA_REG_DOUT_VALUE,
                                    FPGA_REG_GLOBAL_CONTROL, FPGA_REG_DAC_GLOBAL_CONTROL}) {

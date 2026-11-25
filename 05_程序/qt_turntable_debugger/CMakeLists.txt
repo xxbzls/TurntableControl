@@ -55,6 +55,7 @@ add_test(NAME fpga_safety_tests COMMAND fpga_safety_tests)
 
 set(FIRMWARE_CORE "${FIRMWARE}/..")
 add_executable(transport_tests tests/transport_tests.cpp "${FIRMWARE_CORE}/Bsp/bsp_fifo/bsp_fifo.c" "${FIRMWARE_CORE}/Bsp/bsp_usart/bsp_usart.c" "${FIRMWARE}/function/turntable_wire.c")
+target_sources(transport_tests PRIVATE "${FIRMWARE}/function/ins_receiver.c")
 target_compile_definitions(transport_tests PRIVATE TT_HOST_TEST)
 target_include_directories(transport_tests PRIVATE tests/transport_stubs "${FIRMWARE_CORE}/Bsp/bsp_fifo" "${FIRMWARE_CORE}/Bsp/bsp_usart" "${FIRMWARE}/function")
 target_link_libraries(transport_tests PRIVATE Qt${QT_VERSION_MAJOR}::Test)
