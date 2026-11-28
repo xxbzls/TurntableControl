@@ -1,0 +1,209 @@
+{
+    "axes": {
+        "CH0": {
+            "angle_limits": {
+                "lower_deg_from_mechanical_zero": 0,
+                "lower_enabled": false,
+                "upper_deg_from_mechanical_zero": 0,
+                "upper_enabled": false
+            },
+            "capture_capacity": 2048,
+            "directions": {
+                "da_output": 1,
+                "measurement_output": 1,
+                "rearm_blocked": false
+            },
+            "flash": {
+                "bad_slots_mask": 0,
+                "boot_generation": 15,
+                "busy": false,
+                "format": 2,
+                "generation": 15,
+                "hal_error": 0,
+                "journal_health_code": 0,
+                "loaded_sections": {
+                    "angle_limits": true,
+                    "directions": true,
+                    "mechanical_zero": true,
+                    "pid": true,
+                    "protection": false
+                },
+                "position_pid": {
+                    "D": 100,
+                    "I": 0,
+                    "P": 4
+                },
+                "ram_revision": 0,
+                "saved_pid_present": true,
+                "saved_sections": {
+                    "angle_limits": true,
+                    "directions": true,
+                    "mechanical_zero": true,
+                    "pid": true,
+                    "protection": false
+                },
+                "slot": 0,
+                "speed_pid": {
+                    "D": 0,
+                    "I": 35,
+                    "P": 0.25
+                }
+            },
+            "parameter_revision": 0,
+            "position_pid": {
+                "D": 100,
+                "I": 0,
+                "P": 4
+            },
+            "position_trajectory": {
+                "acceleration_deg_s2": 10,
+                "deceleration_deg_s2": 10,
+                "jerk_deg_s3": 10,
+                "max_speed_deg_s": 10
+            },
+            "protection": {
+                "acceleration_deg_s2": 0,
+                "acceleration_enabled": false,
+                "position_error_deg": 0,
+                "position_error_enabled": false,
+                "speed_deg_s": 0,
+                "speed_enabled": false
+            },
+            "sample_hz": 1000,
+            "speed_pid": {
+                "D": 0,
+                "I": 35,
+                "P": 0.25
+            },
+            "speed_ramp": {
+                "acceleration_deg_s2": 10,
+                "integrator_limit_v": 5,
+                "jerk_deg_s3": 10,
+                "shape": "s_curve",
+                "velocity_filter_alpha": 0.5
+            }
+        },
+        "CH2": {
+            "angle_limits": {
+                "lower_deg_from_mechanical_zero": 0,
+                "lower_enabled": false,
+                "upper_deg_from_mechanical_zero": 0,
+                "upper_enabled": false
+            },
+            "capture_capacity": 2048,
+            "directions": {
+                "da_output": 1,
+                "measurement_output": 2,
+                "rearm_blocked": false
+            },
+            "flash": {
+                "bad_slots_mask": 0,
+                "boot_generation": 15,
+                "busy": false,
+                "format": 2,
+                "generation": 15,
+                "hal_error": 0,
+                "journal_health_code": 0,
+                "loaded_sections": {
+                    "angle_limits": false,
+                    "directions": false,
+                    "mechanical_zero": false,
+                    "pid": true,
+                    "protection": false
+                },
+                "position_pid": {
+                    "D": 65,
+                    "I": 0,
+                    "P": 5
+                },
+                "ram_revision": 0,
+                "saved_pid_present": true,
+                "saved_sections": {
+                    "angle_limits": false,
+                    "directions": false,
+                    "mechanical_zero": false,
+                    "pid": true,
+                    "protection": false
+                },
+                "slot": 0,
+                "speed_pid": {
+                    "D": 0,
+                    "I": 25.020000457763672,
+                    "P": 0.3100000023841858
+                }
+            },
+            "parameter_revision": 0,
+            "position_pid": {
+                "D": 65,
+                "I": 0,
+                "P": 5
+            },
+            "position_trajectory": {
+                "acceleration_deg_s2": 10,
+                "deceleration_deg_s2": 10,
+                "jerk_deg_s3": 10,
+                "max_speed_deg_s": 10
+            },
+            "protection": {
+                "acceleration_deg_s2": 0,
+                "acceleration_enabled": false,
+                "position_error_deg": 0,
+                "position_error_enabled": false,
+                "speed_deg_s": 0,
+                "speed_enabled": false
+            },
+            "sample_hz": 1000,
+            "speed_pid": {
+                "D": 0,
+                "I": 25.020000457763672,
+                "P": 0.3100000023841858
+            },
+            "speed_ramp": {
+                "acceleration_deg_s2": 10,
+                "integrator_limit_v": 5,
+                "jerk_deg_s3": 10,
+                "shape": "s_curve",
+                "velocity_filter_alpha": 0.5
+            }
+        }
+    },
+    "board_status": {
+        "CH0": 9,
+        "CH2": 9
+    },
+    "captured_at": "2026-11-28T11:08:24+08:00",
+    "digital_io": {
+        "din_active": 0,
+        "din_filtered": 63,
+        "dout_applied": 63,
+        "valid": true
+    },
+    "matching_config_passes": 2,
+    "serial": {
+        "baud": 115200,
+        "port": "COM36",
+        "protocol": "A5 A5 little-endian"
+    },
+    "stabilization_state": {
+        "CH0": {
+            "attitude": "roll",
+            "direction": 0,
+            "flags": 95,
+            "kp_per_s": 1,
+            "navigation_status": 4,
+            "reason": 0,
+            "speed_limit_deg_s": 1,
+            "state": 0
+        },
+        "CH2": {
+            "attitude": "pitch",
+            "direction": 0,
+            "flags": 123,
+            "kp_per_s": 1,
+            "navigation_status": 4,
+            "reason": 0,
+            "speed_limit_deg_s": 5,
+            "state": 0
+        }
+    }
+}

@@ -256,7 +256,9 @@ private:
     QTabBar *m_axisTabs;
     QGroupBox *m_planningGroup;
     QGroupBox *m_rollHoldPanel;
-    QComboBox *m_rollHoldAxisChoice,*m_rollHoldAttitude,*m_rollHoldDirection;
+    QComboBox *m_rollHoldAxisChoice,*m_rollHoldDirection;
+    QGroupBox *m_rollHoldMapping;
+    std::array<QComboBox *,3> m_rollHoldAttitudeChoices{};
     QWidget *m_rollHoldRateRow,*m_rollHoldKpRow;
     QDoubleSpinBox *m_rollHoldRate,*m_rollHoldKp;
     QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold;

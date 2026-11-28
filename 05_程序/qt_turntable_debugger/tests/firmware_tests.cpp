@@ -367,7 +367,8 @@ private slots:
     void stationaryPositionCanSelectZeroSpeed();
     void rollHoldRequiresQualifiedNavigation_data();
     void rollHoldRequiresQualifiedNavigation();
-    void rollHoldRejectsMovingOrExcessiveAngle();
+    void rollHoldRejectsMovingAxis();
+    void rollHoldCH2ReturnsBeyondFiveDegrees();
     void rollHoldCH0ReturnsFromManualPosition_data();
     void rollHoldCH0ReturnsFromManualPosition();
     void rollHoldCH0KeepsDirectionAcrossAttitudeWrap_data();
@@ -1615,7 +1616,7 @@ void FirmwareTests::rollHoldRequiresQualifiedNavigation(){
     QCOMPARE(velocityFor(rollOtherAxis).enabled,uint8_t(0));
 }
 
-void FirmwareTests::rollHoldRejectsMovingOrExcessiveAngle(){
+void FirmwareTests::rollHoldRejectsMovingAxis(){
     auto &actuator=velocityFor(rollTestAxis);
     const auto start=rollHoldCommand(TT_ROLL_HOLD_START,1);
     for(int n=0;n<100;++n)rollTick(.2f,4);
@@ -1623,13 +1624,42 @@ void FirmwareTests::rollHoldRejectsMovingOrExcessiveAngle(){
     rollTick(.2f,4,start);
     QCOMPARE(takeRollReply().reason,quint8(TT_ROLL_HOLD_CH2_NOT_READY));
     QCOMPARE(actuator.enabled,uint8_t(0));
+}
 
-    if(rollTestAxis!=2)return;
-    actuator.vel_dps=0.f;
-    rollTick(5.1f,4,start);
-    QCOMPARE(takeRollReply().reason,quint8(TT_ROLL_HOLD_EXCESSIVE_ANGLE));
-    QCOMPARE(actuator.enabled,uint8_t(0));
-    QCOMPARE(actuator.target_set,0.f);
+void FirmwareTests::rollHoldCH2ReturnsBeyondFiveDegrees(){
+    if(!dualAttitudeEnabled&&rollTestAxis!=2)QSKIP("Requires CH2 stabilization");
+    const int attitude=dualAttitudeEnabled?tt::RollHoldPitch:tt::RollHoldRoll;
+    const auto start=tt::buildRollHold(TT_ROLL_HOLD_START,2,2,attitude);
+    const auto query=tt::buildRollHold(TT_ROLL_HOLD_QUERY);
+    const float startAngle=84.3256f;
+    setPosition(2,0.0);
+    deliverLimitAxes(limitRequest(TT_LIMIT_SET,3,-800000,800000));
+    for(int n=0;n<100;++n)attitudeTick(startAngle,startAngle,2);
+
+    attitudeTick(startAngle,startAngle,2,start);
+    QCOMPARE(velocity.enabled,quint8(1));
+    QCOMPARE(velocity.target_set,0.f);
+    attitudeTick(startAngle,startAngle,2);
+    QCOMPARE(velocity.target_set,.002f);
+    for(int n=0;n<510;++n)attitudeTick(startAngle,startAngle,2);
+    QCOMPARE(velocity.target_set,1.f);
+
+    setPosition(2,6.0);
+    attitudeTick(78.f,78.f,2,query);
+    attitudeTick(78.f,78.f,2);
+    auto reply=takeAttitudeReplies()[2];
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_ACTIVE));
+    QCOMPARE(reply.reason,quint8(TT_ROLL_HOLD_NONE));
+    QCOMPARE(velocity.target_set,1.f);
+
+    setPosition(2,9.0);
+    attitudeTick(75.f,75.f,2,query);
+    for(int n=0;n<4;++n)attitudeTick(75.f,75.f,2);
+    reply=takeAttitudeReplies()[2];
+    QCOMPARE(reply.state,quint8(TT_ROLL_HOLD_FAULT));
+    QCOMPARE(reply.reason,quint8(TT_ROLL_HOLD_LIMITS_OR_PROTECTION));
+    QCOMPARE(velocity.enabled,quint8(0));
+    QCOMPARE(velocity.target_set,0.f);
 }
 
 void FirmwareTests::rollHoldCH0ReturnsFromManualPosition_data(){

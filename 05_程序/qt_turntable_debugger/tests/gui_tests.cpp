@@ -1084,8 +1084,12 @@ void GuiTests::rollHoldCanControlBothAxes(){
     w.ingestRollHold(pitch);
 
     const auto lastFrame=[&]{return QByteArray::fromHex(w.m_log->toPlainText().section("] ",-1).toLatin1());};
+    auto *ch0Attitude=w.m_rollHoldAttitudeChoices[0];
+    auto *ch2Attitude=w.m_rollHoldAttitudeChoices[2];
     QVERIFY(w.m_rollHoldAxisChoice->isHidden());
-    QVERIFY(!w.m_rollHoldAttitude->isHidden());
+    QVERIFY(!w.m_rollHoldMapping->isHidden());
+    QVERIFY(ch0Attitude->isEnabled());
+    QVERIFY(ch2Attitude->isEnabled());
     QVERIFY(!w.m_rollHoldRateRow->isHidden());
     QVERIFY(w.m_rollHoldRate->isEnabled());
     QCOMPARE(w.m_rollHoldRate->value(),1.0);
@@ -1096,7 +1100,8 @@ void GuiTests::rollHoldCanControlBothAxes(){
     QCOMPARE(w.m_rollHoldKp->minimum(),0.1);
     QCOMPARE(w.m_rollHoldKp->maximum(),2.0);
     w.m_rollHoldKp->setValue(.8);
-    QCOMPARE(w.m_rollHoldAttitude->currentData().toInt(),int(tt::RollHoldRoll));
+    QCOMPARE(ch0Attitude->currentData().toInt(),int(tt::RollHoldRoll));
+    QCOMPARE(ch2Attitude->currentData().toInt(),int(tt::RollHoldPitch));
     w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(2));
     QVERIFY(w.m_startRollHold->isEnabled());
     w.m_log->clear();
@@ -1106,10 +1111,12 @@ void GuiTests::rollHoldCanControlBothAxes(){
     // The other axis remains configurable while the first start is awaiting E1.
     w.m_dualRollHold[0].startRequested=w.m_clock.nsecsElapsed()/1e9;
     w.refreshRollHold(w.m_dualRollHold[0].startRequested);
+    QVERIFY(!ch0Attitude->isEnabled());
+    QVERIFY(ch2Attitude->isEnabled());
     QVERIFY(!w.m_rollHoldRate->isEnabled());
     QVERIFY(!w.m_rollHoldKp->isEnabled());
     w.m_axis->setCurrentIndex(2);
-    QCOMPARE(w.m_rollHoldAttitude->currentData().toInt(),int(tt::RollHoldPitch));
+    QCOMPARE(ch2Attitude->currentData().toInt(),int(tt::RollHoldPitch));
     QVERIFY(w.m_rollHoldRate->isEnabled());
     QCOMPARE(w.m_rollHoldRate->value(),1.0);
     w.m_rollHoldRate->setValue(3.2);
@@ -1126,13 +1133,16 @@ void GuiTests::rollHoldCanControlBothAxes(){
     QVERIFY(w.m_rollHoldPanel->title().contains(QStringLiteral("执行轴 CH2")));
     QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("CH0 正在稳定横滚")));
 
-    w.m_rollHoldAttitude->setCurrentIndex(w.m_rollHoldAttitude->findData(int(tt::RollHoldRoll)));
+    ch2Attitude->setCurrentIndex(ch2Attitude->findData(int(tt::RollHoldRoll)));
     QCOMPARE(w.m_rollHoldDirection->currentData().toInt(),0);
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(1));
+    QVERIFY(!w.m_startRollHold->isEnabled());
+    QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("CH0 已占用惯导横滚")));
     pitch.state=0;
     pitch.reason=8;
     w.ingestRollHold(pitch);
     QVERIFY(w.m_rollHoldStatus->text().contains(QStringLiteral("另一轴已在使用此惯导姿态分量")));
-    w.m_rollHoldAttitude->setCurrentIndex(w.m_rollHoldAttitude->findData(int(tt::RollHoldPitch)));
+    ch2Attitude->setCurrentIndex(ch2Attitude->findData(int(tt::RollHoldPitch)));
     w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(1));
     QVERIFY(w.m_startRollHold->isEnabled());
     w.m_log->clear();
@@ -1147,7 +1157,8 @@ void GuiTests::rollHoldCanControlBothAxes(){
     w.ingestRollHold(pitch);
     QVERIFY(w.rollHoldOwnsAxis(0));
     QVERIFY(w.rollHoldOwnsAxis(2));
-    QVERIFY(!w.m_rollHoldAttitude->isEnabled());
+    QVERIFY(!ch0Attitude->isEnabled());
+    QVERIFY(!ch2Attitude->isEnabled());
     QVERIFY(!w.m_rollHoldDirection->isEnabled());
     QVERIFY(!w.m_rollHoldRate->isEnabled());
     QVERIFY(!w.m_rollHoldKp->isEnabled());
@@ -1177,6 +1188,33 @@ void GuiTests::rollHoldCanControlBothAxes(){
     const auto position=lastFrame();
     QCOMPARE(position.size(),32);
     QCOMPARE(quint8(position.at(20)),quint8(0x61));
+
+    // Configure both rows from the CH2 tab and verify both swapped start frames.
+    roll.state=0;
+    roll.direction=0;
+    w.ingestRollHold(roll);
+    w.m_log->clear();
+    ch0Attitude->setCurrentIndex(ch0Attitude->findData(int(tt::RollHoldPitch)));
+    QCOMPARE(w.m_dualRollHold[0].direction,0);
+    QCOMPARE(w.m_rollHoldDirection->currentData().toInt(),1);
+    ch2Attitude->setCurrentIndex(ch2Attitude->findData(int(tt::RollHoldRoll)));
+    QCOMPARE(w.m_rollHoldDirection->currentData().toInt(),0);
+    QVERIFY(w.m_log->toPlainText().isEmpty());
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(2));
+    QVERIFY(w.m_startRollHold->isEnabled());
+    w.m_startRollHold->click();
+    QCOMPARE(lastFrame(),tt::buildRollHold(1,2,2,tt::RollHoldRoll,32,17));
+
+    pitch.state=1;
+    pitch.attitude=tt::RollHoldRoll;
+    pitch.direction=2;
+    w.ingestRollHold(pitch);
+    w.m_axis->setCurrentIndex(0);
+    w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(1));
+    QVERIFY(w.m_startRollHold->isEnabled());
+    w.m_log->clear();
+    w.m_startRollHold->click();
+    QCOMPARE(lastFrame(),tt::buildRollHold(1,1,0,tt::RollHoldPitch,26,8));
 }
 void GuiTests::rollHoldProbesGainWithLegacyFallback(){
     MainWindow w;

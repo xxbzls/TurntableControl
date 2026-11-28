@@ -454,12 +454,27 @@ QWidget *MainWindow::buildRollHoldPanel(){
     m_rollHoldAxisChoice->setToolTip(QStringLiteral("选择稳定闭环的执行轴。普通位置和速度指令使用上方轴页签。"));
     m_rollHoldAxisChoice->hide();
     layout->addWidget(m_rollHoldAxisChoice);
-    m_rollHoldAttitude=new QComboBox;
-    m_rollHoldAttitude->setObjectName("rollHoldAttitude");
-    m_rollHoldAttitude->addItem(QStringLiteral("惯导横滚 → 0°"),int(tt::RollHoldRoll));
-    m_rollHoldAttitude->addItem(QStringLiteral("惯导俯仰 → 0°"),int(tt::RollHoldPitch));
-    m_rollHoldAttitude->hide();
-    layout->addWidget(m_rollHoldAttitude);
+    m_rollHoldMapping=new QGroupBox(QStringLiteral("惯导轴映射"));
+    m_rollHoldMapping->setToolTip(QStringLiteral("按轴选择要稳定到 0° 的惯导姿态分量，下次投入该轴稳定闭环时生效。"));
+    m_rollHoldMapping->hide();
+    auto *mappingLayout=new QFormLayout(m_rollHoldMapping);
+    for(int axis:{0,2}){
+        auto *choice=new QComboBox;
+        choice->setObjectName(QStringLiteral("rollHoldAttitudeCh%1").arg(axis));
+        choice->addItem(QStringLiteral("惯导横滚"),int(tt::RollHoldRoll));
+        choice->addItem(QStringLiteral("惯导俯仰"),int(tt::RollHoldPitch));
+        m_rollHoldAttitudeChoices[axis]=choice;
+        mappingLayout->addRow(QStringLiteral("CH%1 对应").arg(axis),choice);
+        connect(choice,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,axis,choice](int index){
+            if(index<0||!m_rollHoldDual||rollHoldOwnsAxis(axis))return;
+            auto &settings=m_dualRollHold[axis];
+            settings.attitude=choice->itemData(index).toInt();
+            settings.direction=0;
+            if(axis==m_selectedAxis)updateRollHoldAxis(axis);
+            refreshRollHold(m_clock.nsecsElapsed()/1e9);
+        });
+    }
+    layout->addWidget(m_rollHoldMapping);
     m_rollHoldDirection=new QComboBox;
     m_rollHoldDirection->setObjectName("rollHoldDirection");
     m_rollHoldDirection->addItem(QStringLiteral("请选择现场已核对的方向"),0);
@@ -505,14 +520,6 @@ QWidget *MainWindow::buildRollHoldPanel(){
     m_rollHoldStatus->setToolTip(QStringLiteral("惯导数据由主板 RS422-3 接收并回读。"));
     layout->addWidget(m_rollHoldStatus);
     connect(m_rollHoldAxisChoice,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{refreshRollHold(m_clock.nsecsElapsed()/1e9);});
-    connect(m_rollHoldAttitude,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{
-        if(!m_rollHoldDual)return;
-        auto &axis=m_dualRollHold[m_selectedAxis];
-        axis.attitude=m_rollHoldAttitude->currentData().toInt();
-        axis.direction=0;
-        updateRollHoldAxis(m_selectedAxis);
-        refreshRollHold(m_clock.nsecsElapsed()/1e9);
-    });
     connect(m_rollHoldDirection,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{
         if(m_rollHoldDual)m_dualRollHold[m_selectedAxis].direction=m_rollHoldDirection->currentData().toInt();
         refreshRollHold(m_clock.nsecsElapsed()/1e9);
@@ -1005,7 +1012,7 @@ void MainWindow::ingestRollHold(const tt::RollHoldStatus &status){
 }
 void MainWindow::updateRollHoldAxis(int axis){
     m_rollHoldPanelAxis=axis;
-    const QSignalBlocker directionBlock(m_rollHoldDirection),attitudeBlock(m_rollHoldAttitude),rateBlock(m_rollHoldRate);
+    const QSignalBlocker directionBlock(m_rollHoldDirection),rateBlock(m_rollHoldRate);
     const QSignalBlocker kpBlock(m_rollHoldKp);
     int direction=0,attitude=tt::RollHoldRoll;
     if(m_rollHoldDual){
@@ -1015,7 +1022,6 @@ void MainWindow::updateRollHoldAxis(int axis){
         attitude=active?data.status.attitude:data.attitude;
     }
     m_rollHoldDirection->setCurrentIndex(m_rollHoldDirection->findData(direction));
-    m_rollHoldAttitude->setCurrentIndex(m_rollHoldAttitude->findData(attitude));
     m_rollHoldRate->setValue(axis>=0?m_rollHoldRateDps[axis]:1.0);
     m_rollHoldKp->setValue(axis>=0?m_rollHoldKpPerSecond[axis]:tt::RollHoldDefaultKpTenths/10.0);
     const QString prefix=axis<0?QString():QStringLiteral("CH%1 ").arg(axis);
@@ -1069,6 +1075,15 @@ QString MainWindow::rollHoldStartBlockReason(double now) const{
     if(m_latest.status[axis]&0x10)return QStringLiteral("请先让 CH%1 停稳。").arg(axis);
     if(!m_rollHoldDual&&axis==0&&((m_latest.status[2]&0x30)||m_feedbackGeneration<m_axes[2].requiredFeedbackGeneration))
         return QStringLiteral("CH2 须退出闭环并停稳。");
+    if(m_rollHoldDual){
+        const int otherAxis=axis==0?2:0;
+        const auto &other=m_dualRollHold[otherAxis];
+        const int attitude=m_dualRollHold[axis].attitude;
+        if((other.status.state==1&&other.status.attitude==attitude)||
+           (other.startRequested>=0&&other.attitude==attitude))
+            return QStringLiteral("CH%1 已占用惯导%2，请先退出该轴的稳定闭环。")
+                .arg(otherAxis).arg(rollHoldAttitudes.value(attitude));
+    }
     if(m_rollHoldDirection->currentData().toInt()==0)
         return QStringLiteral("请选择已核对的安装方向。");
     if(m_exporting||m_pidStorePending||m_pidStoreUncertain||m_mechanicalZeroAxis==axis||
@@ -1109,13 +1124,22 @@ void MainWindow::refreshRollHold(double now){
     const QString block=rollHoldStartBlockReason(now);
     m_rollHoldAxisChoice->setVisible(selectable);
     m_rollHoldAxisChoice->setEnabled(connected&&fresh&&!rollHoldOwnsAxis(0)&&!rollHoldOwnsAxis(2));
-    m_rollHoldAttitude->setVisible(m_rollHoldDual);
+    m_rollHoldMapping->setVisible(m_rollHoldDual);
+    if(m_rollHoldDual){
+        for(int mappingAxis:{0,2}){
+            auto *choice=m_rollHoldAttitudeChoices[mappingAxis];
+            const auto &mapping=m_dualRollHold[mappingAxis];
+            const int attitude=mapping.status.state==1?mapping.status.attitude:mapping.attitude;
+            const QSignalBlocker blockChoice(choice);
+            choice->setCurrentIndex(choice->findData(attitude));
+            choice->setEnabled(connected&&mapping.received>=0&&now-mapping.received<=.6&&!rollHoldOwnsAxis(mappingAxis));
+        }
+    }
     m_queryRollHold->setEnabled(connected);
     m_startRollHold->setEnabled(block.isEmpty());
     m_stopRollHold->setEnabled(connected&&selected);
     const bool canConfigure=connected&&fresh&&selected&&!rollHoldOwnsAxis(axis);
     m_rollHoldDirection->setEnabled(canConfigure);
-    m_rollHoldAttitude->setEnabled(canConfigure);
     m_rollHoldRateRow->setVisible(adjustableRate);
     m_rollHoldRate->setEnabled(canConfigure&&adjustableRate);
     m_rollHoldKpRow->setVisible(status.gainSupported);
@@ -1135,7 +1159,7 @@ void MainWindow::refreshRollHold(double now){
     const QString nav=(status.flags&tt::RollHoldHasSample)?
         QStringLiteral("%1（0x%2）").arg(rollNavigationStates.value(status.navStatus,QStringLiteral("未知")),
             QString::number(status.navStatus,16).rightJustified(2,QChar('0')).toUpper()):QStringLiteral("—");
-    QString details=QStringLiteral("%1\n惯导%2 %3 · 目标 0° · 导航 %4\n速度指令 %5°/s")
+    QString details=QStringLiteral("%1\n主板回读 · 惯导%2 %3 · 目标 0° · 导航 %4\n速度指令 %5°/s")
         .arg(state,component,angle,nav,display(status.commandDps,3));
     if(active||!adjustableRate)
         details+=QStringLiteral(" · 稳定限速 ±%1°/s").arg(display(status.rateLimitDps,1));

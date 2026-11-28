@@ -1526,7 +1526,7 @@ static int roll_plan_return(unsigned axis,const RollHold *hold,uint8_t direction
                             int32_t *turns,float *travel_limit)
 {
     *turns=0;
-    *travel_limit=ROLL_NEAR_HOLD_DEG;
+    *travel_limit=axis==0u?ROLL_NEAR_HOLD_DEG:0.0f;
     if(!roll_wide_return(axis,hold->attitude))return 1;
 
     const float angle=roll_input.angle[hold->attitude];
@@ -1585,7 +1585,8 @@ static void roll_hold_request(const TT_Event *event)
         return;
     }
     const float angle=roll_input.angle[hold->attitude];
-    const float angle_limit_deg=roll_wide_return(axis,hold->attitude)?ROLL_INS_ANGLE_MAX_DEG:ROLL_NEAR_HOLD_DEG;
+    const float angle_limit_deg=(axis==2u||roll_wide_return(axis,hold->attitude))?
+        ROLL_INS_ANGLE_MAX_DEG:ROLL_NEAR_HOLD_DEG;
     if(fabsf(angle)>angle_limit_deg){
         hold->reason=TT_ROLL_HOLD_EXCESSIVE_ANGLE;
         return;
@@ -1656,6 +1657,13 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
     }else if((!speed.enabled&&!awaiting_enable)||speed.watchdog||
              !protection_sample_usable(axis,FPGA_IO_ENC_Data(axis))||!FPGA_IO_DirectionsMatchedAxis(axis)){
         reason=TT_ROLL_HOLD_CH2_LOST;
+    }else if(axis==2u){
+        /* CH2 travel is bounded by its configured mechanical limits. */
+        const float angle=roll_input.angle[hold->attitude];
+        if(fabsf(angle)>ROLL_INS_ANGLE_MAX_DEG)
+            reason=TT_ROLL_HOLD_EXCESSIVE_ANGLE;
+        else
+            correction=roll_axis_sign(hold->direction)*angle;
     }else{
         const uint32_t position=FPGA_IO_ENC_Position(axis);
         hold->travel_count+=signed_position_delta(position,hold->previous_count);
