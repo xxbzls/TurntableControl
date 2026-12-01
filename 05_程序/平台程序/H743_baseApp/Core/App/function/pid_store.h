@@ -1,0 +1,66 @@
+#ifndef PID_STORE_H
+#define PID_STORE_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define PID_STORE_LEGACY_RECORD_BYTES 128u
+#define PID_STORE_RECORD_BYTES 160u
+#define PID_STORE_SLOT_A 0x081c0000u
+#define PID_STORE_SLOT_B 0x081e0000u
+#define PID_STORE_FORMAT 1u
+#define PID_STORE_FORMAT_DIRECTIONS 2u
+#define PID_STORE_FORMAT_AXIS_SETTINGS 3u
+#define PID_STORE_FORMAT_PROTECTION 4u
+#define PID_STORE_JOURNAL_ENTRY_BYTES 64u
+#define PID_STORE_JOURNAL_CAPACITY 128u
+enum {
+    PID_STORE_SECTION_PID=1, PID_STORE_SECTION_ZERO, PID_STORE_SECTION_LIMITS,
+    PID_STORE_SECTION_PROTECTION, PID_STORE_SECTION_DIRECTIONS
+};
+enum { PID_STORE_OK=0,PID_STORE_UNCHANGED=1,PID_STORE_INVALID=2,PID_STORE_IO_ERROR=3,PID_STORE_LAYOUT_ERROR=4 };
+enum { PID_STORE_HEALTH_OK=0,PID_STORE_HEALTH_EMPTY=1,PID_STORE_HEALTH_INVALID=2,PID_STORE_HEALTH_IO=3,PID_STORE_HEALTH_LAYOUT=4 };
+typedef struct {
+    uint32_t generation,boot_generation,hal_error;
+    uint8_t saved_mask,loaded_mask,slot,health,bad_slots;
+} PIDStore_Status;
+typedef struct {
+    uint8_t da,measurement;
+} PIDStore_Directions;
+typedef struct {
+    PIDStore_Directions directions;
+    uint32_t mechanical_zero;
+    int32_t lower,upper;  /* 1e-5 degree, relative to mechanical zero */
+    uint8_t limit_flags;  /* TT_LIMIT_LOWER / TT_LIMIT_UPPER */
+    uint32_t protection_threshold[3]; /* C4 values in hundredths of each unit */
+    uint8_t protection_flags;
+    uint8_t zero_measurement; /* 1/2: measurement orientation of mechanical_zero. */
+    uint32_t limit_zero; /* Offset and direction used when binding active limits. */
+    uint8_t limit_measurement;
+} PIDStore_AxisSettings;
+void PIDStore_Init(void);
+int PIDStore_LoadAxis(uint8_t axis,float pid[6]);
+int PIDStore_GetSavedAxis(uint8_t axis,float pid[6]);
+int PIDStore_SaveAxis(uint8_t axis,const float pid[6]);
+int PIDStore_SaveAxisConfig(uint8_t axis,const float pid[6],const PIDStore_Directions *directions);
+int PIDStore_GetDirectionsAxis(uint8_t axis,PIDStore_Directions *directions);
+int PIDStore_SaveAxisSettings(uint8_t axis,const float pid[6],const PIDStore_AxisSettings *settings);
+int PIDStore_GetAxisSettings(uint8_t axis,PIDStore_AxisSettings *settings);
+int PIDStore_SaveSection(uint8_t axis,uint8_t section,const float pid[6],
+                         const PIDStore_AxisSettings *settings);
+/* Bit (section - 1). At boot the loaded sections snapshot is fixed until reset. */
+uint8_t PIDStore_SavedSections(uint8_t axis);
+uint8_t PIDStore_LoadedSections(uint8_t axis);
+void PIDStore_GetStatus(PIDStore_Status *status);
+/* Port contract: Read checks the requested record region for ECC/read errors
+ * before any CPU load; erase/program may only be called with both axes disabled. */
+int PIDFlash_LayoutValid(void);
+int PIDFlash_Read(uint8_t slot,uint32_t *record,unsigned bytes);
+int PIDFlash_ReadAt(uint8_t slot,unsigned offset,uint32_t *record,unsigned bytes);
+int PIDFlash_Erase(uint8_t slot);
+int PIDFlash_Program(uint8_t slot,unsigned offset,const uint32_t word[8]);
+uint32_t PIDFlash_LastError(void);
+#ifdef __cplusplus
+}
+#endif
+#endif
