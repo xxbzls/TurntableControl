@@ -1,0 +1,6 @@
+build*/
+release/
+/Release/
+debug/
+*.user
+logs/

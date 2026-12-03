@@ -1,0 +1,12 @@
+QT += core testlib
+QT -= gui
+CONFIG += console testcase c++14
+TEMPLATE = app
+TARGET = transport_tests
+isEmpty(FIRMWARE_CORE): FIRMWARE_CORE = $$PWD/../../H743_baseApp/Core
+DEFINES += TT_HOST_TEST
+INCLUDEPATH += $$PWD/transport_stubs $$FIRMWARE_CORE/Bsp/bsp_fifo $$FIRMWARE_CORE/Bsp/bsp_usart $$FIRMWARE_CORE/App/function
+SOURCES += transport_tests.cpp $$FIRMWARE_CORE/Bsp/bsp_fifo/bsp_fifo.c $$FIRMWARE_CORE/Bsp/bsp_usart/bsp_usart.c $$FIRMWARE_CORE/App/function/turntable_wire.c
+SOURCES += $$FIRMWARE_CORE/App/function/ins_receiver.c
+HEADERS += $$PWD/transport_stubs/main.h $$PWD/transport_stubs/usart.h
+msvc: QMAKE_CXXFLAGS += /utf-8
