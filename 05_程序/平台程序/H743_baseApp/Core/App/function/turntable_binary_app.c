@@ -48,6 +48,24 @@
 #define ROLL_FULL_TURN_DEG 360.0f
 #define ROLL_RATE_STEP_DPS 0.002f
 #define INS_ATTITUDE_PERIOD_MS 50u
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+#define ROLL_RATE_FEEDBACK_ALPHA 0.5f
+#define ROLL_RATE_FEEDBACK_FRESH_MS 4u
+#define ROLL_RATE_DEG_TO_RAD 0.0174532925199433f
+/* Taper to encoder feedback outside the near-level operating envelope. */
+#define ROLL_RATE_FEEDBACK_FULL_DEG 10.0f
+#define ROLL_RATE_FEEDBACK_OFF_DEG 20.0f
+#if TT_ROLL_HOLD_RATE_PREVIEW
+#define ROLL_RATE_PREVIEW_S 0.012f
+#define ROLL_RATE_PREVIEW_FULL_DEG 0.05f
+#define ROLL_RATE_PREVIEW_OFF_DEG 0.10f
+#endif
+#if TT_ROLL_HOLD_GYRO_SIGN_CHECK
+/* Only for stationary-base commissioning: compare the mapped feedback directions. */
+#define ROLL_RATE_MISMATCH_DPS 1.0f
+#define ROLL_RATE_MISMATCH_MS 50u
+#endif
+#endif
 #if TT_ROLL_HOLD_NEAR_LEVEL_BOOST
 #define ROLL_LEVEL_BAND_DEG 0.001f
 #define ROLL_LEVEL_BOOST_GAIN 3.0f
@@ -100,12 +118,25 @@ static struct {
     float gyro_dps[3];
     uint32_t tick;
     uint8_t status,seen,sequence,have_frame;
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    float attitude_rate_dps[2];
+    uint8_t attitude_rate_mask;
+#endif
 } roll_input;
 typedef struct {
     float command,previous_angle;
     int32_t attitude_turns;
     uint8_t attitude,state,reason,direction,arming;
     uint16_t rate_limit_tenths,kp_tenths;
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    float rate_feedback;
+    uint32_t rate_tick;
+    uint8_t rate_seq,rate_valid;
+#if TT_ROLL_HOLD_GYRO_SIGN_CHECK
+    uint32_t mismatch_since;
+    uint8_t rate_mismatch;
+#endif
+#endif
 #if TT_ROLL_HOLD_GYRO_DAMPING
     float gyro_filtered;
     uint8_t gyro_seq, gyro_valid;
@@ -129,9 +160,43 @@ static int roll_hold_owns_axis(unsigned axis)
     return roll_holds[axis].arming||roll_holds[axis].state==TT_ROLL_HOLD_ACTIVE;
 }
 
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+/* Convert body rates to attitude rates assuming right-handed ZYX yaw/pitch/roll.
+ * Calculate once in the foreground, outside the 1 ms ISR and publication lock. */
+static uint8_t roll_project_ins_rates(float roll_deg,float pitch_deg,const float gyro_dps[3],
+                                     float rates[2])
+{
+    if(!gyro_dps||!isfinite(roll_deg)||!isfinite(pitch_deg)||
+       !isfinite(gyro_dps[0])||!isfinite(gyro_dps[1])||!isfinite(gyro_dps[2]))return 0u;
+
+    const int use_roll=fabsf(pitch_deg)<ROLL_RATE_FEEDBACK_OFF_DEG;
+    const int use_pitch=fabsf(roll_deg)<ROLL_RATE_FEEDBACK_OFF_DEG;
+    if(!use_roll&&!use_pitch)return 0u;
+
+    const float roll_rad=roll_deg*ROLL_RATE_DEG_TO_RAD;
+    const float sin_roll=sinf(roll_rad),cos_roll=cosf(roll_rad);
+    uint8_t mask=0u;
+    if(use_roll){
+        /* The pitch envelope keeps tan(pitch) away from the Euler singularity. */
+        const float heading_rate_component=gyro_dps[1]*sin_roll+gyro_dps[2]*cos_roll;
+        rates[TT_ROLL_HOLD_ROLL]=gyro_dps[0]+heading_rate_component*tanf(pitch_deg*ROLL_RATE_DEG_TO_RAD);
+        mask|=(uint8_t)(1u<<TT_ROLL_HOLD_ROLL);
+    }
+    if(use_pitch){
+        rates[TT_ROLL_HOLD_PITCH]=gyro_dps[1]*cos_roll-gyro_dps[2]*sin_roll;
+        mask|=(uint8_t)(1u<<TT_ROLL_HOLD_PITCH);
+    }
+    return mask;
+}
+#endif
+
 void Binary_UpdateInsFrame(float roll_deg,float pitch_deg,const float gyro_dps[3],uint8_t nav_status,
                            uint8_t sequence,uint32_t sample_tick)
 {
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    float rates[2]={0.0f,0.0f};
+    const uint8_t rate_mask=roll_project_ins_rates(roll_deg,pitch_deg,gyro_dps,rates);
+#endif
     const uint32_t mask=__get_PRIMASK();
     __disable_irq();
     roll_input.angle[TT_ROLL_HOLD_ROLL]=roll_deg;
@@ -144,6 +209,10 @@ void Binary_UpdateInsFrame(float roll_deg,float pitch_deg,const float gyro_dps[3
         memcpy(roll_input.gyro_dps,gyro_dps,sizeof(roll_input.gyro_dps));
         roll_input.sequence=sequence;
     }
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    memcpy(roll_input.attitude_rate_dps,rates,sizeof(rates));
+    roll_input.attitude_rate_mask=rate_mask;
+#endif
     __DMB();
     __set_PRIMASK(mask);
 }
@@ -1721,6 +1790,12 @@ static void roll_hold_request(const TT_Event *event)
     hold->gyro_valid=0u;
 #endif
     hold->attitude_turns=turns;
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    hold->rate_valid=0u;
+#if TT_ROLL_HOLD_GYRO_SIGN_CHECK
+    hold->rate_mismatch=0u;
+#endif
+#endif
 #if TT_ROLL_HOLD_SINGLE_RAMP
     hold->command=speed.enabled?speed.target_ramp:0.0f;
 #else
@@ -1735,7 +1810,10 @@ static void roll_hold_request(const TT_Event *event)
     axis_state[axis].motion_mode=TT_ROLL_HOLD_MODE;
     axis_state[axis].velocity_mode=1u;
     axis_state[axis].last_error=0u;
-#if TT_ROLL_HOLD_SINGLE_RAMP
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    /* The next control tick will select the first usable gyro sample. */
+    VelCtrl_SetStabilizationTargetAxis((uint8_t)axis,hold->command,0.0f,0.0f,1u);
+#elif TT_ROLL_HOLD_SINGLE_RAMP
     VelCtrl_SetShapedTargetAxis((uint8_t)axis,hold->command);
 #else
     VelCtrl_SetTargetAxis((uint8_t)axis,0.0f);
@@ -1785,6 +1863,23 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
     }
     const float rate_limit=0.1f*(float)hold->rate_limit_tenths;
     const float kp=0.1f*(float)hold->kp_tenths;
+#if TT_ROLL_HOLD_RATE_PREVIEW && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    /* Use the inner loop's filtered rate from the previous control tick. */
+    if(axis==0u&&hold->attitude==TT_ROLL_HOLD_ROLL&&hold->rate_valid&&
+       now-hold->rate_tick<ROLL_RATE_FEEDBACK_FRESH_MS&&
+       (roll_input.attitude_rate_mask&(1u<<hold->attitude))&&
+       fabsf(roll_input.angle[TT_ROLL_HOLD_PITCH])<=ROLL_RATE_FEEDBACK_FULL_DEG){
+        const float correction_rate=roll_axis_sign(hold->direction)*hold->rate_feedback;
+        const float distance=fabsf(correction);
+        if(correction*correction_rate<0.0f&&distance<ROLL_RATE_PREVIEW_OFF_DEG){
+            const float blend=fminf(1.0f,(ROLL_RATE_PREVIEW_OFF_DEG-distance)/
+                                (ROLL_RATE_PREVIEW_OFF_DEG-ROLL_RATE_PREVIEW_FULL_DEG));
+            /* Reduce the approach command without requesting a reversal. */
+            const float remaining=fmaxf(0.0f,distance-blend*ROLL_RATE_PREVIEW_S*fabsf(correction_rate));
+            correction=copysignf(remaining,correction);
+        }
+    }
+#endif
     float desired=kp*correction;
 #if TT_ROLL_HOLD_NEAR_LEVEL_BOOST
     /* Speed up the small-error recovery while preserving the in-band loop gain. */
@@ -1797,16 +1892,89 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
 #if TT_ROLL_HOLD_GYRO_DAMPING
     desired+=roll_gyro_damping(hold,now);
 #endif
+#if TT_ROLL_HOLD_FAST_SETTLE
+    VelCtrl_Config_t config;
+    VelCtrl_GetConfigAxis(axis,&config);
+    const float accel=fmaxf(0.0f,fminf(TT_ROLL_HOLD_ACCEL_DPS2,config.acceleration));
+#if TT_ROLL_HOLD_SPLIT_BRAKE
+    /* Higher startup acceleration must not enlarge the near-level envelope. */
+    const float brake_accel=fmaxf(0.0f,fminf(TT_ROLL_HOLD_BRAKE_DPS2,accel));
+    /* Allow the command to slow or reverse faster without raising the envelope. */
+    const float brake_slew=fmaxf(0.0f,fminf(TT_ROLL_HOLD_BRAKE_SLEW_DPS2,accel));
+#else
+    const float brake_accel=accel;
+    const float brake_slew=accel;
+#endif
+    /* Use half of the available command deceleration as braking reserve. */
+    const float brake_rate=sqrtf(brake_accel*fabsf(correction));
+    desired=fmaxf(-brake_rate,fminf(brake_rate,desired));
+#endif
     const float limited=fmaxf(-rate_limit,fminf(rate_limit,desired));
     float step_limit=ROLL_RATE_STEP_DPS;
-#if TT_ROLL_HOLD_SINGLE_RAMP
+#if TT_ROLL_HOLD_FAST_SETTLE
+    const int speeding_up=hold->command*limited>=0.0f&&fabsf(limited)>fabsf(hold->command);
+    step_limit=(speeding_up?accel:brake_slew)*.001f;
+#elif TT_ROLL_HOLD_SINGLE_RAMP
     VelCtrl_Config_t config;
     VelCtrl_GetConfigAxis(axis,&config);
     step_limit=fminf(step_limit,config.acceleration*.001f);
 #endif
     const float step=fmaxf(-step_limit,fminf(step_limit,limited-hold->command));
     hold->command+=step;
-#if TT_ROLL_HOLD_SINGLE_RAMP
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    const float cross_tilt=fabsf(roll_input.angle[hold->attitude==TT_ROLL_HOLD_ROLL?
+                                                  TT_ROLL_HOLD_PITCH:TT_ROLL_HOLD_ROLL]);
+    float weight=isfinite(cross_tilt)?
+        fmaxf(0.0f,fminf(1.0f,(ROLL_RATE_FEEDBACK_OFF_DEG-cross_tilt)/
+                              (ROLL_RATE_FEEDBACK_OFF_DEG-ROLL_RATE_FEEDBACK_FULL_DEG))):0.0f;
+    const uint8_t fresh_rate=(uint8_t)(weight>0.0f&&
+        now-roll_input.tick<ROLL_RATE_FEEDBACK_FRESH_MS&&
+        (roll_input.attitude_rate_mask&(1u<<hold->attitude))&&
+        (!hold->rate_valid||roll_input.sequence!=hold->rate_seq));
+#if TT_ROLL_HOLD_GYRO_SIGN_CHECK
+    if(weight==0.0f||!hold->rate_valid||now-hold->rate_tick>=ROLL_RATE_FEEDBACK_FRESH_MS)
+        hold->rate_mismatch=0u;
+#endif
+    if(weight==0.0f){
+        hold->rate_valid=0u;
+    }else if(fresh_rate){
+        const float attitude_rate=roll_input.attitude_rate_dps[hold->attitude];
+        hold->rate_feedback=hold->rate_valid?hold->rate_feedback+
+            ROLL_RATE_FEEDBACK_ALPHA*(attitude_rate-hold->rate_feedback):attitude_rate;
+        hold->rate_tick=roll_input.tick;
+        hold->rate_seq=roll_input.sequence;
+        hold->rate_valid=1u;
+    }
+
+    if(!hold->rate_valid)weight=0.0f;
+    const uint32_t rate_age=hold->rate_valid?now-hold->rate_tick:0u;
+    if(rate_age>=ROLL_TIMEOUT_MS){
+        stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
+        roll_hold_exit(axis,TT_ROLL_HOLD_INS_LOST);
+        return;
+    }
+    /* Tolerate serial jitter at a fixed I rate. A stale gyro can hold P/D, but not add I. */
+    const uint8_t hold_integrator=(uint8_t)(weight>0.0f&&rate_age>=ROLL_RATE_FEEDBACK_FRESH_MS);
+    /* Axis motion along a positive command reduces the signed attitude error. */
+    const float inertial=-roll_axis_sign(hold->direction)*hold->rate_feedback;
+#if TT_ROLL_HOLD_GYRO_SIGN_CHECK
+    /* Brief gaps keep the candidate, but only a fresh conflicting sample confirms it. */
+    if(fresh_rate){
+        if(inertial*speed.vel_dps<0.0f&&
+           fabsf(inertial)>ROLL_RATE_MISMATCH_DPS&&fabsf(speed.vel_dps)>ROLL_RATE_MISMATCH_DPS){
+            if(!hold->rate_mismatch){
+                hold->mismatch_since=hold->rate_tick;
+                hold->rate_mismatch=1u;
+            }else if(hold->rate_tick-hold->mismatch_since>=ROLL_RATE_MISMATCH_MS){
+                stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
+                roll_hold_exit(axis,TT_ROLL_HOLD_LIMITS_OR_PROTECTION);
+                return;
+            }
+        }else hold->rate_mismatch=0u;
+    }
+#endif
+    VelCtrl_SetStabilizationTargetAxis(axis,hold->command,inertial,weight,hold_integrator);
+#elif TT_ROLL_HOLD_SINGLE_RAMP
     VelCtrl_SetShapedTargetAxis(axis,hold->command);
 #else
     VelCtrl_SetTargetAxis(axis,hold->command);

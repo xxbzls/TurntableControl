@@ -63,6 +63,12 @@
 #ifndef VEL_CTRL_CH0_PID_CORE
 #define VEL_CTRL_CH0_PID_CORE 0u
 #endif
+#ifndef VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+#define VEL_CTRL_STABILIZATION_GYRO_FEEDBACK 0u /* Stabilization rate loop closes on the INS gyro. */
+#endif
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK && VEL_CTRL_CH0_STABILIZATION_PD_AVERAGE
+#error stabilization_gyro_feedback_replaces_the_PD_average_candidate
+#endif
 #if VEL_CTRL_CH0_STABILIZATION_PD_AVERAGE && (VEL_CTRL_CH0_AVERAGE_ENABLE || VEL_CTRL_CH0_PID_CORE)
 #error CH0_stabilization_PD_average_requires_separate_legacy_PI_and_feedback_paths
 #endif
@@ -158,6 +164,10 @@ void VelCtrl_SetBiasRecoveryAxis(uint8_t axis, int8_t direction);
 int VelCtrl_SetTargetAxis(uint8_t axis, float dps);
 /* Use a rate already limited by the stabilization controller. */
 int VelCtrl_SetShapedTargetAxis(uint8_t axis, float dps);
+/* ISR-only shaped target. Weight blends encoder (0) and inertial rate (1).
+ * When holding an old INS sample, hold_integrator preserves the integral bias. */
+int VelCtrl_SetStabilizationTargetAxis(uint8_t axis, float dps, float inertial_dps, float weight,
+                                      uint8_t hold_integrator);
 void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps);
 int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2);
 void VelCtrl_ResetIntegratorAxis(uint8_t axis);

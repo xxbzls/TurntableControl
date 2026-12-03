@@ -178,7 +178,8 @@ private slots:
     }
 
     void stabilizedRateUsesSelectedRamp(){
-        constexpr bool single=TT_ROLL_HOLD_SINGLE_RAMP!=0;
+        constexpr bool single=TT_ROLL_HOLD_SINGLE_RAMP||VEL_CTRL_STABILIZATION_GYRO_FEEDBACK;
+        constexpr float firstAxisStep=TT_ROLL_HOLD_FAST_SETTLE?.010001f:.002001f;
         for(uint8_t axis:{uint8_t(0),uint8_t(2)}){
             QCOMPARE(VelCtrl_SetShapeAxis(axis,1),0);
             QCOMPARE(VelCtrl_SetJerkAxis(axis,10.f),0);
@@ -210,7 +211,7 @@ private slots:
             const auto previous0=axisStatus(0),previous2=axisStatus(2);
             attitudeCycle(.5f,-.4f);
             const auto current0=axisStatus(0),current2=axisStatus(2);
-            QVERIFY(qAbs(current0.target_set-previous0.target_set)<=.002001f);
+            QVERIFY(qAbs(current0.target_set-previous0.target_set)<=firstAxisStep);
             QVERIFY(qAbs(current2.target_set-previous2.target_set)<=(single?.000501f:.002001f));
             if(single){
                 QCOMPARE(current0.target_ramp,current0.target_set);
@@ -369,8 +370,281 @@ private slots:
 #endif
     }
 
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    void stabilizedGyroProjectsBodyRatesOntoBothEulerAxes(){
+        constexpr float radiansPerDegree=.0174532925199433f;
+        constexpr float roll=6.f,pitch=8.f,yawRate=30.f,kp=.2f;
+        const auto bodyRates=[=](float rollRate,float pitchRate){
+            const float rollRad=roll*radiansPerDegree,pitchRad=pitch*radiansPerDegree;
+            return std::array<float,3>{
+                rollRate-yawRate*std::sin(pitchRad),
+                pitchRate*std::cos(rollRad)+yawRate*std::sin(rollRad)*std::cos(pitchRad),
+                -pitchRate*std::sin(rollRad)+yawRate*std::cos(rollRad)*std::cos(pitchRad)
+            };
+        };
+        for(uint8_t axis:{uint8_t(0),uint8_t(2)})
+            QCOMPARE(VelCtrl_SetPidAxis(axis,kp,0.f,0.f),0);
+        uint8_t sequence=0;
+        const auto attitudeCycle=[&](const std::array<float,3> &gyro){
+            Binary_UpdateInsFrame(roll,pitch,gyro.data(),4,++sequence,appTick+1);
+            axesFunctionCycle();
+        };
+        const auto checkRate=[&](uint8_t axis,float targetFrameRate){
+            VelCtrl_Diagnostics_t trace{};
+            VelCtrl_GetDiagnosticsAxis(axis,&trace);
+            QVERIFY(std::abs(trace.p_term-kp*(trace.command_used-targetFrameRate))<1.e-4f);
+        };
+        const auto pureYaw=bodyRates(0.f,0.f);
+        for(int n=0;n<110;++n)attitudeCycle(pureYaw);
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll));
+        attitudeCycle(pureYaw);
+        receiveControl(tt::buildRollHold(1,1,2,tt::RollHoldPitch));
+        for(int n=0;n<24;++n)attitudeCycle(pureYaw);
+        QVERIFY(axisStatus(0).enabled&&axisStatus(2).enabled);
+        checkRate(0,0.f);
+        checkRate(2,0.f);
+
+        const auto combinedRates=bodyRates(1.25f,-.75f);
+        for(int n=0;n<24;++n)attitudeCycle(combinedRates);
+        checkRate(0,-1.25f); // Direction 2 maps positive roll into negative axis rate.
+        checkRate(2,-.75f);  // Direction 1 retains the pitch rate sign.
+    }
+
+    void stabilizedGyroCoastsOnLastRateButFreezesStaleIntegral(){
+        QCOMPARE(VelCtrl_SetPidAxis(0,.2f,2.f,0.f),0);
+        const std::array<float,3> gyro{1.5f,0.f,0.f};
+        uint8_t sequence=0;
+        const auto publish=[&]{
+            Binary_UpdateInsFrame(0.f,0.f,gyro.data(),4,++sequence,appTick+1);
+            axesFunctionCycle();
+        };
+        const auto diagnostic=[]{
+            VelCtrl_Diagnostics_t trace{};
+            VelCtrl_GetDiagnosticsAxis(0,&trace);
+            return trace;
+        };
+        for(int n=0;n<110;++n)publish();
+        receiveControl(tt::buildRollHold(1,1,0,tt::RollHoldRoll));
+        for(int n=0;n<8;++n)publish();
+        QVERIFY(axisStatus(0).enabled);
+        const auto fresh=diagnostic();
+        QVERIFY(std::abs(fresh.p_term+.3f)<1.e-6f);
+        for(int age=1;age<=8;++age){
+            axesFunctionCycle();
+            QVERIFY(axisStatus(0).enabled);
+            const auto trace=diagnostic();
+            QCOMPARE(trace.p_term,fresh.p_term);
+            QVERIFY(std::abs(trace.i_candidate-(fresh.i_candidate-std::min(age,3)*.003f))<1.e-6f);
+        }
+        const float pausedIntegral=diagnostic().i_candidate;
+        publish();
+        const auto resumed=diagnostic();
+        QVERIFY(std::abs(resumed.i_candidate-pausedIntegral+.003f)<1.e-6f);
+        for(int age=1;age<20;++age){
+            axesFunctionCycle();
+            QVERIFY(axisStatus(0).enabled);
+            const auto trace=diagnostic();
+            QCOMPARE(trace.p_term,resumed.p_term);
+            QVERIFY(std::abs(trace.i_candidate-(resumed.i_candidate-std::min(age,3)*.003f))<1.e-6f);
+        }
+        axesFunctionCycle();
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+        QCOMPARE(axisStatus(0).out_v,0.f);
+    }
+
+    void stabilizedEncoderKeepsIntegratingWithoutFreshGyro(){
+        constexpr float kp=.2f,ki=2.f;
+        QCOMPARE(VelCtrl_SetPidAxis(0,kp,ki,0.f),0);
+        const std::array<float,3> gyro{1.5f,0.f,0.f};
+        uint8_t sequence=0;
+        const auto attitudeCycle=[&]{
+            // Roll uses the encoder when cross tilt exceeds the gyro envelope.
+            Binary_UpdateInsFrame(.05f,25.f,gyro.data(),4,++sequence,appTick+1);
+            axesFunctionCycle();
+        };
+        for(int n=0;n<110;++n)attitudeCycle();
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll));
+        for(int n=0;n<40;++n)attitudeCycle();
+        QVERIFY(axisStatus(0).enabled);
+        VelCtrl_Diagnostics_t trace{};
+        VelCtrl_GetDiagnosticsAxis(0,&trace);
+        QVERIFY(trace.command_used>0.f);
+        for(int age=1;age<20;++age){
+            const float previousIntegral=trace.i_candidate;
+            axesFunctionCycle();
+            QVERIFY(axisStatus(0).enabled);
+            VelCtrl_GetDiagnosticsAxis(0,&trace);
+            QCOMPARE(trace.p_term,kp*trace.command_used);
+            QVERIFY(std::abs(trace.i_candidate-previousIntegral-ki*trace.command_used*.001f)<1.e-6f);
+        }
+    }
+
+#if TT_ROLL_HOLD_RATE_PREVIEW
+    void stabilizedRatePreviewUsesFreshClosingRoll_data(){
+        QTest::addColumn<float>("sign");
+        QTest::newRow("positive-roll")<<1.f;
+        QTest::newRow("negative-roll")<<-1.f;
+    }
+
+    void stabilizedRatePreviewUsesFreshClosingRoll(){
+        QFETCH(float,sign);
+        constexpr float angle=.01f,gain=25.f,tolerance=1.e-5f;
+        const float tilt=sign*angle;
+        const float rollRad=tilt*.0174532925199433f;
+        uint8_t sequence=0;
+        const auto attitudeCycle=[&](float rollRate,float pitchRate){
+            const std::array<float,3> gyro{rollRate,
+                pitchRate*std::cos(rollRad),-pitchRate*std::sin(rollRad)};
+            Binary_UpdateInsFrame(tilt,tilt,gyro.data(),4,++sequence,appTick+1);
+            axesFunctionCycle();
+        };
+        const auto normalizedTarget=[=](uint8_t axis){return sign*axisStatus(axis).target_ramp;};
+        for(int n=0;n<110;++n)attitudeCycle(0.f,0.f);
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll,10,250));
+        attitudeCycle(0.f,0.f);
+        receiveControl(tt::buildRollHold(1,2,2,tt::RollHoldPitch,10,250));
+        for(int n=0;n<100;++n)attitudeCycle(0.f,0.f);
+        QVERIFY(axisStatus(0).enabled&&axisStatus(2).enabled);
+        QVERIFY(std::abs(normalizedTarget(0)-gain*angle)<tolerance);
+        QVERIFY(std::abs(normalizedTarget(2)-gain*angle)<tolerance);
+
+        for(int n=0;n<70;++n)attitudeCycle(-sign*.5f,-sign*.5f);
+        QVERIFY(std::abs(normalizedTarget(0)-gain*(angle-.012f*.5f))<tolerance);
+        QVERIFY(std::abs(normalizedTarget(2)-gain*angle)<tolerance);
+        for(int n=0;n<70;++n){
+            attitudeCycle(-sign,-sign);
+            QVERIFY(normalizedTarget(0)>=0.f);
+        }
+        QCOMPARE(normalizedTarget(0),0.f);
+        QVERIFY(std::abs(normalizedTarget(2)-gain*angle)<tolerance);
+
+        // The host publishes with age zero; the fourth repeat reaches the cutoff.
+        for(int n=0;n<3;++n){
+            axesFunctionCycle();
+            QCOMPARE(normalizedTarget(0),0.f);
+        }
+        axesFunctionCycle();
+        QVERIFY(axisStatus(0).enabled);
+        QVERIFY(normalizedTarget(0)>0.f);
+
+        for(int n=0;n<70;++n)attitudeCycle(sign,sign);
+        QVERIFY(std::abs(normalizedTarget(0)-gain*angle)<tolerance);
+        QVERIFY(std::abs(normalizedTarget(2)-gain*angle)<tolerance);
+    }
+#endif
+
+#if TT_ROLL_HOLD_GYRO_SIGN_CHECK
+    void stabilizedGyroCommissioningWaitsForFreshConflict(){
+#else
+    void stabilizedGyroDoesNotTripOnOppositeRelativeRate(){
+#endif
+        QCOMPARE(VelCtrl_SetPidAxis(0,.2f,0.f,0.f),0);
+        const std::array<float,3> gyro{1.5f,0.f,0.f};
+        uint8_t sequence=0;
+        const auto attitudeCycle=[&](bool publish=true){
+            if(publish)Binary_UpdateInsFrame(0.f,0.f,gyro.data(),4,++sequence,appTick+1);
+            axesFunctionCycle();
+        };
+        setAxisAngle(0,90.);
+        for(int n=0;n<110;++n)attitudeCycle();
+        receiveControl(tt::buildRollHold(1,1,0,tt::RollHoldRoll));
+        for(int n=0;n<8;++n)attitudeCycle();
+        QVERIFY(axisStatus(0).enabled);
+#if TT_ROLL_HOLD_GYRO_SIGN_CHECK
+        int firstConflict=-1;
+        for(int n=1;n<=100;++n){
+            // Fresh samples arrive every 3 ms except for one 9 ms gap.
+            const bool publish=n%3==0&&(n<30||n>35);
+            if(n==35)firstConflict=-1;
+            if(publish&&firstConflict<0&&axisStatus(0).vel_dps<-1.f)firstConflict=n;
+            setAxisAngle(0,90.-n*.002);
+            attitudeCycle(publish);
+            if(publish&&firstConflict>=0&&n-firstConflict>=50){
+                QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+                return;
+            }
+            QVERIFY(axisStatus(0).enabled);
+        }
+        QFAIL("Commissioning never tripped on a confirmed 50 ms sign mismatch");
+#else
+        for(int n=1;n<=80;++n){
+            setAxisAngle(0,90.-n*.002); // -2 deg/s relative to the simulated base.
+            attitudeCycle();
+        }
+        QVERIFY(axisStatus(0).enabled);
+        QVERIFY(axisStatus(0).vel_dps<-1.f);
+        VelCtrl_Diagnostics_t trace{};
+        VelCtrl_GetDiagnosticsAxis(0,&trace);
+        QVERIFY(std::abs(trace.p_term+.3f)<1.e-6f);
+#endif
+    }
+#endif
+
+#if TT_ROLL_HOLD_FAST_SETTLE
+    void stabilizedFastRateStaysWithinBrakingEnvelope_data(){
+        QTest::addColumn<float>("acceleration");
+        QTest::addColumn<float>("splitBrake");
+        QTest::addColumn<int>("gainTenths");
+        QTest::newRow("original-10")<<10.f<<10.f<<500;
+        QTest::newRow("fast-rise-20-kp25")<<20.f<<10.f<<250;
+        QTest::newRow("fast-rise-20-kp50")<<20.f<<10.f<<500;
+        QTest::newRow("smaller-axis-limit")<<5.f<<5.f<<500;
+    }
+
+    void stabilizedFastRateStaysWithinBrakingEnvelope(){
+        QFETCH(float,acceleration);
+        QFETCH(float,splitBrake);
+        QFETCH(int,gainTenths);
+        constexpr float angle=.04f,tolerance=1.e-6f;
+        const float brake=TT_ROLL_HOLD_SPLIT_BRAKE?splitBrake:acceleration;
+        const float rateLimit=std::sqrt(brake*angle);
+        const float brakeSlew=TT_ROLL_HOLD_SPLIT_BRAKE?
+            qMin(TT_ROLL_HOLD_BRAKE_SLEW_DPS2,acceleration):acceleration;
+        const float riseStep=acceleration*.001f,brakeStep=brakeSlew*.001f;
+        QCOMPARE(VelCtrl_SetAccelerationAxis(0,acceleration),0);
+        const auto attitudeCycle=[&](float roll){
+            Binary_UpdateAttitudeInput(roll,0.f,4,appTick+1);
+            axesFunctionCycle();
+        };
+        for(int n=0;n<110;++n)attitudeCycle(angle);
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll,10,gainTenths));
+        for(int n=0;n<120;++n){
+            const float before=axisStatus(0).target_ramp;
+            attitudeCycle(angle);
+            const float after=axisStatus(0).target_ramp;
+            if(after!=0.f)
+                QVERIFY(std::abs(after-before-qMin(riseStep,rateLimit-before))<tolerance);
+        }
+        QVERIFY(axisStatus(0).enabled);
+        QVERIFY(std::abs(axisStatus(0).target_ramp-rateLimit)<tolerance);
+
+        for(int n=0;n<220;++n){
+            const float before=axisStatus(0).target_ramp;
+            attitudeCycle(-angle);
+            const float decrease=before-axisStatus(0).target_ramp;
+            if(before>=brakeStep)
+                QVERIFY(std::abs(decrease-brakeStep)<tolerance);
+            else if(before>0.f)
+                QVERIFY(decrease>0.f&&decrease<=brakeStep+tolerance);
+            else
+                QVERIFY(std::abs(decrease-qMin(riseStep,before+rateLimit))<tolerance);
+        }
+        QVERIFY(std::abs(axisStatus(0).target_ramp+rateLimit)<tolerance);
+
+        for(int n=0;n<120;++n){
+            const float before=axisStatus(0).target_ramp;
+            attitudeCycle(0.f);
+            QVERIFY(std::abs(axisStatus(0).target_ramp-before-qMin(brakeStep,-before))<tolerance);
+        }
+        QCOMPARE(axisStatus(0).target_ramp,0.f);
+        QVERIFY(axisStatus(0).enabled);
+    }
+#endif
+
     void stabilizedRecoveryBoostKeepsInBandGain(){
 #if TT_ROLL_HOLD_NEAR_LEVEL_BOOST
+        const float maxStep=TT_ROLL_HOLD_FAST_SETTLE?
+            qMin(TT_ROLL_HOLD_ACCEL_DPS2,VEL_CTRL_DEF_ACC_DPS2)*.001f+.000001f:.002001f;
         const auto attitudeCycle=[&](float roll,float pitch){
             Binary_UpdateAttitudeInput(roll,pitch,4,appTick+1);
             axesFunctionCycle();
@@ -385,8 +659,8 @@ private slots:
             const auto before0=axisStatus(0),before2=axisStatus(2);
             attitudeCycle(.07f,-.07f);
             const auto after0=axisStatus(0),after2=axisStatus(2);
-            QVERIFY(qAbs(after0.target_ramp-before0.target_ramp)<=.002001f);
-            QVERIFY(qAbs(after2.target_ramp-before2.target_ramp)<=.002001f);
+            QVERIFY(qAbs(after0.target_ramp-before0.target_ramp)<=maxStep);
+            QVERIFY(qAbs(after2.target_ramp-before2.target_ramp)<=maxStep);
             QCOMPARE(after0.target_ramp,after0.target_set);
             QCOMPARE(after2.target_ramp,after2.target_set);
         }

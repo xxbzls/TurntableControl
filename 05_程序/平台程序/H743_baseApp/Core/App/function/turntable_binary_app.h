@@ -10,6 +10,27 @@
 #ifndef TT_ROLL_HOLD_NEAR_LEVEL_BOOST
 #define TT_ROLL_HOLD_NEAR_LEVEL_BOOST 0
 #endif
+#ifndef TT_ROLL_HOLD_FAST_SETTLE
+#define TT_ROLL_HOLD_FAST_SETTLE 0 /* Braking-limited attitude law with a settable acceleration. */
+#endif
+#ifndef TT_ROLL_HOLD_ACCEL_DPS2
+#define TT_ROLL_HOLD_ACCEL_DPS2 50.0f /* Upper bound; the axis acceleration setting still applies. */
+#endif
+#ifndef TT_ROLL_HOLD_SPLIT_BRAKE
+#define TT_ROLL_HOLD_SPLIT_BRAKE 0
+#endif
+#ifndef TT_ROLL_HOLD_BRAKE_DPS2
+#define TT_ROLL_HOLD_BRAKE_DPS2 10.0f /* Brake envelope coefficient. */
+#endif
+#ifndef TT_ROLL_HOLD_BRAKE_SLEW_DPS2
+#define TT_ROLL_HOLD_BRAKE_SLEW_DPS2 TT_ROLL_HOLD_BRAKE_DPS2
+#endif
+#ifndef TT_ROLL_HOLD_RATE_PREVIEW
+#define TT_ROLL_HOLD_RATE_PREVIEW 0
+#endif
+#ifndef TT_ROLL_HOLD_GYRO_SIGN_CHECK
+#define TT_ROLL_HOLD_GYRO_SIGN_CHECK 0 /* Stationary-base commissioning only: base motion trips it. */
+#endif
 void Binary_Init(void);
 /* Foreground publication of one new checksum-valid INS sample. */
 void Binary_UpdateRollInput(float roll_deg,uint8_t nav_status,uint32_t sample_tick);

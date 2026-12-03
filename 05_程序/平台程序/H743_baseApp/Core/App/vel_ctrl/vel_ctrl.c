@@ -33,6 +33,9 @@ typedef struct {
     double ramp_velocity,ramp_acceleration;
     uint8_t shape;
     uint8_t shaped_target; /* Rate command has already been limited by the caller. */
+    float inertial_rate;   /* Gyro rate in the command frame, written with a shaped target. */
+    float inertial_weight; /* 0 = encoder feedback, 1 = gyro feedback. */
+    uint8_t inertial_active;
     uint8_t fast_target; /* Diagnostic marker only; no control-state change. */
     uint8_t terminal_brake_command;
     VelCtrl_Diagnostics_t diag;
@@ -611,7 +614,11 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
     if (s->enabled != 0u) {
         /* 速度模式目标斜坡：每ms变化量=设置的加速度(°/s²)×0.001s。 */
         const float previous_command=s->target_ramp;
-        const float measured_velocity=vel_orient(s,s->vel_filt);
+        const uint8_t inertial_feedback=(uint8_t)(VEL_CTRL_STABILIZATION_GYRO_FEEDBACK&&
+            s->shaped_target&&s->inertial_weight>0.0f);
+        const float encoder_velocity=vel_orient(s,s->vel_filt);
+        const float measured_velocity=inertial_feedback?encoder_velocity+
+            s->inertial_weight*(s->inertial_rate-encoder_velocity):encoder_velocity;
         if(s->shaped_target){
             s->target_ramp=s->target_set;
             s->ramp_velocity=s->target_ramp;
@@ -660,6 +667,12 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             const float derivative_hz = synchronized && sample_span > 1u ?
                                         1000.0f / (float)sample_span : 1000.0f;
             float err = s->target_ramp - measured_velocity;
+            if (s->inertial_active != inertial_feedback) {
+                /* Changing the feedback source must not differentiate the step. */
+                vel_reset_derivative(s);
+                s->err_last = err;
+                s->inertial_active = inertial_feedback;
+            }
 #if VEL_CTRL_CH0_STABILIZATION_PD_AVERAGE
             /* The INS outer loop supplies shaped targets. Only its P and D
              * use the longer window; I still uses the original measurement. */
@@ -703,7 +716,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             float sat;
             uint8_t reset_feedback=0u;
 #if VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE || VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE
-            if (axis == 0u ? VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE : VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE) {
+            /* Encoder displacement must not overwrite an integral closed on the gyro. */
+            if (inertial_feedback) TT_IntegralFeedbackReset(&s->integral_feedback);
+            else if (axis == 0u ? VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE : VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE) {
                 /* Do not reconcile a prediction made under a different Ki.
                  * Observe online Ki changes here, with ISR-owned prediction state. */
                 if(s->ki!=s->integral_feedback_ki) {
@@ -880,6 +895,7 @@ static int vel_set_rate_target(uint8_t axis,float dps,uint8_t shaped)
     if (!isfinite(dps)) return -1;
 
     s->shaped_target = shaped;
+    s->inertial_weight = 0.0f;
     s->fast_target = 0u;
     s->integrator_hold = 0u; /* Explicit rate command must not inherit position I hold. */
     s->integral_deadband = 0.0f;
@@ -901,6 +917,18 @@ int VelCtrl_SetTargetAxis(uint8_t axis,float dps)
 int VelCtrl_SetShapedTargetAxis(uint8_t axis,float dps)
 {
     return vel_set_rate_target(axis,dps,1u);
+}
+
+int VelCtrl_SetStabilizationTargetAxis(uint8_t axis,float dps,float inertial_dps,float weight,
+                                      uint8_t hold_integrator)
+{
+    if (vel_set_rate_target(axis,dps,1u) != 0) return -1;
+    VelCtrl_State_t * const s = vel_state(axis);
+    s->integrator_hold = hold_integrator != 0u;
+    if (!isfinite(inertial_dps) || !(weight > 0.0f)) return 0;
+    s->inertial_rate = inertial_dps;
+    s->inertial_weight = weight < 1.0f ? weight : 1.0f;
+    return 0;
 }
 
 void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)
