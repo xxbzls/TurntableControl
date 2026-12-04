@@ -160,9 +160,9 @@ typedef struct {
 } enc_default_cfg_t;
 
 static const enc_default_cfg_t enc_default_cfg[FPGA_IO_ENC_CH_COUNT] = {
-    { FPGA_ENC_PROTOCOL_BISSC, FPGA_IO_CH0_BISS_POSITION_BITS, 24u, 50000u, 2000u }, /* CH0 方位 */
-    { FPGA_ENC_PROTOCOL_BISSC, 18u, 24u, 50000u, 2000u }, /* CH1 中框 */
-    { FPGA_ENC_PROTOCOL_BISSC, 18u, 24u, 50000u, 2000u }, /* CH2 横滚 */
+    { FPGA_ENC_PROTOCOL_BISSC, FPGA_IO_BISS_POSITION_BITS, 24u, 50000u, 2000u }, /* CH0 方位 */
+    { FPGA_ENC_PROTOCOL_BISSC, FPGA_IO_BISS_POSITION_BITS, 24u, 50000u, 2000u }, /* CH1 中框 */
+    { FPGA_ENC_PROTOCOL_BISSC, FPGA_IO_BISS_POSITION_BITS, 24u, 50000u, 2000u }, /* CH2 横滚 */
 };
 
 /*=============================================================================

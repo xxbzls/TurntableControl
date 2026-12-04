@@ -680,8 +680,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     const int ch2_scurve_cascade = axis == 2u && POS_CTRL_CH2_SCURVE_CASCADE_ENABLE;
     const int terminal_cascade = (axis == 0u || ch2_scurve_cascade) &&
                                  !PosCtrl_DirectAxis(axis) && !pos_micro_enabled(axis);
-    const double arrival_window = axis == 0u ? POS_CTRL_CH0_SETTLE_TOL : POS_CTRL_CH2_SETTLE_TOL;
-    const double terminal_window = axis == 0u ? POS_CTRL_CH0_SETTLE_TOL : POS_CTRL_CH2_TERMINAL_WINDOW;
+    const double terminal_window = axis == 0u ? POS_CTRL_CH0_TERMINAL_WINDOW : POS_CTRL_CH2_TERMINAL_WINDOW;
     const double precise_error = pos_encoder_error(target, e->position);
     VelCtrl_Status_t vc;
     float avel;
@@ -1043,7 +1042,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
 
     /* Preserve encoder count precision at the arrival boundary. */
     const double arrival_error = precise_error;
-    if (s->phase_idx >= s->phase_count && fabs(arrival_error) <= arrival_window &&
+    if (s->phase_idx >= s->phase_count && fabs(arrival_error) <= POS_CTRL_ARRIVAL_TOL_DEG &&
         avel <= POS_CTRL_MICRO_V_ENTER) {
         if (s->still_cnt < POS_CTRL_SETTLE_MS) s->still_cnt++;
     } else {

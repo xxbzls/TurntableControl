@@ -538,13 +538,15 @@ void FirmwareTests::inertialCaptureKeepsFrameIdentity(){
 void FirmwareTests::holdCaptureWaitsForArrival_data(){
     QTest::addColumn<quint32>("triggerPosition");
     QTest::addColumn<bool>("arrivedAtTrigger");
-    QTest::newRow("positive-angle")<<quint32(16)<<true;
-    QTest::newRow("negative-angle-wrap")<<quint32(POS_CTRL_ENC_MODULO-16)<<true;
-    QTest::newRow("dropout-within-threshold")<<quint32(15)<<false;
+    constexpr quint32 nativeCount=POS_CTRL_ENC_MODULO>>FPGA_IO_BISS_POSITION_BITS;
+    QTest::newRow("positive-angle")<<quint32(2*nativeCount)<<true;
+    QTest::newRow("negative-angle-wrap")<<quint32(POS_CTRL_ENC_MODULO-2*nativeCount)<<true;
+    QTest::newRow("dropout-within-threshold")<<nativeCount<<false;
 }
 void FirmwareTests::holdCaptureWaitsForArrival(){
     QFETCH(quint32,triggerPosition);
     QFETCH(bool,arrivedAtTrigger);
+    constexpr quint32 nativeCount=POS_CTRL_ENC_MODULO>>FPGA_IO_BISS_POSITION_BITS;
     auto advance=[](int count){
         while(count-- > 0){
             ++tick;
@@ -570,7 +572,7 @@ void FirmwareTests::holdCaptureWaitsForArrival(){
     position0.active=1;
     position0.profile_busy=1;
     position0.in_position=1;
-    encoders[0].position=16;
+    encoders[0].position=2*nativeCount;
     advance(10050);
     QCOMPARE(actual().captureState,quint8(1));
 
@@ -581,8 +583,8 @@ void FirmwareTests::holdCaptureWaitsForArrival(){
     position0.in_position=1;
     advance(9999);
     QCOMPARE(actual().captureState,quint8(1));
-    // With a 25-bit encoder 15 counts is below 0.6 arcsec and 16 above.
-    encoders[0].position=15;
+    // A one-code residual is still inside the position arrival window.
+    encoders[0].position=nativeCount;
     deliverAxes(tt::buildParameterQuery(1));
     advance(100);
     QCOMPARE(actual().captureState,quint8(1));

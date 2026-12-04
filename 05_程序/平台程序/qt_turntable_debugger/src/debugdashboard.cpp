@@ -127,7 +127,7 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
     m_statisticsNote=new QLabel;m_statisticsNote->setObjectName("dashboardStatisticsNote");m_statisticsNote->setWordWrap(true);statisticsInfo->addWidget(m_statisticsNote,3,Qt::AlignTop);
     m_positionDropouts=new QLabel;
     m_positionDropouts->setObjectName("dashboardPositionDropouts");
-    m_positionDropouts->setToolTip(QStringLiteral("当前轴在同一目标连续到位满 10 秒后开始计数。之后 D0 每次从已到位变为未到位计一次。重新规划、退出位置闭环或重连后重新统计。"));
+    m_positionDropouts->setToolTip(QStringLiteral("依据主板 D0 到位标志。当前轴在同一目标连续到位满 10 秒后开始计数，每次从已到位变为未到位计一次。重新规划、退出位置闭环或重连后重新统计。"));
     m_positionDropouts->setWordWrap(true);
     statisticsInfo->addWidget(m_positionDropouts,2,Qt::AlignTop);
     statLayout->addLayout(statisticsInfo);

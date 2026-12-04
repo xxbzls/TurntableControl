@@ -2,6 +2,7 @@
 #define __POS_CTRL_H__
 
 #include <stdint.h>
+#include "../fpga_io/fpga_io.h"
 #include "pos_direct.h"
 #include "pos_terminal.h"
 
@@ -9,7 +10,7 @@
  * 位置闭环：运动规划 -> 位置跟踪修正 -> 速度PID -> 对应轴DAC。
  * CH0默认七段恒jerk S曲线参考；CH2由POS_CTRL_CH2_SCURVE_CASCADE_ENABLE选择。
  * 对象：CH0方位轴/CH2横滚轴，各自独立规划、jerk、微步和到位统计。
- * 两轴均为25位编码器，单圈[0,360)最短路径；1ms更新规划位置/规划速度。
+ * 两轴采样配置为18位BiSS-C，控制使用25位单圈坐标；1ms更新规划位置/规划速度。
  * 无Axis后缀接口固定操作CH2。
  * 速度指令 = 规划速度 + Kp×规划位置误差 - Kd×(实际速度-规划速度)。
  * Ki预留；Kd只阻尼相对规划速度的偏差，不再抵消正常匀速运动。
@@ -23,7 +24,7 @@
  * 两轴的末端积分由POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE选择：
  * 规划结束、误差在原0.01度恢复区、给定<=0.1度/秒时，同向增强I的给定采用死区，
  * 宽度为位置Kp乘本轴末端控制窗口的一半；完整位置P及I的实际速度反馈保持有效。
- * 反向纠偏及测速积分仍有效。两轴到位均按±1角秒、持续50ms判定。
+ * 反向纠偏及测速积分仍有效。两轴到位均按±1个编码器原始计数、持续50ms判定。
  * 微小末端指令已反向而I仍保留行程方向时，提前沿用原0.02V/s有界退回；
  * 不等到误差退出内带并判定停滞后才开始，不增加速率，不翻转积分符号。
  * 候选关闭时保留旧HOLD冻结方式及HOLD_WARMUP_MS对照开关。
@@ -44,7 +45,7 @@
 #ifndef POS_CTRL_CH2_SCURVE_CASCADE_ENABLE
 #define POS_CTRL_CH2_SCURVE_CASCADE_ENABLE 0u /* 1: S-curve and cascaded position holding. */
 #endif
-#define POS_CTRL_ENC_BITS          25u        /* CH0/CH2 EnDat 25位 */
+#define POS_CTRL_ENC_BITS          25u        /* CH0/CH2 单圈控制坐标位数 */
 #define POS_CTRL_ENC_MODULO        (1u << POS_CTRL_ENC_BITS)
 #define POS_CTRL_W_LIMIT           2000.0f    /* PVMAX参数的硬上限（°/s） */
 #define POS_CTRL_DEF_VMAX          10.0f      /* 默认位置运行速度上限（°/s） */
@@ -79,10 +80,10 @@
 #define POS_CTRL_MICRO_DEADBAND    0.0001f    /* 微步输出零电压死区（°）。
                                               * 受DAC量化(1LSB≈153uV)与1ms脉冲
                                               * 节拍限制，实际落点≈0.0002° */
-#ifndef POS_CTRL_CH0_SETTLE_TOL
-#define POS_CTRL_CH0_SETTLE_TOL    (1.0f / 3600.0f) /* 用户确认：CH0到位窗口1角秒 */
+#define POS_CTRL_ARRIVAL_TOL_DEG   (360.0 / (1u << FPGA_IO_BISS_POSITION_BITS))
+#ifndef POS_CTRL_CH0_TERMINAL_WINDOW
+#define POS_CTRL_CH0_TERMINAL_WINDOW (1.0f / 3600.0f) /* CH0末端制动与积分控制窗口（°） */
 #endif
-#define POS_CTRL_CH2_SETTLE_TOL    (1.0f / 3600.0f) /* CH2到位窗口1角秒 */
 #define POS_CTRL_CH2_TERMINAL_WINDOW 0.0001f  /* CH2末端制动与积分控制窗口（°） */
 #define POS_CTRL_SETTLE_MS         50u        /* 到位需持续（ms） */
 #ifndef POS_CTRL_CH0_BRAKE_ENVELOPE
@@ -96,7 +97,7 @@
 #endif
 /* Setting shared by both cascaded axes in the main Keil target. Legacy core only;
  * overrides whole-I freezing with an I-setpoint dead zone after reference end.
- * Width is half the axis arrival window mapped through position Kp.
+ * Width is half the axis terminal control window mapped through position Kp.
  * Arrival tolerance, full position P, velocity feedback and I state are kept. */
 #ifndef POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE
 #define POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE 0u
@@ -115,8 +116,8 @@
 #if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 65535u
 #error POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS exceeds uint16_t
 #endif
-#define POS_CTRL_CH0_HOLD_ENTER     (0.5 * POS_CTRL_CH0_SETTLE_TOL)
-#define POS_CTRL_CH0_HOLD_EXIT      (0.75 * POS_CTRL_CH0_SETTLE_TOL)
+#define POS_CTRL_CH0_HOLD_ENTER     (0.5 * POS_CTRL_CH0_TERMINAL_WINDOW)
+#define POS_CTRL_CH0_HOLD_EXIT      (0.75 * POS_CTRL_CH0_TERMINAL_WINDOW)
 #define POS_CTRL_CH0_HOLD_MS        50u
 #define POS_CTRL_CH0_HOLD_V_ENTER   0.05f
 #ifndef POS_CTRL_CH0_HOLD_WARMUP_MS
@@ -126,7 +127,7 @@
 #define POS_CTRL_CH0_BIAS_RECOVERY_ENABLE 1u
 #endif
 #define POS_CTRL_CH0_RECOVERY_MS 50u
-#define POS_CTRL_CH0_RECOVERY_ENTER (0.5 * POS_CTRL_CH0_SETTLE_TOL)
+#define POS_CTRL_CH0_RECOVERY_ENTER (0.5 * POS_CTRL_CH0_TERMINAL_WINDOW)
 #define POS_CTRL_CH0_RECOVERY_MAX_ERROR 0.01
 #define POS_CTRL_CH0_RECOVERY_PROGRESS (720.0 / POS_CTRL_ENC_MODULO)
 #define POS_CTRL_TARGET_LIMIT      360.0f     /* 目标限幅（°） */
@@ -135,7 +136,7 @@
 typedef struct {
     uint8_t active;                 /* 位置模式且使能 */
     uint8_t zone;                   /* 0串级 1微步 2积分保持 3位置直驱候选配置 */
-    uint8_t in_position;            /* 两轴到位标志：位置残差在±1角秒内，持续50ms */
+    uint8_t in_position;            /* 规划结束、低速且残差在一个原始计数内持续50ms */
     float   target;                 /* 位置目标（°，=用户PSEL设定，恒定） */
     float   err;                    /* 当前误差（°，最短路径） */
     float   out_v;                  /* 当前输出电压（V） */

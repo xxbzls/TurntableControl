@@ -19,6 +19,7 @@
 
 #define COMMAND_QUEUE_SIZE 8u
 #define STOP_SPEED_DPS 0.1f
+#define STOP_MODE_CHANGE_ERROR_DEG (1.0f / 3600.0f) /* Existing moving-mode handover guard. */
 #define COMMAND_ZERO_DPS 0.0001f
 #define STEADY_TIME_MS 50u
 #define ANGLE_LIMIT_REJECTED 19u
@@ -95,7 +96,6 @@
 #define PROTECTION_STATUS_MS 1000u
 #define DIGITAL_STATUS_MIN_INTERVAL_MS 100u
 #define CAPTURE_HOLD_QUALIFY_MS 10000u
-#define CAPTURE_HOLD_ERROR_DEG (0.6 / 3600.0)
 #define STORAGE_SECTION_BIT(section) (1u<<((section)-1u))
 typedef struct {
     uint8_t motion_mode,velocity_mode,last_error;
@@ -549,7 +549,7 @@ static int capture_hold_trigger(uint32_t now,const PosCtrl_Status_t *pos,uint32_
         const double angle=raw_position*(360.0/POS_CTRL_ENC_MODULO);
         double error=fabs((double)pos->target-angle);
         if(error>180.0)error=360.0-error;
-        return !arrived||error>CAPTURE_HOLD_ERROR_DEG;
+        return !arrived||error>POS_CTRL_ARRIVAL_TOL_DEG;
     }
     if(!arrived)capture.hold_tracking=0;
     else if(!capture.hold_tracking){
@@ -675,10 +675,10 @@ static void reject_all(uint8_t reason){reject_axis(0,reason);reject_axis(2,reaso
 static float norm360(float x){x=fmodf(x,360.0f);return x<0?x+360.0f:x;}
 static int moving_command(uint8_t op){return op==0x61||op==0x63||op==0x69;}
 static int safe_command(uint8_t op){return op==0x62||op==0x65;}
-static int axis_stopped(unsigned a,const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc,uint8_t velocity_mode){
+static int axis_stopped(const VelCtrl_Status_t *vc,const PosCtrl_Status_t *pc,uint8_t velocity_mode){
     if(fabsf(vc->vel_dps)>STOP_SPEED_DPS||fabsf(vc->target_ramp)>COMMAND_ZERO_DPS)return 0;
     if(velocity_mode&&fabsf(vc->target_set)>COMMAND_ZERO_DPS)return 0;
-    if(!velocity_mode&&pc->active&&(pc->profile_busy||fabsf(pc->err)>(a==0u?POS_CTRL_CH0_SETTLE_TOL:POS_CTRL_CH2_SETTLE_TOL)))return 0;
+    if(!velocity_mode&&pc->active&&(pc->profile_busy||fabsf(pc->err)>STOP_MODE_CHANGE_ERROR_DEG))return 0;
     return 1;
 }
 uint8_t Binary_VelocityMode(uint8_t a){return controlled(a)?axis_state[a].velocity_mode:1u;}
@@ -1661,7 +1661,7 @@ static uint8_t validate_command(unsigned a,const TT_AxisCommand *c,const VelCtrl
      * A physically quiet, finished position profile may select ZERO velocity even
      * with a residual position error. Nonzero speed still requires settled position.
      * This changes no enable line and does not bypass the busy-profile rejection. */
-    if(axis_state[a].velocity_mode!=(op==0x69?1u:0u)&&!axis_stopped(a,vc,pc,axis_state[a].velocity_mode)){
+    if(axis_state[a].velocity_mode!=(op==0x69?1u:0u)&&!axis_stopped(vc,pc,axis_state[a].velocity_mode)){
         /* A cascaded axis keeps a small correction command while holding. Permit an
          * explicit zero-rate handover only when both actual and commanded speed
          * are within the existing stopped-speed bound. */
@@ -1848,7 +1848,7 @@ static void roll_hold_request(const TT_Event *event)
     const uint8_t velocity_mode=axis_state[axis].velocity_mode;
     if(storage_busy||(speed.enabled&&speed.watchdog)||!isfinite(speed.vel_dps)||
        !protection_sample_usable((uint8_t)axis,FPGA_IO_ENC_Data((uint8_t)axis))||
-       !FPGA_IO_DirectionsMatchedAxis((uint8_t)axis)||!axis_stopped(axis,&speed,&position,velocity_mode)){
+       !FPGA_IO_DirectionsMatchedAxis((uint8_t)axis)||!axis_stopped(&speed,&position,velocity_mode)){
         hold->reason=TT_ROLL_HOLD_CH2_NOT_READY;
         return;
     }

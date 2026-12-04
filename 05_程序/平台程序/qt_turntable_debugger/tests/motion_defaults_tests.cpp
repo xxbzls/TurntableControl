@@ -853,49 +853,54 @@ private slots:
         }
     }
 
-    void ch0OneArcsecondArrival_data(){
-        QTest::addColumn<float>("target");QTest::addColumn<double>("offset");
-        for(float target:{0.f,200.f,359.f})for(double offset:{-.00029,-.00027,.00027,.00029})
-            QTest::newRow(qPrintable(QString("target%1-offset%2").arg(target).arg(offset,0,'f',5)))<<target<<offset;
+    void positionArrivalUsesNativeEncoderCode_data(){
+        QTest::addColumn<int>("axis");
+        QTest::addColumn<float>("target");
+        QTest::addColumn<int>("offsetCounts");
+        QTest::addColumn<bool>("arrived");
+        for(int axis:{0,2}){
+            QTest::newRow(qPrintable(QString("ch%1-one-above-zero").arg(axis)))<<axis<<0.f<<1<<true;
+            QTest::newRow(qPrintable(QString("ch%1-one-below-zero").arg(axis)))<<axis<<0.f<<-1<<true;
+            QTest::newRow(qPrintable(QString("ch%1-two-above-zero").arg(axis)))<<axis<<0.f<<2<<false;
+            QTest::newRow(qPrintable(QString("ch%1-two-below-zero").arg(axis)))<<axis<<0.f<<-2<<false;
+            QTest::newRow(qPrintable(QString("ch%1-between-codes").arg(axis)))<<axis<<200.f<<0<<true;
+            QTest::newRow(qPrintable(QString("ch%1-outside-between-codes").arg(axis)))<<axis<<200.f<<1<<false;
+            QTest::newRow(qPrintable(QString("ch%1-wrap-above-target").arg(axis)))<<axis<<359.9995f<<0<<true;
+        }
     }
-    void ch0OneArcsecondArrival(){
-        QFETCH(float,target);QFETCH(double,offset);setAxisAngle(0,target);PosCtrl_SetTargetPosAxis(0,target);VelCtrl_EnableAxis(0,1);tickAxis(0);tickAxis(0);
-        for(int i=0;i<100;++i){tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
-        setAxisAngle(0,double(target)-offset);
-        for(int i=0;i<200;++i){tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
-        const double measured=axisEncoder(0).position*360./33554432.;const double error=std::remainder(double(target)-measured,360.);
-        QCOMPARE(axisPositionStatus(0).in_position,uint8_t(std::abs(error)<=1./3600.));
-        QCOMPARE(axisPositionStatus(0).profile_busy,uint8_t(0));QCOMPARE(axisPositionStatus(0).zone,uint8_t(0));
+    void positionArrivalUsesNativeEncoderCode(){
+        QFETCH(int,axis);QFETCH(float,target);QFETCH(int,offsetCounts);QFETCH(bool,arrived);
+        const uint8_t channel=uint8_t(axis);
+        constexpr double nativeStep=360.0/(1u<<FPGA_IO_BISS_POSITION_BITS);
+        const double nearest=std::llround(double(target)/nativeStep)*nativeStep;
+        setAxisAngle(channel,nearest);
+        PosCtrl_SetTargetPosAxis(channel,target);
+        VelCtrl_EnableAxis(channel,1);
+        tickAxis(channel);tickAxis(channel);
+        for(int i=0;i<200;++i){tickAxis(channel);PosCtrl_1msIsrAxis(channel,1);}
+        setAxisAngle(channel,nearest+offsetCounts*nativeStep);
+        for(int i=0;i<200;++i){tickAxis(channel);PosCtrl_1msIsrAxis(channel,1);}
+        const auto pos=axisPositionStatus(channel);
+        QCOMPARE(pos.target,target);
+        QCOMPARE(pos.in_position,uint8_t(arrived));
+        QCOMPARE(pos.profile_busy,uint8_t(0));
     }
     void bothAxesUseFiftyMillisecondArrivalTimer(){
-        setAxisAngle(0,200);setAngle(200);PosCtrl_SetTargetPosAxis(0,200);PosCtrl_SetTargetPos(200);
+        constexpr double nativeStep=360.0/(1u<<FPGA_IO_BISS_POSITION_BITS);
+        setAxisAngle(0,180);setAngle(180);PosCtrl_SetTargetPosAxis(0,180);PosCtrl_SetTargetPos(180);
         tickBoth();
         VelCtrl_EnableAxis(0,1);VelCtrl_Enable(1);tickBoth();tickBoth();
         for(int i=0;i<49;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);}
         QCOMPARE(axisPositionStatus(0).in_position,uint8_t(0));QCOMPARE(positionStatus().in_position,uint8_t(0));
         tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);
         QCOMPARE(axisPositionStatus(0).in_position,uint8_t(1));QCOMPARE(positionStatus().in_position,uint8_t(1));
-        setAxisAngle(0,199.9998);setAngle(199.9998);
+        setAxisAngle(0,180-nativeStep);setAngle(180-nativeStep);
         for(int i=0;i<200;++i){tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);}
         QCOMPARE(axisPositionStatus(0).in_position,uint8_t(1));QCOMPARE(positionStatus().in_position,uint8_t(1));
-        setAngle(199.99968);
-        tickBoth();PosCtrl_1msIsrAxis(2,1);
+        setAngle(180-2*nativeStep);
+        tickBoth();PosCtrl_1msIsrAxis(0,1);PosCtrl_1msIsrAxis(2,1);
+        QCOMPARE(axisPositionStatus(0).in_position,uint8_t(1));
         QCOMPARE(positionStatus().in_position,uint8_t(0));
-    }
-    void ch2OneArcsecondArrival_data(){
-        ch0OneArcsecondArrival_data();
-    }
-    void ch2OneArcsecondArrival(){
-        QFETCH(float,target);QFETCH(double,offset);
-        setAngle(target);PosCtrl_SetTargetPos(target);
-        tick();QCOMPARE(VelCtrl_Enable(1),0);tick();tick();
-        for(int i=0;i<100;++i)positionTick();
-        setAngle(double(target)-offset);
-        for(int i=0;i<200;++i)positionTick();
-        const double measured=encoder.position*360./33554432.;
-        const double error=std::remainder(double(target)-measured,360.);
-        QCOMPARE(positionStatus().in_position,uint8_t(std::abs(error)<=1./3600.));
-        QCOMPARE(positionStatus().profile_busy,uint8_t(0));
     }
 
     void ch0PositionReferenceStartsWithLimitedJerk(){
@@ -1047,7 +1052,7 @@ private slots:
             if((POS_CTRL_MICRO_ENABLE&&POS_CTRL_CH0_MICRO_ENABLE)?p.zone==1:p.in_position!=0){
                 finished=true;
                 if(POS_CTRL_MICRO_ENABLE&&POS_CTRL_CH0_MICRO_ENABLE){QCOMPARE(v.target_ramp,0.f);QVERIFY(std::abs(p.err)<=POS_CTRL_MICRO_ENTER);}
-                else{QCOMPARE(p.zone,uint8_t(0));QVERIFY(std::abs(std::remainder(double(p.target)-axisEncoder(0).position*360./33554432.,360.))<=POS_CTRL_CH0_SETTLE_TOL);QVERIFY(std::abs(v.vel_dps)<=POS_CTRL_MICRO_V_ENTER);}
+                else{QCOMPARE(p.zone,uint8_t(0));QVERIFY(std::abs(std::remainder(double(p.target)-axisEncoder(0).position*360./33554432.,360.))<=POS_CTRL_ARRIVAL_TOL_DEG);QVERIFY(std::abs(v.vel_dps)<=POS_CTRL_MICRO_V_ENTER);}
                 qInfo("CH0 ideal model %s: time=%.3fs overshoot=%.9fdeg",QTest::currentDataTag(),(i+1)*.001,overshoot);
                 break;
             }
@@ -1616,7 +1621,7 @@ private slots:
             QVERIFY2(trace.bounded(10,10,10),"Travel and microstep handover must preserve command jerk");
         QVERIFY2(handedOver,"Ideal command-following plant must reach the terminal condition");
         QVERIFY(std::abs(positionStatus().err)<=(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE ?
-            POS_CTRL_CH2_SETTLE_TOL : POS_CTRL_MICRO_ENTER));
+             POS_CTRL_ARRIVAL_TOL_DEG : POS_CTRL_MICRO_ENTER));
     }
     void movingTargetReversalAndSpeedReductionConverge(){
         PosCtrl_SetTargetPos(30);VelCtrl_Enable(1);tick();tick();
@@ -1633,7 +1638,7 @@ private slots:
         if(!POS_CTRL_CH2_SCURVE_CASCADE_ENABLE) QVERIFY(trace.bounded(10,10,10));
         QVERIFY(handedOver);
         QVERIFY(std::abs(positionStatus().err)<=(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE ?
-            POS_CTRL_CH2_SETTLE_TOL : POS_CTRL_MICRO_ENTER));
+             POS_CTRL_ARRIVAL_TOL_DEG : POS_CTRL_MICRO_ENTER));
     }
     void binaryEnablePendingRejectsMotionWithoutReplay(){
         receiveControl(controlFrame(0x62));functionCycle();
@@ -1671,8 +1676,8 @@ private slots:
     void zeroVelocityRecoversStationaryPositionResidualWithoutRelayCycle(){
         std::array<tt::AxisCommand,3> a;setAxisAngle(0,90);a[0]={0x64,0,0};receiveControl(axesControlFrame(a));for(int i=0;i<5;++i)axesFunctionCycle();
         a[0]={0x61,90,10};receiveControl(axesControlFrame(a));for(int i=0;i<60;++i)axesFunctionCycle();
-        setAxisAngle(0,90.0009);for(int i=0;i<60;++i)axesFunctionCycle();
-        const auto pos=axisPositionStatus(0);QVERIFY(std::abs(pos.err)>POS_CTRL_CH0_SETTLE_TOL);QCOMPARE(pos.profile_busy,uint8_t(0));QVERIFY(std::abs(axisStatus(0).target_ramp)<.1f);
+        setAxisAngle(0,90.+2*POS_CTRL_ARRIVAL_TOL_DEG);for(int i=0;i<60;++i)axesFunctionCycle();
+        const auto pos=axisPositionStatus(0);QVERIFY(std::abs(pos.err)>POS_CTRL_ARRIVAL_TOL_DEG);QCOMPARE(pos.profile_busy,uint8_t(0));QVERIFY(std::abs(axisStatus(0).target_ramp)<.1f);
         QCOMPARE(enablePin0,GPIO_PIN_SET);const auto other=axisStatus(2);const auto otherDac=dacWrites[2];
         a[0]={0x69,0,10};receiveControl(axesControlFrame(a));for(int i=0;i<10;++i)axesFunctionCycle();
         QCOMPARE(Binary_VelocityMode(0),uint8_t(1));QCOMPARE(axisStatus(0).enabled,uint8_t(1));QCOMPARE(enablePin0,GPIO_PIN_SET);QCOMPARE(axisStatus(0).target_ramp,0.f);

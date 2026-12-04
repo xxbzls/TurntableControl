@@ -1857,7 +1857,7 @@ QWidget *MainWindow::buildRateTestTab(){
     m_captureMode->addItem(QStringLiteral("手动冻结"),tt::CaptureManual);
     m_captureMode->addItem(QStringLiteral("自动：斜坡结束后采 1.024 秒"),tt::CaptureRateSettled);
     m_captureMode->addItem(QStringLiteral("自动：CH0 保持异常"),tt::CaptureCh0Hold);
-    m_captureMode->setItemData(2,QStringLiteral("连续到位 10 秒后，残差超过 0.6 角秒或掉标时触发。"),Qt::ToolTipRole);
+    m_captureMode->setItemData(2,QStringLiteral("连续到位 10 秒后，残差超过主板的采样门限或主板报告掉标时冻结。"),Qt::ToolTipRole);
     m_captureMode->addItem(QStringLiteral("惯导与稳台响应（1 kHz，手动冻结）"),tt::CaptureIns);
     m_captureMode->setCurrentIndex(1);l->addWidget(m_captureMode);
     m_captureStatus=new QLabel;m_captureStatus->setObjectName("captureStatus");m_captureStatus->setWordWrap(true);l->addWidget(m_captureStatus);
