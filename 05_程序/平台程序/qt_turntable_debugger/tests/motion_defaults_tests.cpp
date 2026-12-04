@@ -639,6 +639,92 @@ private slots:
         QCOMPARE(axisStatus(0).target_ramp,0.f);
         QVERIFY(axisStatus(0).enabled);
     }
+
+#if TT_ROLL_HOLD_NEAR_LEVEL_BOOST
+    void stabilizedTuningUsesFirmwareDefaultsAndUpdatesTheActiveRamp(){
+        constexpr float roll=.4f;
+        const auto run=[&](int ticks){
+            for(int n=0;n<ticks;++n){
+                const float gyro[3]={0.f,0.f,0.f};
+                Binary_UpdateInsFrame(roll,0.f,gyro,4,uint8_t(appTick+1),appTick+1);
+                axesFunctionCycle();
+            }
+        };
+        const auto readTuning=[&]{
+            uartTx.clear();
+            receiveControl(tt::buildRollHoldTuningQuery());
+            run(8);
+            tt::Parser parser;
+            std::array<tt::RollHoldStatus,3> replies{};
+            for(const auto &packet:parser.feed(uartTx)){
+                if(packet.kind==tt::Packet::RollHold)replies[packet.rollHold.axis]=packet.rollHold;
+            }
+            return replies;
+        };
+
+        run(110);
+        auto replies=readTuning();
+        QCOMPARE(int(replies[0].protocolVersion),5);
+        QCOMPARE(int(replies[2].protocolVersion),5);
+        auto tuning=replies[0].tuning;
+        QCOMPARE(tuning.rateTenths,10);
+        QCOMPARE(tuning.kpTenths,10);
+        QCOMPARE(tuning.boostTenths,30);
+        QCOMPARE(tuning.accelTenths,100);
+        QCOMPARE(tuning.brakeTenths,100);
+        QCOMPARE(tuning.slewTenths,100);
+
+        receiveControl(tt::buildRollHoldTuningStart(2,0,tt::RollHoldRoll,tuning));
+        run(6);
+        QVERIFY(axisStatus(0).enabled);
+        QVERIFY(!axisStatus(2).enabled);
+        float previous=axisStatus(0).target_ramp;
+        run(1);
+        QVERIFY(std::abs(axisStatus(0).target_ramp-previous-.01f)<1.e-6f);
+
+        tuning.kpTenths=20;
+        tuning.accelTenths=200;
+        receiveControl(tt::buildRollHoldTuningUpdate(0,tuning));
+        run(1);  // The event commits after the current attitude-control step.
+        previous=axisStatus(0).target_ramp;
+        run(1);
+        QVERIFY(std::abs(axisStatus(0).target_ramp-previous-.02f)<1.e-6f);
+        QVERIFY(axisStatus(0).enabled);
+        replies=readTuning();
+        QCOMPARE(replies[0].tuning.accelTenths,200);
+        QCOMPARE(replies[0].tuning.kpTenths,20);
+        QCOMPARE(replies[2].tuning.accelTenths,100);
+        QCOMPARE(replies[2].tuning.kpTenths,10);
+        VelCtrl_Config_t axisConfig{};
+        VelCtrl_GetConfigAxis(0,&axisConfig);
+        QCOMPARE(axisConfig.acceleration,VEL_CTRL_DEF_ACC_DPS2);
+
+        auto invalid=tuning;
+        invalid.slewTenths=10;
+        receiveControl(tt::buildRollHoldTuningUpdate(0,invalid));
+        run(2);
+        replies=readTuning();
+        QVERIFY(replies[0].flags&tt::RollHoldTuningRejected);
+        QCOMPARE(replies[0].tuning.slewTenths,100);
+        QVERIFY(axisStatus(0).enabled);
+
+        uartTx.clear();
+        run(100);
+        tt::Parser attitudeParser;
+        bool receivedAttitude=false;
+        for(const auto &packet:attitudeParser.feed(uartTx))
+            if(packet.kind==tt::Packet::InsAttitude&&packet.insAttitude.valid)receivedAttitude=true;
+        QVERIFY(receivedAttitude);
+
+        tuning.kpTenths=40;
+        receiveControl(tt::buildRollHoldTuningUpdate(0,tuning));
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
+        run(8);
+        QVERIFY(!axisStatus(0).enabled);
+        replies=readTuning();
+        QCOMPARE(replies[0].tuning.kpTenths,20);
+    }
+#endif
 #endif
 
     void stabilizedRecoveryBoostKeepsInBandGain(){

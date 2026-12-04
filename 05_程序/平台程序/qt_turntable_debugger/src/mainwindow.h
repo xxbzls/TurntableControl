@@ -41,6 +41,7 @@ private:
     int rollHoldAxis() const;
     bool rollHoldOwnsAxis(int axis) const;
     QString rollHoldStartBlockReason(double now) const;
+    QString rollHoldTuningBlockReason(int axis,double now) const;
     QWidget *buildAngleLimitTab();
     QWidget *buildProtectionPanel();
     QWidget *buildDirectionPanel();
@@ -223,9 +224,12 @@ private:
     double m_lastDigitalIo=-1,m_lastDigitalIoPoll=-1;
     tt::RollHoldStatus m_rollHold;
     double m_lastRollHold=-1,m_lastRollHoldPoll=-1,m_rollHoldStartRequested=-1;
-    double m_lastRollHoldGainStatus=-1,m_lastRollHoldExtendedStatus=-1,m_lastRollHoldWideStatus=-1;
-    int m_nextRollHoldProbe=4;
+    double m_lastRollHoldGainStatus=-1,m_lastRollHoldExtendedStatus=-1,m_lastRollHoldWideStatus=-1,m_lastRollHoldTuningStatus=-1;
+    int m_nextRollHoldProbe=5;
+    double m_lastRollHoldTuningProbe=-1;
     int m_rollHoldRequestedAxis=-1,m_rollHoldPanelAxis=-1;
+    int m_rollHoldInputsAxis=-1;
+    bool m_rollHoldInputsV5=false;
     struct DualRollHoldAxis {
         tt::RollHoldStatus status;
         double received=-1,startRequested=-1;
@@ -234,6 +238,14 @@ private:
     std::array<DualRollHoldAxis,3> m_dualRollHold;
     std::array<double,3> m_rollHoldRateDps{{1.0,1.0,1.0}};
     std::array<double,3> m_rollHoldKpPerSecond{{1.0,1.0,1.0}};
+    struct RollHoldTuningUi {
+        tt::RollHoldTuning draft,confirmed,submitted;
+        bool initialized=false,previousRejected=false;
+        double requested=-1;
+        quint32 previousTick=0;
+        QString result;
+    };
+    std::array<RollHoldTuningUi,3> m_rollHoldTuning;
     bool m_rollHoldDual=false;
     double m_lastFeedback=-1;
     bool m_demo=false,m_haveFeedback=false,m_dirty=false;
@@ -260,10 +272,10 @@ private:
     QComboBox *m_rollHoldAxisChoice,*m_rollHoldDirection;
     QGroupBox *m_rollHoldMapping;
     std::array<QComboBox *,3> m_rollHoldAttitudeChoices{};
-    QWidget *m_rollHoldRateRow,*m_rollHoldKpRow;
+    std::array<QDoubleSpinBox *,6> m_rollHoldInputs{};
     QDoubleSpinBox *m_rollHoldRate,*m_rollHoldKp;
-    QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold;
-    QLabel *m_rollHoldStatus,*m_rollHoldHint;
+    QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold,*m_applyRollHoldTuning;
+    QLabel *m_rollHoldStatus,*m_rollHoldHint,*m_rollHoldTuningStatus;
     QWidget *m_digitalIoView;
     QTableWidget *m_digitalIoTable;
     QPushButton *m_readDigitalIo;

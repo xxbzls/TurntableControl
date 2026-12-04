@@ -16,8 +16,12 @@ extern "C" {
 #define TT_DEBUG_AXIS_SIZE 89u /* D0版本3：索引87为物理轴号，索引88校验 */
 typedef struct { uint8_t opcode; float p1,p2; } TT_AxisCommand;
 typedef struct {
+    uint16_t boost_tenths, accel_tenths, brake_tenths, slew_tenths;
+} TT_RollHoldTuning;
+typedef struct {
     uint8_t kind, axis, selector, enabled, rate, attitude, roll_hold_protocol;
     uint16_t roll_hold_rate_tenths,roll_hold_kp_tenths;
+    TT_RollHoldTuning roll_hold_tuning;
     TT_AxisCommand command[3];
     float value, pid[3];
     uint32_t storage_token,storage_revision;
@@ -160,23 +164,29 @@ typedef struct {
 void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_OvershootReport *report);
 #define TT_ROLL_HOLD_REQUEST_SIZE 12u
 #define TT_ROLL_HOLD_WIDE_REQUEST_SIZE 15u
+#define TT_ROLL_HOLD_TUNING_REQUEST_SIZE 23u
 #define TT_ROLL_HOLD_STATUS_SIZE 24u
 #define TT_ROLL_HOLD_GAIN_STATUS_SIZE 25u
 #define TT_ROLL_HOLD_EXTENDED_STATUS_SIZE 26u
 #define TT_ROLL_HOLD_WIDE_STATUS_SIZE 28u
-/* E0 byte 8 is zero on a query. For start/stop, 0 is CH2 and 1 is CH0.
+#define TT_ROLL_HOLD_TUNING_STATUS_SIZE 36u
+/* E0 byte 8 is zero on a query. For start/stop/update, 0 is CH2 and 1 is CH0.
  * Bytes 9 and 10 select the measured angle and limit in 0.1 deg/s on start.
  * E0 v2/v3 START stores the attitude in byte 9 bit 0 and Kp in 0.1 s^-1 in bits 1..7.
  * E1 v3 reports direction, Kp and rate separately in bytes 22, 23 and 24.
  * E0 v4 stores attitude at byte 9, rate/Kp as u16 LE at 10/12.
  * E1 v4 stores direction at 22, Kp/rate as u16 LE at 23/25.
- * A zero rate requests the default. Both bytes are zero on query/stop. */
-enum { TT_ROLL_HOLD_QUERY, TT_ROLL_HOLD_START, TT_ROLL_HOLD_STOP };
+ * E0 v5 adds Boost/Accel/Brake/Slew as u16 LE in tenths at 14/16/18/20.
+ * E1 v5 reports those fields at 27/29/31/33. E0 v5 UPDATE carries no attitude/direction.
+ * In v1-v4 a zero rate requests the default. E0 v5 START/UPDATE require a nonzero rate and Kp.
+ * All query settings must be zero. STOP remains an E0 v1 command. */
+enum { TT_ROLL_HOLD_QUERY, TT_ROLL_HOLD_START, TT_ROLL_HOLD_STOP, TT_ROLL_HOLD_UPDATE };
 enum { TT_ROLL_HOLD_ROLL, TT_ROLL_HOLD_PITCH };
 enum { TT_ROLL_HOLD_RATE_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_RATE_LEGACY_MAX_TENTHS = 50u,
        TT_ROLL_HOLD_RATE_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_RATE_MAX_TENTHS = 500u };
 enum { TT_ROLL_HOLD_KP_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_KP_LEGACY_MAX_TENTHS = 20u,
        TT_ROLL_HOLD_KP_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_KP_MAX_TENTHS = 500u };
+enum { TT_ROLL_HOLD_TUNING_MAX_TENTHS = 500u };
 enum { TT_ROLL_HOLD_OFF, TT_ROLL_HOLD_ACTIVE, TT_ROLL_HOLD_FAULT };
 enum {
     TT_ROLL_HOLD_NONE, TT_ROLL_HOLD_INS_NOT_READY, TT_ROLL_HOLD_CH2_NOT_READY,
@@ -192,6 +202,7 @@ enum {
     TT_ROLL_HOLD_DUAL_AXIS = 1u << 4,
     TT_ROLL_HOLD_MEASURE_PITCH = 1u << 5,
     TT_ROLL_HOLD_RATE_CONFIG = 1u << 6,
+    TT_ROLL_HOLD_TUNING_REJECTED = 1u << 7, /* E1 v5 only. */
     TT_ROLL_HOLD_MODE = 10u
 };
 typedef struct {
@@ -199,6 +210,7 @@ typedef struct {
     float roll_deg,command_dps; /* With MEASURE_PITCH, roll_deg carries measured pitch. */
     uint8_t state,reason,nav_status,flags,direction,protocol;
     uint16_t rate_limit_tenths,kp_tenths;
+    TT_RollHoldTuning tuning;
 } TT_RollHoldStatus;
 uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status);
 #define TT_INS_ATTITUDE_STATUS_SIZE 22u

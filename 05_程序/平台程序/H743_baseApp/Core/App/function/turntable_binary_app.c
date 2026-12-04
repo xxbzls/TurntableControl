@@ -85,6 +85,7 @@
 #else
 #define ROLL_HOLD_SUPPORTED 0
 #endif
+#define ROLL_HOLD_TUNING_SUPPORTED (ROLL_HOLD_SUPPORTED&&TT_ROLL_HOLD_FAST_SETTLE&&TT_ROLL_HOLD_NEAR_LEVEL_BOOST)
 #define OVERSHOOT_SETTLE_MS 1000u
 #define OVERSHOOT_LIVE_REPORT_MS 500u
 #define OVERSHOOT_IDLE_REPORT_MS 1000u
@@ -110,7 +111,7 @@ static volatile uint8_t digital_status_pending;
 static uint32_t last_digital_status_tick;
 static uint8_t digital_status_frame[TT_DIGITAL_STATUS_SIZE];
 static uint8_t roll_status_mask,roll_report_protocol;
-static uint8_t roll_status_frame[TT_ROLL_HOLD_WIDE_STATUS_SIZE];
+static uint8_t roll_status_frame[TT_ROLL_HOLD_TUNING_STATUS_SIZE];
 static uint8_t ins_attitude_frame[TT_INS_ATTITUDE_STATUS_SIZE];
 static uint32_t last_ins_attitude_tick;
 static struct {
@@ -128,6 +129,8 @@ typedef struct {
     int32_t attitude_turns;
     uint8_t attitude,state,reason,direction,arming;
     uint16_t rate_limit_tenths,kp_tenths;
+    TT_RollHoldTuning tuning;
+    uint8_t tuning_rejected;
 #if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
     float rate_feedback;
     uint32_t rate_tick;
@@ -159,6 +162,62 @@ static int roll_hold_owns_axis(unsigned axis)
 {
     return roll_holds[axis].arming||roll_holds[axis].state==TT_ROLL_HOLD_ACTIVE;
 }
+
+#if TT_ROLL_HOLD_FAST_SETTLE
+typedef struct { float accel,brake,slew; } RollHoldRamp;
+
+static RollHoldRamp roll_hold_ramp(uint8_t axis)
+{
+#if ROLL_HOLD_TUNING_SUPPORTED
+    const TT_RollHoldTuning *const tuning=&roll_holds[axis].tuning;
+    if(tuning->accel_tenths){
+        const RollHoldRamp ramp={0.1f*(float)tuning->accel_tenths,
+                                 0.1f*(float)tuning->brake_tenths,
+                                 0.1f*(float)tuning->slew_tenths};
+        return ramp;
+    }
+#endif
+    VelCtrl_Config_t config;
+    VelCtrl_GetConfigAxis(axis,&config);
+    const float accel=fmaxf(0.0f,fminf(TT_ROLL_HOLD_ACCEL_DPS2,config.acceleration));
+#if TT_ROLL_HOLD_SPLIT_BRAKE
+    const RollHoldRamp ramp={accel,fmaxf(0.0f,fminf(TT_ROLL_HOLD_BRAKE_DPS2,accel)),
+                                   fmaxf(0.0f,fminf(TT_ROLL_HOLD_BRAKE_SLEW_DPS2,accel))};
+#else
+    const RollHoldRamp ramp={accel,accel,accel};
+#endif
+    return ramp;
+}
+#endif
+
+#if ROLL_HOLD_TUNING_SUPPORTED
+static TT_RollHoldTuning roll_hold_tuning_readback(uint8_t axis)
+{
+    const RollHoldRamp ramp=roll_hold_ramp(axis);
+    const TT_RollHoldTuning tuning={roll_holds[axis].tuning.boost_tenths,
+        (uint16_t)(ramp.accel*10.0f+0.5f),(uint16_t)(ramp.brake*10.0f+0.5f),
+        (uint16_t)(ramp.slew*10.0f+0.5f)};
+    return tuning;
+}
+
+static int roll_hold_prepare_tuning(uint8_t axis,const TT_RollHoldTuning *requested,TT_RollHoldTuning *result)
+{
+    const TT_RollHoldTuning current=roll_hold_tuning_readback(axis);
+    if(requested->accel_tenths==current.accel_tenths&&requested->brake_tenths==current.brake_tenths&&
+       requested->slew_tenths==current.slew_tenths){
+        /* Preserve the existing axis-config dependency and full precision when only gains change. */
+        *result=roll_holds[axis].tuning;
+        result->boost_tenths=requested->boost_tenths;
+        return 1;
+    }
+    const float maximum=TT_ROLL_HOLD_ACCEL_DPS2*10.0f;
+    if(!requested->accel_tenths||!requested->brake_tenths||!requested->slew_tenths||
+       requested->accel_tenths>maximum||requested->brake_tenths>maximum||requested->slew_tenths>maximum||
+       requested->brake_tenths>2u*requested->slew_tenths)return 0;
+    *result=*requested;
+    return 1;
+}
+#endif
 
 #if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
 /* Convert body rates to attitude rates assuming right-handed ZYX yaw/pitch/roll.
@@ -722,6 +781,9 @@ void Binary_Init(void){
     for(a=0u;a<=2u;a+=2u){
         roll_holds[a].rate_limit_tenths=TT_ROLL_HOLD_RATE_DEFAULT_TENTHS;
         roll_holds[a].kp_tenths=TT_ROLL_HOLD_KP_DEFAULT_TENTHS;
+#if TT_ROLL_HOLD_NEAR_LEVEL_BOOST
+        roll_holds[a].tuning.boost_tenths=(uint16_t)(ROLL_LEVEL_BOOST_GAIN*10.0f+0.5f);
+#endif
     }
     if(TT_ROLL_HOLD_SELECTABLE)roll_holds[2].attitude=TT_ROLL_HOLD_PITCH;
     roll_stop_mask=roll_status_mask=0u;
@@ -739,7 +801,8 @@ void Binary_Init(void){
 static void cancel_queued_axis(unsigned a,int cancel_parameters){
     uint8_t i;for(i=queue_read;i!=queue_write;i=(uint8_t)((i+1u)%COMMAND_QUEUE_SIZE)){
         if(queue[i].kind==0)queue[i].command[a].opcode=0;
-        else if(queue[i].kind==0xe0u&&queue[i].axis==a+1u&&queue[i].selector==TT_ROLL_HOLD_START){
+        else if(queue[i].kind==0xe0u&&queue[i].axis==a+1u&&
+                (queue[i].selector==TT_ROLL_HOLD_START||queue[i].selector==TT_ROLL_HOLD_UPDATE)){
             memset(&queue[i],0,sizeof(queue[i]));
         }
         else if(cancel_parameters&&queue[i].axis==a+1u&&
@@ -1718,14 +1781,17 @@ static float roll_gyro_damping(RollHold *hold, uint32_t now)
 
 static void roll_hold_request(const TT_Event *event)
 {
+    const int tuning_protocol=event->roll_hold_protocol==5u;
     if(event->selector==TT_ROLL_HOLD_QUERY){
-        roll_report_protocol=ROLL_HOLD_SUPPORTED?event->roll_hold_protocol:1u;
+        roll_report_protocol=ROLL_HOLD_SUPPORTED?
+            (tuning_protocol&&!ROLL_HOLD_TUNING_SUPPORTED?4u:event->roll_hold_protocol):1u;
         roll_status_mask|=roll_axis_mask();
         if(!ROLL_HOLD_SUPPORTED)roll_holds[TT_ROLL_HOLD_AXIS].reason=TT_ROLL_HOLD_UNSUPPORTED;
         return;
     }
     const unsigned axis=event->axis-1u;
-    if(event->selector!=TT_ROLL_HOLD_START||!roll_axis_allowed(axis)){
+    if(!roll_axis_allowed(axis)||(tuning_protocol&&!ROLL_HOLD_TUNING_SUPPORTED)||
+       (event->selector!=TT_ROLL_HOLD_START&&event->selector!=TT_ROLL_HOLD_UPDATE)){
         roll_status_mask|=roll_axis_mask();
         return;
     }
@@ -1734,6 +1800,24 @@ static void roll_hold_request(const TT_Event *event)
     if(ROLL_HOLD_SUPPORTED&&event->roll_hold_protocol>roll_report_protocol)
         roll_report_protocol=event->roll_hold_protocol;
     roll_status_mask|=(uint8_t)(1u<<axis);
+#if ROLL_HOLD_TUNING_SUPPORTED
+    TT_RollHoldTuning tuning;
+    if(tuning_protocol){
+        if((event->selector==TT_ROLL_HOLD_START&&roll_hold_owns_axis(axis))||
+           !roll_hold_prepare_tuning((uint8_t)axis,&event->roll_hold_tuning,&tuning)){
+            hold->tuning_rejected=1u;
+            return;
+        }
+        hold->tuning_rejected=0u;
+        if(event->selector==TT_ROLL_HOLD_UPDATE){
+            /* Commit the whole set in the control ISR, without reseeding the command or inner loop. */
+            hold->tuning=tuning;
+            hold->rate_limit_tenths=event->roll_hold_rate_tenths;
+            hold->kp_tenths=event->roll_hold_kp_tenths;
+            return;
+        }
+    }
+#endif
     if(roll_hold_owns_axis(axis))return;
     if(!ROLL_HOLD_SUPPORTED||(!TT_ROLL_HOLD_SELECTABLE&&event->attitude!=TT_ROLL_HOLD_ROLL)){
         hold->reason=TT_ROLL_HOLD_UNSUPPORTED;
@@ -1804,6 +1888,9 @@ static void roll_hold_request(const TT_Event *event)
     hold->direction=event->enabled;
     hold->rate_limit_tenths=event->roll_hold_rate_tenths?event->roll_hold_rate_tenths:TT_ROLL_HOLD_RATE_DEFAULT_TENTHS;
     hold->kp_tenths=event->roll_hold_kp_tenths?event->roll_hold_kp_tenths:TT_ROLL_HOLD_KP_DEFAULT_TENTHS;
+#if ROLL_HOLD_TUNING_SUPPORTED
+    if(tuning_protocol)hold->tuning=tuning;
+#endif
     hold->arming=(uint8_t)!speed.enabled;
     hold->state=speed.enabled?TT_ROLL_HOLD_ACTIVE:TT_ROLL_HOLD_OFF;
     hold->reason=TT_ROLL_HOLD_NONE;
@@ -1885,7 +1972,8 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
     /* Speed up the small-error recovery while preserving the in-band loop gain. */
     const float error_deg=fabsf(correction);
     const float excess_deg=fmaxf(0.0f,error_deg-ROLL_LEVEL_BAND_DEG);
-    const float extra_rate=fmaxf(0.0f,ROLL_LEVEL_BOOST_GAIN-kp)*excess_deg;
+    const float boost=0.1f*(float)hold->tuning.boost_tenths;
+    const float extra_rate=fmaxf(0.0f,boost-kp)*excess_deg;
     const float available_rate=kp*fmaxf(0.0f,ROLL_LEVEL_BOOST_OFF_DEG-error_deg);
     desired+=copysignf(fminf(extra_rate,available_rate),correction);
 #endif
@@ -1893,27 +1981,16 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
     desired+=roll_gyro_damping(hold,now);
 #endif
 #if TT_ROLL_HOLD_FAST_SETTLE
-    VelCtrl_Config_t config;
-    VelCtrl_GetConfigAxis(axis,&config);
-    const float accel=fmaxf(0.0f,fminf(TT_ROLL_HOLD_ACCEL_DPS2,config.acceleration));
-#if TT_ROLL_HOLD_SPLIT_BRAKE
-    /* Higher startup acceleration must not enlarge the near-level envelope. */
-    const float brake_accel=fmaxf(0.0f,fminf(TT_ROLL_HOLD_BRAKE_DPS2,accel));
-    /* Allow the command to slow or reverse faster without raising the envelope. */
-    const float brake_slew=fmaxf(0.0f,fminf(TT_ROLL_HOLD_BRAKE_SLEW_DPS2,accel));
-#else
-    const float brake_accel=accel;
-    const float brake_slew=accel;
-#endif
+    const RollHoldRamp ramp=roll_hold_ramp(axis);
     /* Use half of the available command deceleration as braking reserve. */
-    const float brake_rate=sqrtf(brake_accel*fabsf(correction));
+    const float brake_rate=sqrtf(ramp.brake*fabsf(correction));
     desired=fmaxf(-brake_rate,fminf(brake_rate,desired));
 #endif
     const float limited=fmaxf(-rate_limit,fminf(rate_limit,desired));
     float step_limit=ROLL_RATE_STEP_DPS;
 #if TT_ROLL_HOLD_FAST_SETTLE
     const int speeding_up=hold->command*limited>=0.0f&&fabsf(limited)>fabsf(hold->command);
-    step_limit=(speeding_up?accel:brake_slew)*.001f;
+    step_limit=(speeding_up?ramp.accel:ramp.slew)*.001f;
 #elif TT_ROLL_HOLD_SINGLE_RAMP
     VelCtrl_Config_t config;
     VelCtrl_GetConfigAxis(axis,&config);
@@ -2233,7 +2310,7 @@ static void after_control(int legacy_debug){
         const unsigned axis=(roll_status_mask&1u)?0u:2u;
         const RollHold *const hold=&roll_holds[axis];
         const float angle=roll_input.angle[hold->attitude];
-        const TT_RollHoldStatus status={
+        TT_RollHoldStatus status={
             .state=hold->state,.reason=hold->reason,.tick=now,
             .roll_deg=isfinite(angle)?angle:0.0f,
             .command_dps=hold->command,.nav_status=roll_input.status,
@@ -2246,6 +2323,12 @@ static void after_control(int legacy_debug){
             .direction=hold->direction,.rate_limit_tenths=hold->rate_limit_tenths,
             .kp_tenths=hold->kp_tenths,.protocol=roll_report_protocol
         };
+#if ROLL_HOLD_TUNING_SUPPORTED
+        if(roll_report_protocol==5u){
+            status.tuning=roll_hold_tuning_readback((uint8_t)axis);
+            if(hold->tuning_rejected)status.flags|=TT_ROLL_HOLD_TUNING_REJECTED;
+        }
+#endif
         const uint8_t length=TT_EncodeRollHoldStatus(roll_status_frame,&status);
         if(Uart_try_send(UART_RS422_1,roll_status_frame,length))
             roll_status_mask&=(uint8_t)~(1u<<axis);
@@ -2340,7 +2423,7 @@ static void after_control(int legacy_debug){
     }
     if(!legacy_debug){
         send_overshoot_report(now);
-        if(roll_report_protocol==4u&&now-last_ins_attitude_tick>=INS_ATTITUDE_PERIOD_MS&&
+        if(roll_report_protocol>=4u&&now-last_ins_attitude_tick>=INS_ATTITUDE_PERIOD_MS&&
            !Uart_tx_busy(UART_RS422_1)){
             const float roll=roll_input.angle[TT_ROLL_HOLD_ROLL];
             const float pitch=roll_input.angle[TT_ROLL_HOLD_PITCH];
