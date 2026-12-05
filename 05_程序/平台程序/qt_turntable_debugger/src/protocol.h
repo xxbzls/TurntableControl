@@ -141,13 +141,16 @@ constexpr int RollHoldLegacyMaxKpTenths=20;
 constexpr int RollHoldV3MaxKpTenths=100;
 constexpr int RollHoldMaxKpTenths=500;
 constexpr int RollHoldTuningMaxTenths=500;
+constexpr int RollHoldPreviewMaxMs=20;
 enum RollHoldAttitude : quint8 { RollHoldRoll, RollHoldPitch };
 struct RollHoldTuning {
     int rateTenths=0,kpTenths=0,boostTenths=0,accelTenths=0,brakeTenths=0,slewTenths=0;
+    int previewMs=0;
     bool operator==(const RollHoldTuning &other) const {
         return rateTenths==other.rateTenths&&kpTenths==other.kpTenths&&
             boostTenths==other.boostTenths&&accelTenths==other.accelTenths&&
-            brakeTenths==other.brakeTenths&&slewTenths==other.slewTenths;
+            brakeTenths==other.brakeTenths&&slewTenths==other.slewTenths&&
+            previewMs==other.previewMs;
     }
     bool operator!=(const RollHoldTuning &other) const { return !(*this==other); }
 };
@@ -162,7 +165,7 @@ struct RollHoldStatus {
     bool extendedRange=false;
     quint8 protocolVersion=1;
     double kpPerSecond=1.0;
-    RollHoldTuning tuning; // Populated only by E1 v5.
+    RollHoldTuning tuning; // E1 v5 and later. Preview time is available since v6.
 };
 struct InsAttitudeStatus {
     quint32 tick=0;
@@ -241,7 +244,8 @@ QByteArray buildDirectPositionPid(double p,double i,double d,QString *error);
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error);
 QByteArray buildDebugSwitch(bool enabled,int rate);
 QByteArray buildParameterQuery(int axis);
-QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expectedRevision=0);
+QByteArray buildPidStorage(int axis,int operation,quint32 token,quint32 expectedRevision=0,
+                           bool extended=false);
 QByteArray buildMechanicalZero(int axis,quint16 requestId);
 QByteArray buildAngleLimit(int axis,AngleLimitOperation operation,quint16 requestId,
                            double lower=0.,double upper=0.);
@@ -254,9 +258,10 @@ QByteArray buildRollHold(int action,int direction=0,int axis=2,int attitude=Roll
                          int rateTenths=0,int kpTenths=0);
 QByteArray buildRollHoldGainQuery(bool extendedRange=false);
 QByteArray buildRollHoldWideQuery();
-QByteArray buildRollHoldTuningQuery();
-QByteArray buildRollHoldTuningUpdate(int axis,const RollHoldTuning &tuning);
-QByteArray buildRollHoldTuningStart(int direction,int axis,int attitude,const RollHoldTuning &tuning);
+QByteArray buildRollHoldTuningQuery(bool withPreview=false);
+QByteArray buildRollHoldTuningUpdate(int axis,const RollHoldTuning &tuning,bool withPreview=false);
+QByteArray buildRollHoldTuningStart(int direction,int axis,int attitude,const RollHoldTuning &tuning,
+                                  bool withPreview=false);
 QByteArray buildDigitalStatusQuery();
 enum CaptureMode { CaptureManual, CaptureRateSettled, CaptureCh0Hold, CaptureIns };
 QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=CaptureRateSettled);

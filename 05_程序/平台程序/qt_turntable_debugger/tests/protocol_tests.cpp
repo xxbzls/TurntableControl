@@ -53,10 +53,69 @@ private slots:
     void rollHoldStatusAndRecovery();
     void rollHoldTuningRequestVectors();
     void rollHoldTuningStatusAndRecovery();
+    void pidStorageRequestVectors();
+    void pidStorageStatusAndRecovery();
     void digitalStatusQueryVector();
     void digitalStatusReplyFragmentation();
     void digitalStatusReplyValidation();
 };
+
+void ProtocolTests::pidStorageRequestVectors(){
+    constexpr quint32 token=0x01020304;
+    constexpr quint32 revision=0x78563412;
+    QCOMPARE(tt::buildPidStorage(3,0,token),
+             QByteArray::fromHex("a5a5d601140003000403020100000000000000f8"));
+    QCOMPARE(tt::buildPidStorage(1,5,token,revision),
+             QByteArray::fromHex("a5a5d6011400010504030201123456780000000f"));
+    QCOMPARE(tt::buildPidStorage(3,0,token,0,true),
+             QByteArray::fromHex("a5a5d602140003000403020100000000000000f9"));
+    QCOMPARE(tt::buildPidStorage(3,6,token,revision),
+             QByteArray::fromHex("a5a5d60214000306040302011234567800000013"));
+    QVERIFY(tt::buildPidStorage(2,6,token,revision).isEmpty());
+    QVERIFY(tt::buildPidStorage(3,7,token,revision,true).isEmpty());
+}
+
+void ProtocolTests::pidStorageStatusAndRecovery(){
+    const auto legacy=QByteArray::fromHex(
+        "a5a5d60240000000040302010900000005050001010101000000003f0000c03f"
+        "0000204000006040000090400000b04008000000000000001234567800000053");
+    const auto scoped=QByteArray::fromHex(
+        "a5a5d60240000000040302010900000005050001010502000000003f0000c03f"
+        "0000204000006040000090400000b040080000000000000012345678001f1f96");
+    const auto extended=QByteArray::fromHex(
+        "a5a5d60240000200040302010900000005050001010603000000003f0000c03f"
+        "0000204000006040000090400000b040080000000000000012345678003f20bb");
+    for(int split=1;split<extended.size();++split){
+        tt::Parser parser;
+        QVERIFY(parser.feed(extended.left(split)).isEmpty());
+        const auto packets=parser.feed(extended.mid(split));
+        QCOMPARE(packets.size(),1);
+        QCOMPARE(packets[0].kind,tt::Packet::Storage);
+        const auto &status=packets[0].storage;
+        QCOMPARE(status.axis,quint8(2));
+        QCOMPARE(status.operation,quint8(6));
+        QCOMPARE(status.format,quint16(3));
+        QCOMPARE(status.token,quint32(0x01020304));
+        QCOMPARE(status.revision,quint32(0x78563412));
+        QCOMPARE(status.savedSections,quint8(0x3f));
+        QCOMPARE(status.loadedSections,quint8(0x20));
+        QCOMPARE(status.pid[5],5.5);
+    }
+    const auto invalid=[](QByteArray frame,int offset,char value){
+        frame[offset]=value;
+        frame[63]=char(tt::sum(frame,2,63));
+        return frame;
+    };
+    tt::Parser parser;
+    const auto packets=parser.feed(invalid(legacy,62,1)+invalid(scoped,61,0x20)+
+                                   invalid(scoped,21,6)+invalid(extended,62,0x40)+
+                                   invalid(extended,21,7)+legacy+scoped+extended);
+    QCOMPARE(packets.size(),3);
+    QCOMPARE(packets[0].storage.format,quint16(1));
+    QCOMPARE(packets[1].storage.format,quint16(2));
+    QCOMPARE(packets[1].storage.savedSections,quint8(0x1f));
+    QCOMPARE(packets[2].storage.format,quint16(3));
+}
 
 void ProtocolTests::digitalStatusQueryVector(){
     QCOMPARE(tt::buildDigitalStatusQuery(),QByteArray::fromHex("a5a5e2010c000000000000ef"));
@@ -161,6 +220,24 @@ void ProtocolTests::rollHoldTuningRequestVectors(){
              QByteArray::fromHex("a5a5e005170003000000c30102012d012e01c900f301e0"));
     QCOMPARE(tt::buildRollHoldTuningStart(2,0,tt::RollHoldPitch,tuning),
              QByteArray::fromHex("a5a5e005170001020101c30102012d012e01c900f301e2"));
+    QCOMPARE(tt::buildRollHoldTuningQuery(true),
+             QByteArray::fromHex("a5a5e00618000000000000000000000000000000000000fe"));
+    QCOMPARE(tt::buildRollHoldTuningUpdate(0,tuning,true),
+             QByteArray::fromHex("a5a5e006180003000100c30102012d012e01c900f30100e3"));
+    tuning.previewMs=tt::RollHoldPreviewMaxMs;
+    QCOMPARE(tt::buildRollHoldTuningUpdate(2,tuning,true),
+             QByteArray::fromHex("a5a5e006180003000000c30102012d012e01c900f30114f6"));
+    tuning.previewMs=12;
+    QCOMPARE(tt::buildRollHoldTuningStart(2,0,tt::RollHoldPitch,tuning,true),
+             QByteArray::fromHex("a5a5e006180001020101c30102012d012e01c900f3010cf0"));
+    QCOMPARE(tt::buildRollHoldTuningStart(2,0,tt::RollHoldPitch,tuning),
+             QByteArray::fromHex("a5a5e005170001020101c30102012d012e01c900f301e2"));
+    for(const int previewMs:{-1,tt::RollHoldPreviewMaxMs+1}){
+        auto invalid=tuning;
+        invalid.previewMs=previewMs;
+        QVERIFY(tt::buildRollHoldTuningUpdate(2,invalid,true).isEmpty());
+        QVERIFY(tt::buildRollHoldTuningStart(2,0,tt::RollHoldPitch,invalid,true).isEmpty());
+    }
     QVERIFY(tt::buildRollHoldTuningStart(0,0,tt::RollHoldRoll,tuning).isEmpty());
     QVERIFY(tt::buildRollHoldTuningStart(1,0,2,tuning).isEmpty());
     QVERIFY(tt::buildRollHoldTuningUpdate(1,tuning).isEmpty());
@@ -201,6 +278,21 @@ void ProtocolTests::rollHoldTuningStatusAndRecovery(){
         QCOMPARE(status.tuning.accelTenths,302);
         QCOMPARE(status.tuning.brakeTenths,201);
         QCOMPARE(status.tuning.slewTenths,499);
+        QCOMPARE(status.tuning.previewMs,0);
+    }
+    const auto preview=QByteArray::fromHex("a5a5e1062500010078563412000020c00000003e047f020201c3012d012e01c900f3010cb1");
+    for(int split=1;split<preview.size();++split){
+        tt::Parser parser;
+        QVERIFY(parser.feed(preview.left(split)).isEmpty());
+        const auto packets=parser.feed(preview.mid(split));
+        QCOMPARE(packets.size(),1);
+        QCOMPARE(packets[0].kind,tt::Packet::RollHold);
+        const auto &status=packets[0].rollHold;
+        QCOMPARE(status.protocolVersion,quint8(6));
+        QCOMPARE(status.axis,0);
+        QCOMPARE(status.tuning.rateTenths,451);
+        QCOMPARE(status.tuning.slewTenths,499);
+        QCOMPARE(status.tuning.previewMs,12);
     }
     const auto rejected=QByteArray::fromHex("a5a5e1052400010078563412000020c00000003e04fb020201c301000000000000000005");
     tt::Parser parser;
@@ -217,10 +309,28 @@ void ProtocolTests::rollHoldTuningStatusAndRecovery(){
     qToLittleEndian<quint16>(501,reinterpret_cast<uchar *>(badSlew.data()+33));
     badSlew[35]=char(tt::sum(badSlew,2,35));
     const auto wide=QByteArray::fromHex("a5a5e1041c00010078563412000020c00000003e047b02f401f4019f");
-    const auto recovered=parser.feed(badLength+badChecksum+badSlew+wide+frame);
-    QCOMPARE(recovered.size(),2);
+    const auto previewRejected=QByteArray::fromHex("a5a5e1062500010078563412000020c00000003e04fb020201c3010000000000000000141b");
+    auto badPreviewLength=preview;
+    badPreviewLength[4]=char(36);
+    auto badPreviewChecksum=preview;
+    badPreviewChecksum[35]=0;
+    auto badPreviewTime=preview;
+    badPreviewTime[35]=char(tt::RollHoldPreviewMaxMs+1);
+    badPreviewTime[36]=char(tt::sum(badPreviewTime,2,36));
+    auto disabledPreview=preview;
+    disabledPreview[35]=0;
+    disabledPreview[36]=char(tt::sum(disabledPreview,2,36));
+    const auto recovered=parser.feed(badLength+badChecksum+badSlew+badPreviewLength+badPreviewChecksum+
+                                     badPreviewTime+wide+frame+previewRejected+disabledPreview);
+    QCOMPARE(recovered.size(),4);
     QCOMPARE(recovered[0].rollHold.protocolVersion,quint8(4));
     QCOMPARE(recovered[1].rollHold.protocolVersion,quint8(5));
+    QCOMPARE(recovered[2].rollHold.protocolVersion,quint8(6));
+    QCOMPARE(recovered[2].rollHold.axis,2);
+    QVERIFY(recovered[2].rollHold.flags&tt::RollHoldTuningRejected);
+    QCOMPARE(recovered[2].rollHold.tuning.previewMs,tt::RollHoldPreviewMaxMs);
+    QCOMPARE(recovered[3].rollHold.protocolVersion,quint8(6));
+    QCOMPARE(recovered[3].rollHold.tuning.previewMs,0);
 }
 void ProtocolTests::rollHoldStatusAndRecovery(){
     const auto frame=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e04030236");

@@ -30,11 +30,14 @@
 #define VEL_CTRL_CH0_OUTPUT_CONFIRMED 1u
 #endif
 
-#define VEL_CTRL_ENC_BITS          25u        /* CH0/CH2 EnDat 25位 */
+#define VEL_CTRL_ENC_BITS          25u        /* 双轴位置信号统一使用的控制位宽 */
 #define VEL_CTRL_ENC_MODULO        (1u << VEL_CTRL_ENC_BITS)
 #define VEL_CTRL_VEL_LPF_ALPHA     0.5f       /* 测速一阶低通系数 */
 #ifndef VEL_CTRL_CH0_LPF_ALPHA
 #define VEL_CTRL_CH0_LPF_ALPHA     VEL_CTRL_VEL_LPF_ALPHA
+#endif
+#ifndef VEL_CTRL_CH2_LPF_ALPHA
+#define VEL_CTRL_CH2_LPF_ALPHA     VEL_CTRL_VEL_LPF_ALPHA
 #endif
 #ifndef VEL_CTRL_CH0_PLL_ENABLE
 #define VEL_CTRL_CH0_PLL_ENABLE     0u
@@ -75,6 +78,9 @@
 #ifndef VEL_CTRL_CH0_D_FILTER_MS
 #define VEL_CTRL_CH0_D_FILTER_MS 0u /* 0: bypass; otherwise first-order D time constant in ms. */
 #endif
+#ifndef VEL_CTRL_CH2_D_FILTER_MS
+#define VEL_CTRL_CH2_D_FILTER_MS 0u
+#endif
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u && VEL_CTRL_CH0_PID_CORE
 #error CH0_D_filter_requires_the_legacy_PID_path
 #endif
@@ -84,8 +90,14 @@
 #ifndef VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE
 #define VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE 0u
 #endif
+#ifndef VEL_CTRL_CH2_TERMINAL_RELEASE_ENABLE
+#define VEL_CTRL_CH2_TERMINAL_RELEASE_ENABLE 0u
+#endif
 #ifndef VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE
 #define VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE 0u
+#endif
+#ifndef VEL_CTRL_CH2_I_DISPLACEMENT_ENABLE
+#define VEL_CTRL_CH2_I_DISPLACEMENT_ENABLE 0u
 #endif
 /* Correct CH0 I when using its legacy IIR feedback path. */
 #define VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE \
@@ -109,7 +121,12 @@
 #define VEL_CTRL_DEF_KI            0.02f
 #define VEL_CTRL_DEF_KD            0.0f
 #define VEL_CTRL_I_LIMIT_DEF       5.0f      /* 默认积分限幅（V，≈不限制） */
-#define VEL_CTRL_CH0_BIAS_RECOVERY_VPS 0.02f /* Candidate: extra unwind only, V/s. */
+#ifndef VEL_CTRL_CH0_BIAS_RECOVERY_VPS
+#define VEL_CTRL_CH0_BIAS_RECOVERY_VPS 0.02f /* Extra unwind only, V/s. */
+#endif
+#ifndef VEL_CTRL_CH2_BIAS_RECOVERY_VPS
+#define VEL_CTRL_CH2_BIAS_RECOVERY_VPS 0.02f
+#endif
 
 typedef struct {
     uint8_t enabled;                /* 对应轴驱动器使能状态 */

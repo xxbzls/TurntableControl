@@ -22,7 +22,7 @@
 
 #define VEL_CTRL_MAX_SAMPLE_SPAN 20u
 #define VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE \
-    (VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE && POS_CTRL_CH2_SCURVE_CASCADE_ENABLE)
+    (VEL_CTRL_CH2_I_DISPLACEMENT_ENABLE && POS_CTRL_CH2_SCURVE_CASCADE_ENABLE)
 
 /* Every control and measurement state belongs to one physical axis.
  * No shared current-axis selector: main-loop calls cannot redirect an ISR. */
@@ -40,7 +40,7 @@ typedef struct {
     uint8_t terminal_brake_command;
     VelCtrl_Diagnostics_t diag;
     float i, err_last, out_v;
-#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u || VEL_CTRL_CH2_D_FILTER_MS > 0u
     float filtered_error_rate;
     uint8_t derivative_ready;
 #endif
@@ -143,7 +143,7 @@ static uint16_t vel_volt_to_code(float v)
 static void vel_reset_derivative(VelCtrl_State_t *s)
 {
     s->err_last = 0.0f;
-#if VEL_CTRL_CH0_D_FILTER_MS > 0u
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u || VEL_CTRL_CH2_D_FILTER_MS > 0u
     s->filtered_error_rate = 0.0f;
     s->derivative_ready = 0u;
 #endif
@@ -303,7 +303,7 @@ static float vel_average_window(VelCtrl_State_t *s, int32_t counts, uint16_t ms)
 
 static inline float vel_feedback_alpha(uint8_t axis)
 {
-    return axis == 0u ? VEL_CTRL_CH0_LPF_ALPHA : VEL_CTRL_VEL_LPF_ALPHA;
+    return axis == 0u ? VEL_CTRL_CH0_LPF_ALPHA : VEL_CTRL_CH2_LPF_ALPHA;
 }
 
 /* 两轴25位模差分处理过零，沿用 sample_seq 每计数1ms的时间基准。
@@ -688,10 +688,11 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
 #endif
             float p = s->kp * err;
             float d = s->kd * (err - s->err_last) * derivative_hz;
-#if VEL_CTRL_CH0_D_FILTER_MS > 0u
-            if (vel_cascaded_axis(axis)) {
+#if VEL_CTRL_CH0_D_FILTER_MS > 0u || VEL_CTRL_CH2_D_FILTER_MS > 0u
+            const uint32_t d_filter_ms = axis == 0u ? VEL_CTRL_CH0_D_FILTER_MS : VEL_CTRL_CH2_D_FILTER_MS;
+            if (d_filter_ms > 0u && vel_cascaded_axis(axis)) {
                 /* Backward-Euler low pass on the error derivative at the 1 ms control tick. */
-                const float weight = 1.0f / (1.0f + (float)VEL_CTRL_CH0_D_FILTER_MS);
+                const float weight = 1.0f / (1.0f + (float)d_filter_ms);
                 if (s->derivative_ready != 0u) {
                     const float error_rate = (err - s->err_last) * derivative_hz;
                     s->filtered_error_rate += weight * (error_rate - s->filtered_error_rate);
@@ -766,8 +767,9 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
              * Apply ONE rate only; never stack stalled/early/band recovery. */
             if (vel_cascaded_axis(axis) && !s->integrator_hold &&
                 (float)recovery_direction * s->i < 0.0f) {
-                i_new += (float)recovery_direction *
-                         VEL_CTRL_CH0_BIAS_RECOVERY_VPS * 0.001f;
+                const float recovery_vps = axis == 0u ? VEL_CTRL_CH0_BIAS_RECOVERY_VPS :
+                                                       VEL_CTRL_CH2_BIAS_RECOVERY_VPS;
+                i_new += (float)recovery_direction * recovery_vps * 0.001f;
                 if (i_new * s->i < 0.0f) {i_new = 0.0f;reset_feedback=1u;}
                 s->diag.bias_recovery = 1u;
                 s->diag.terminal_release = band_release ? 1u : 0u;
@@ -847,7 +849,8 @@ void VelCtrl_SetTerminalReleaseAxis(uint8_t axis, uint8_t request)
 {
     VelCtrl_State_t * const s = vel_state(axis);
     if (s != 0 && vel_legacy_terminal_axis(axis))
-        s->terminal_release_request = (VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE &&
+        s->terminal_release_request = ((axis == 0u ? VEL_CTRL_CH0_TERMINAL_RELEASE_ENABLE :
+                                                    VEL_CTRL_CH2_TERMINAL_RELEASE_ENABLE) &&
             s->fast_target &&
             s->integral_deadband > 0.0f && request) ? 1u : 0u;
 }

@@ -263,7 +263,7 @@ private slots:
     void stabilizedCh0WindowsPdAndKeepsIntegralFeedback(){
         constexpr int windowMs=VEL_CTRL_CH0_AVERAGE_MS;
         constexpr uint32_t mask=VEL_CTRL_ENC_MODULO-1u;
-        constexpr uint32_t nativeStep=1u<<FPGA_IO_CH0_BISS_TO_CONTROL_SHIFT;
+        constexpr uint32_t nativeStep=1u<<FPGA_IO_BISS_TO_CONTROL_SHIFT;
         constexpr float kp=.336f,ki=56.16f,kd=.0001f;
         using Trace=std::array<VelCtrl_Diagnostics_t,windowMs+2>;
         const auto collect=[&](uint8_t axis,bool shaped,Trace &trace){
@@ -724,6 +724,62 @@ private slots:
         replies=readTuning();
         QCOMPARE(replies[0].tuning.kpTenths,20);
     }
+
+#if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+    void stabilizationPreviewCanBeAdjustedOnCh2(){
+        constexpr float pitch=.025f;
+        const auto run=[&](int ticks,float pitchRate){
+            for(int n=0;n<ticks;++n){
+                const float gyro[3]={0.f,pitchRate,0.f};
+                Binary_UpdateInsFrame(0.f,pitch,gyro,4,uint8_t(appTick+1),appTick+1);
+                axesFunctionCycle();
+            }
+        };
+        const auto readTuning=[&]{
+            uartTx.clear();
+            receiveControl(tt::buildRollHoldTuningQuery(true));
+            run(8,0.f);
+            tt::Parser parser;
+            std::array<tt::RollHoldStatus,3> replies{};
+            for(const auto &packet:parser.feed(uartTx))
+                if(packet.kind==tt::Packet::RollHold)replies[packet.rollHold.axis]=packet.rollHold;
+            return replies;
+        };
+
+        run(110,-1.f);
+        auto replies=readTuning();
+        QCOMPARE(int(replies[0].protocolVersion),6);
+        QCOMPARE(int(replies[2].protocolVersion),6);
+        const int ch0InitialPreview=TT_ROLL_HOLD_RATE_PREVIEW?12:0;
+        QCOMPARE(replies[0].tuning.previewMs,ch0InitialPreview);
+        auto tuning=replies[2].tuning;
+        QCOMPARE(tuning.previewMs,0);
+        tuning.boostTenths=0;
+        receiveControl(tt::buildRollHoldTuningStart(2,2,tt::RollHoldPitch,tuning,true));
+        run(110,-1.f);
+        QVERIFY(axisStatus(2).enabled);
+        QVERIFY(std::abs(axisStatus(2).target_ramp-pitch)<1.e-5f);
+
+        tuning.previewMs=12;
+        receiveControl(tt::buildRollHoldTuningUpdate(2,tuning,true));
+        run(110,-1.f);
+        QVERIFY(std::abs(axisStatus(2).target_ramp-(pitch-.012f))<1.e-5f);
+        run(110,1.f);
+        QVERIFY(std::abs(axisStatus(2).target_ramp-pitch)<1.e-5f);
+        replies=readTuning();
+        QCOMPARE(replies[2].tuning.previewMs,12);
+        QCOMPARE(replies[0].tuning.previewMs,ch0InitialPreview);
+
+        receiveControl(tt::buildRollHoldTuningUpdate(2,tuning)); // Legacy v5 does not carry preview.
+        run(110,-1.f);
+        QVERIFY(std::abs(axisStatus(2).target_ramp-(pitch-.012f))<1.e-5f);
+        tuning.previewMs=0;
+        receiveControl(tt::buildRollHoldTuningUpdate(2,tuning,true));
+        run(110,-1.f);
+        QVERIFY(std::abs(axisStatus(2).target_ramp-pitch)<1.e-5f);
+        QCOMPARE(readTuning()[2].tuning.previewMs,0);
+    }
+#endif
 #endif
 #endif
 
@@ -829,6 +885,99 @@ private slots:
         VelCtrl_GetConfigAxis(2,&c);QCOMPARE(c.kp,.001f);QCOMPARE(c.ki,.02f); // Unsaved CH2 defaults retained.
         for(uint8_t a:{uint8_t(0),uint8_t(2)}){QCOMPARE(axisStatus(a).enabled,uint8_t(0));VelCtrl_GetConfigAxis(a,&c);QCOMPARE(c.enable_pending,uint8_t(0));}
         QCOMPARE(enablePin,GPIO_PIN_RESET);QCOMPARE(enablePin0,GPIO_PIN_RESET);
+    }
+    void stabilizationTuningFlashRestoresBothAxesWithoutEnable(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        const auto readTuning=[&]{
+            uartTx.clear();
+            receiveControl(tt::buildRollHoldTuningQuery(true));
+            for(int i=0;i<8;++i)axesFunctionCycle();
+            tt::Parser parser;
+            std::array<tt::RollHoldStatus,3> replies{};
+            for(const auto &packet:parser.feed(uartTx))
+                if(packet.kind==tt::Packet::RollHold)replies[packet.rollHold.axis]=packet.rollHold;
+            return replies;
+        };
+        const auto storage=[&](int axis,int operation,quint32 revision,bool extended=true){
+            uartTx.clear();
+            receiveControl(tt::buildPidStorage(axis+1,operation,123,revision,extended));
+            axesFunctionCycle();
+            appTick+=2;
+            Binary_PersistenceTask();
+            Binary_AfterControlAxes();
+            tt::Parser parser;
+            for(const auto &packet:parser.feed(uartTx))
+                if(packet.kind==tt::Packet::Storage&&packet.storage.token==123)return packet.storage;
+            tt::PidStorageStatus missing;
+            missing.result=255;
+            return missing;
+        };
+
+        // CH2 inherits the live speed acceleration on its first write. Saving persists the readback.
+        QCOMPARE(VelCtrl_SetAccelerationAxis(2,16.f),0);
+        const auto initial=readTuning();
+        auto ch0=initial[0].tuning;
+        auto ch2=initial[2].tuning;
+        QCOMPARE(ch2.accelTenths,160);
+        ch0.rateTenths=60;ch0.kpTenths=120;ch0.boostTenths=200;
+        ch0.accelTenths=240;ch0.brakeTenths=180;ch0.slewTenths=130;
+        ch2.rateTenths=80;ch2.kpTenths=140;ch2.boostTenths=180;ch2.previewMs=17;
+        receiveControl(tt::buildRollHoldTuningUpdate(0,ch0,true));
+        axesFunctionCycle();
+        receiveControl(tt::buildRollHoldTuningUpdate(2,ch2,true));
+        axesFunctionCycle();
+        const int section=PID_STORE_SECTION_ROLL_HOLD;
+        QCOMPARE(storage(0,section,0).result,quint8(5));
+        QCOMPARE(pid_mock_programs,0u);
+        const auto saved0=storage(0,section,1);
+        QCOMPARE(saved0.result,quint8(0));
+        QCOMPARE(saved0.format,quint16(3));
+        QCOMPARE(saved0.savedSections,quint8(0x20));
+        PIDStore_AxisSettings savedSettings{};
+        QVERIFY(PIDStore_GetAxisSettings(0,&savedSettings));
+        // Persist the effective CH0 default as shown by E1, including the trial's 12 ms.
+        QCOMPARE(int(savedSettings.roll_hold_tuning.preview_ms),ch0.previewMs);
+        QCOMPARE(storage(2,0,0).savedSections,quint8(0));
+        QCOMPARE(storage(2,section,1).result,quint8(0));
+        const auto legacy=storage(0,0,0,false);
+        QCOMPARE(legacy.format,quint16(2));
+        QCOMPARE(legacy.savedSections,quint8(0));
+
+        VelCtrl_Init();VelCtrl_InitAxis(0);PosCtrl_Init();PosCtrl_InitAxis(0);Binary_Init();
+        const auto restored=readTuning();
+        QVERIFY(restored[0].tuning==ch0);
+        QVERIFY(restored[2].tuning==ch2);
+        for(int axis:{0,2}){
+            QCOMPARE(axisStatus(uint8_t(axis)).enabled,uint8_t(0));
+            QCOMPARE(restored[axis].state,quint8(TT_ROLL_HOLD_OFF));
+            QCOMPARE(storage(axis,0,0).loadedSections,quint8(0x20));
+        }
+#else
+        QSKIP("This build has no stabilization gyro tuning.");
+#endif
+    }
+    void realPositionAndSpeedControllersKeepAxisParametersSeparate(){
+        QCOMPARE(VelCtrl_SetPidAxis(0,.35f,25.f,.00009f),0);
+        QCOMPARE(VelCtrl_SetPidAxis(2,.31f,18.f,.00017f),0);
+        QCOMPARE(VelCtrl_SetAccelerationAxis(0,20.f),0);
+        QCOMPARE(VelCtrl_SetAccelerationAxis(2,12.f),0);
+        QCOMPARE(PosCtrl_SetPidPAxis(0,5.f,0.f,80.f),0);
+        QCOMPARE(PosCtrl_SetPidPAxis(2,4.f,0.f,15.f),0);
+        QCOMPARE(PosCtrl_SetVMaxAxis(0,9.f),0);
+        QCOMPARE(PosCtrl_SetVMaxAxis(2,3.f),0);
+        QCOMPARE(PosCtrl_SetDecAxis(0,8.f),0);
+        QCOMPARE(PosCtrl_SetDecAxis(2,5.f),0);
+
+        VelCtrl_Config_t ch0{},ch2{};
+        VelCtrl_GetConfigAxis(0,&ch0);VelCtrl_GetConfigAxis(2,&ch2);
+        QCOMPARE(ch0.kp,.35f);QCOMPARE(ch0.ki,25.f);QCOMPARE(ch0.kd,.00009f);
+        QCOMPARE(ch2.kp,.31f);QCOMPARE(ch2.ki,18.f);QCOMPARE(ch2.kd,.00017f);
+        QCOMPARE(ch0.acceleration,20.f);QCOMPARE(ch2.acceleration,12.f);
+        const auto p0=axisPositionStatus(0),p2=axisPositionStatus(2);
+        QCOMPARE(p0.vmax,9.f);QCOMPARE(p2.vmax,3.f);QCOMPARE(p0.dec,8.f);QCOMPARE(p2.dec,5.f);
+        float pid[3];
+        PosCtrl_GetPidAxis(0,pid);QCOMPARE(pid[0],5.f);QCOMPARE(pid[2],80.f);
+        PosCtrl_GetPidAxis(2,pid);QCOMPARE(pid[0],4.f);QCOMPARE(pid[2],15.f);
     }
     void pidStorageRejectsPendingEnable(){
         std::array<tt::AxisCommand,3> axes;axes[0].opcode=0x64;receiveControl(axesControlFrame(axes));Binary_BeforeControlAxes();
@@ -1288,33 +1437,28 @@ private slots:
             QCOMPARE(VelCtrl_EnableAxis(axis,1),0);
         }
         tickBoth();tickBoth();
-#if VEL_CTRL_CH0_D_FILTER_MS > 0u
-        float expectedFilteredD = 0.0f;
+        float expectedD0 = 0.0f, expectedD2 = 0.0f;
         float previousCommand = 0.0f;
-#endif
+        constexpr unsigned tau2=POS_CTRL_CH2_SCURVE_CASCADE_ENABLE?VEL_CTRL_CH2_D_FILTER_MS:0u;
         for(float requested:{.1f,.2f,.2f,-.1f,0.f,.15f}){
             // A linear rate command reaches the same PID input in one cycle.
             VelCtrl_SetTargetFastAxis(0,requested);VelCtrl_SetTargetAxis(2,requested);tickBoth();
             VelCtrl_Diagnostics_t a,b;VelCtrl_GetDiagnosticsAxis(0,&a);VelCtrl_GetDiagnosticsAxis(2,&b);
             QCOMPARE(a.command_used,b.command_used);QCOMPARE(a.p_term,b.p_term);
             QCOMPARE(a.i_candidate,b.i_candidate);
-#if VEL_CTRL_CH0_D_FILTER_MS > 0u
             const float rawD = .0001f * (requested - previousCommand) * 1000.0f;
             previousCommand = requested;
-            expectedFilteredD += (rawD - expectedFilteredD) / (1.0f + VEL_CTRL_CH0_D_FILTER_MS);
-            if(POS_CTRL_CH2_SCURVE_CASCADE_ENABLE)
-                QVERIFY(std::abs(b.d_term - expectedFilteredD) < 1.e-7f);
-            else QCOMPARE(b.d_term,rawD);
-            QVERIFY(std::abs(a.d_term - expectedFilteredD) < 1.e-7f);
+            expectedD0 += (rawD - expectedD0) / (1.0f + VEL_CTRL_CH0_D_FILTER_MS);
+            expectedD2 += (rawD - expectedD2) / (1.0f + tau2);
+            QVERIFY(std::abs(a.d_term - expectedD0) < 1.e-7f);
+            QVERIFY(std::abs(b.d_term - expectedD2) < 1.e-7f);
             QCOMPARE(a.unclamped,a.p_term + a.i_candidate + a.d_term);
+            QCOMPARE(b.unclamped,b.p_term + b.i_candidate + b.d_term);
             QCOMPARE(axisStatus(0).out_v,a.unclamped);
             QCOMPARE(dacCodes[0],uint16_t((a.unclamped + 5.0f) * 6553.5f));
-#else
-            QCOMPARE(a.d_term,b.d_term);QCOMPARE(a.unclamped,b.unclamped);
-            QCOMPARE(axisStatus(0).out_v,axisStatus(2).out_v);
+            QCOMPARE(axisStatus(2).out_v,b.unclamped);
             const float ch2Voltage = FPGA_IO_CH2_REVERSE_DAC ? -b.unclamped : b.unclamped;
             QCOMPARE(dacCodes[2],uint16_t((ch2Voltage + 5.0f) * 6553.5f));
-#endif
         }
     }
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u

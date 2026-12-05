@@ -35,9 +35,7 @@ typedef struct {
     uint32_t hold_warmup_ms;
     uint8_t hold_active;
     uint8_t terminal_brake_active;
-#if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
     uint16_t terminal_release_remaining_ms;
-#endif
 #if POS_CTRL_PROJECTED_BRAKE_ACTIVE
     uint32_t terminal_encoder[POS_TERMINAL_CONFIRM_MS];
     uint8_t terminal_index, terminal_samples;
@@ -70,6 +68,46 @@ typedef struct {
 }
 static PosCtrl_State_t s_axes[2] = {
     POS_CTRL_STATE_INITIALIZER, POS_CTRL_STATE_INITIALIZER
+};
+
+typedef struct {
+    double window, recovery_max_error, recovery_progress, recovery_filter_alpha;
+    float hold_speed;
+    uint32_t hold_warmup_ms;
+    uint16_t hold_ms, recovery_ms, release_window_ms;
+    uint8_t hold_enabled, recovery_enabled, deadband_enabled;
+} PosCtrl_TerminalConfig;
+
+static const PosCtrl_TerminalConfig s_terminal[2] = {
+    {
+        .window = POS_CTRL_CH0_TERMINAL_WINDOW,
+        .recovery_max_error = POS_CTRL_CH0_RECOVERY_MAX_ERROR,
+        .recovery_progress = POS_CTRL_CH0_RECOVERY_PROGRESS,
+        .recovery_filter_alpha = POS_CTRL_CH0_RECOVERY_FILTER_ALPHA,
+        .hold_speed = POS_CTRL_CH0_HOLD_V_ENTER,
+        .hold_warmup_ms = POS_CTRL_CH0_HOLD_WARMUP_MS,
+        .hold_ms = POS_CTRL_CH0_HOLD_MS,
+        .recovery_ms = POS_CTRL_CH0_RECOVERY_MS,
+        .release_window_ms = POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS,
+        .hold_enabled = POS_CTRL_CH0_HOLD_ENABLE && !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE &&
+                        !POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE,
+        .recovery_enabled = POS_CTRL_CH0_BIAS_RECOVERY_ENABLE && !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE,
+        .deadband_enabled = POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE
+    },
+    {
+        .window = POS_CTRL_CH2_TERMINAL_WINDOW,
+        .recovery_max_error = POS_CTRL_CH2_RECOVERY_MAX_ERROR,
+        .recovery_progress = POS_CTRL_CH2_RECOVERY_PROGRESS,
+        .recovery_filter_alpha = POS_CTRL_CH2_RECOVERY_FILTER_ALPHA,
+        .hold_speed = POS_CTRL_CH2_HOLD_V_ENTER,
+        .hold_warmup_ms = POS_CTRL_CH2_HOLD_WARMUP_MS,
+        .hold_ms = POS_CTRL_CH2_HOLD_MS,
+        .recovery_ms = POS_CTRL_CH2_RECOVERY_MS,
+        .release_window_ms = POS_CTRL_CH2_TERMINAL_RELEASE_WINDOW_MS,
+        .hold_enabled = POS_CTRL_CH2_HOLD_ENABLE && !POS_CTRL_CH2_TERMINAL_I_DEADBAND_ENABLE,
+        .recovery_enabled = POS_CTRL_CH2_BIAS_RECOVERY_ENABLE,
+        .deadband_enabled = POS_CTRL_CH2_TERMINAL_I_DEADBAND_ENABLE != 0u
+    }
 };
 
 static PosCtrl_State_t *pos_state(uint8_t axis)
@@ -307,14 +345,12 @@ static void pos_plan_build_scurve(PosCtrl_State_t *s, double vmax, double acc,
     }
 }
 
-static void pos_plan_build(PosCtrl_State_t *s, float vmax, float acc, float dec, float jerk)
+static void pos_plan_build(PosCtrl_State_t *s, float vmax, float acc, float dec, float jerk,
+                           uint16_t release_window_ms)
 {
     if (s->reference_scurve) pos_plan_build_scurve(s, vmax, acc, dec, jerk);
     else pos_plan_build_legacy(s, vmax, acc, dec);
-#if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
-    s->terminal_release_remaining_ms =
-        s->phase_count ? POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS : 0u;
-#endif
+    s->terminal_release_remaining_ms = s->phase_count ? release_window_ms : 0u;
 }
 
 /* 在1ms内可跨越段边界，位置和速度连续；终点仅消除积分舍入误差。 */
@@ -440,7 +476,7 @@ static double pos_braking_distance(double v, double a, double dec, double jerk)
 
 static double pos_cascade_command(uint8_t axis, PosCtrl_State_t *s, double requested,
                                   double error, double measured_velocity,
-                                  float vmax, float acc, float dec, float jerk)
+                                  float vmax, float acc, float dec, float jerk, float hold_speed)
 {
     double a = s->cmd_acc;
     double next = pos_command_step(s->cmd_vel, &a, requested, vmax, acc, dec, jerk);
@@ -462,7 +498,7 @@ static double pos_cascade_command(uint8_t axis, PosCtrl_State_t *s, double reque
          * At low speed use command state only: 1ms encoder differentiation noise
          * must not block sub-arcsecond corrections. */
         if (direction * measured_velocity > stop_speed &&
-            direction * measured_velocity > POS_CTRL_CH0_HOLD_V_ENTER) {
+            direction * measured_velocity > hold_speed) {
             stop_speed = direction * measured_velocity;
             if (stop_acc < 0.0) stop_acc = 0.0;
         }
@@ -499,11 +535,11 @@ static double pos_terminal_motion(PosCtrl_State_t *s, const FPGA_IO_Enc_t *enc,
 }
 #endif
 
-static void pos_hold(PosCtrl_State_t *s, double error, float speed, double arrival_window)
+static void pos_hold(PosCtrl_State_t *s, double error, float speed,
+                     const PosCtrl_TerminalConfig *terminal)
 {
-#if POS_CTRL_CH0_HOLD_ENABLE && !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE && \
-    !POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE
-    if (s->phase_idx < s->phase_count || fabs(error) >= 0.75 * arrival_window ||
+    if (!terminal->hold_enabled || s->phase_idx < s->phase_count ||
+        fabs(error) >= 0.75 * terminal->window ||
         speed > POS_CTRL_MICRO_V_ENTER) {
         s->hold_active = 0u;
         s->hold_count = 0u;
@@ -512,27 +548,17 @@ static void pos_hold(PosCtrl_State_t *s, double error, float speed, double arriv
         /* Keep continuous PI while the travel bias adapts to stationary load.
          * This eligibility timer does not delay the reference or arrival flag.
          * Saturate it; small feedback-brake overrides must not restart it. */
-#if POS_CTRL_CH0_HOLD_WARMUP_MS > 0u
-        if (s->hold_warmup_ms < POS_CTRL_CH0_HOLD_WARMUP_MS) {
+        if (s->hold_warmup_ms < terminal->hold_warmup_ms) {
             ++s->hold_warmup_ms;
             s->hold_count = 0u;
             return;
         }
-#endif
-        if (fabs(error) <= 0.5 * arrival_window && speed <= POS_CTRL_CH0_HOLD_V_ENTER &&
+        if (fabs(error) <= 0.5 * terminal->window && speed <= terminal->hold_speed &&
             fabs(s->cmd_vel) <= 0.005 && fabs(s->cmd_acc) <= 0.1) {
-            if (s->hold_count < POS_CTRL_CH0_HOLD_MS) ++s->hold_count;
-            if (s->hold_count >= POS_CTRL_CH0_HOLD_MS) s->hold_active = 1u;
+            if (s->hold_count < terminal->hold_ms) ++s->hold_count;
+            if (s->hold_count >= terminal->hold_ms) s->hold_active = 1u;
         } else s->hold_count = 0u;
     }
-#else
-    (void)error;
-    (void)speed;
-    (void)arrival_window;
-    s->hold_active = 0u;
-    s->hold_count = 0u;
-    s->hold_warmup_ms = 0u;
-#endif
 }
 
 /* Terminal recovery only unwinds an opposing I bias at a bounded extra rate.
@@ -540,17 +566,20 @@ static void pos_hold(PosCtrl_State_t *s, double error, float speed, double arriv
  * encoder jitter counts cannot keep restarting the stall timer. This estimate
  * is diagnostic gating only; it never replaces the position control error. */
 static void pos_recovery(uint8_t axis, PosCtrl_State_t *s, double error,
-                         float speed, double arrival_window)
+                         float speed, const PosCtrl_TerminalConfig *terminal)
 {
     int8_t direction = 0;
-#if POS_CTRL_CH0_BIAS_RECOVERY_ENABLE && !POS_CTRL_CH0_CONTINUOUS_HOLD_ENABLE
-    s->recovery_filtered_error += 0.0625 * (error - s->recovery_filtered_error);
+    if (!terminal->recovery_enabled) {
+        VelCtrl_SetBiasRecoveryAxis(axis, 0);
+        return;
+    }
+    s->recovery_filtered_error += terminal->recovery_filter_alpha * (error - s->recovery_filtered_error);
     if (s->phase_idx < s->phase_count || s->hold_active ||
-        fabs(s->recovery_filtered_error) <= 0.5 * arrival_window ||
-        fabs(error) > POS_CTRL_CH0_RECOVERY_MAX_ERROR ||
+        fabs(s->recovery_filtered_error) <= 0.5 * terminal->window ||
+        fabs(error) > terminal->recovery_max_error ||
         speed > 0.05f || fabs(s->cmd_vel) > 0.1 || fabs(s->cmd_acc) > 0.1 ||
         PosRecovery_Progressed(s->recovery_anchor_error, s->recovery_filtered_error,
-                              POS_CTRL_CH0_RECOVERY_PROGRESS)) {
+                              terminal->recovery_progress)) {
         s->recovery_still_ms = 0u;
         s->recovery_anchor_error = s->recovery_filtered_error;
     } else {
@@ -559,12 +588,9 @@ static void pos_recovery(uint8_t axis, PosCtrl_State_t *s, double error,
          * rather than having to regain an older, better position first. */
         if (fabs(s->recovery_filtered_error) > fabs(s->recovery_anchor_error))
             s->recovery_anchor_error = s->recovery_filtered_error;
-        if (s->recovery_still_ms < POS_CTRL_CH0_RECOVERY_MS) ++s->recovery_still_ms;
-        if (s->recovery_still_ms >= POS_CTRL_CH0_RECOVERY_MS) direction = error > 0.0 ? 1 : -1;
+        if (s->recovery_still_ms < terminal->recovery_ms) ++s->recovery_still_ms;
+        if (s->recovery_still_ms >= terminal->recovery_ms) direction = error > 0.0 ? 1 : -1;
     }
-#else
-    (void)s; (void)error; (void)speed; (void)arrival_window;
-#endif
     VelCtrl_SetBiasRecoveryAxis(axis, direction);
 }
 
@@ -614,9 +640,7 @@ void PosCtrl_InitAxis(uint8_t axis)
     s->planned_jerk = s->jerk;
     s->cmd_vel = s->cmd_acc = 0.0f;
     s->terminal_brake_active = 0u;
-#if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
     s->terminal_release_remaining_ms = 0u;
-#endif
 #if POS_CTRL_PROJECTED_BRAKE_ACTIVE
     s->terminal_index = s->terminal_samples = 0u;
 #endif
@@ -680,7 +704,8 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     const int ch2_scurve_cascade = axis == 2u && POS_CTRL_CH2_SCURVE_CASCADE_ENABLE;
     const int terminal_cascade = (axis == 0u || ch2_scurve_cascade) &&
                                  !PosCtrl_DirectAxis(axis) && !pos_micro_enabled(axis);
-    const double terminal_window = axis == 0u ? POS_CTRL_CH0_TERMINAL_WINDOW : POS_CTRL_CH2_TERMINAL_WINDOW;
+    const PosCtrl_TerminalConfig *const terminal = &s_terminal[axis == 2u];
+    const double terminal_window = terminal->window;
     const double precise_error = pos_encoder_error(target, e->position);
     VelCtrl_Status_t vc;
     float avel;
@@ -694,9 +719,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     avel = (vc.vel_dps >= 0.0f) ? vc.vel_dps : -vc.vel_dps;
     /* 失活：清终段状态（DAC输出归vel_ctrl——其停机路径已归零） */
     if (active == 0u) {
-#if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
         s->terminal_release_remaining_ms = 0u;
-#endif
 #if POS_CTRL_PROJECTED_BRAKE_ACTIVE
         s->terminal_index = s->terminal_samples = 0u;
 #endif
@@ -754,7 +777,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         s->planned_acc = acc;
         s->planned_dec = dec;
         s->planned_jerk = jerk;
-        pos_plan_build(s, vmax, acc, dec, jerk);
+        pos_plan_build(s, vmax, acc, dec, jerk, terminal->release_window_ms);
         s->zone = 0u;
         /* CH2 cascade keeps the velocity PID and its load-supporting output
          * across the mode handover. There is no second DAC writer to clear. */
@@ -781,7 +804,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         s->planned_acc = acc;
         s->planned_dec = dec;
         s->planned_jerk = jerk;
-        pos_plan_build(s, vmax, acc, dec, jerk);
+        pos_plan_build(s, vmax, acc, dec, jerk, terminal->release_window_ms);
 #if POS_CTRL_PROJECTED_BRAKE_ACTIVE
         if (ch2_scurve_cascade) s->terminal_index = s->terminal_samples = 0u;
 #endif
@@ -790,11 +813,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     }
     s->active_prev = 1u;
     pos_plan_step(s);
-#if POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE && POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
-    const int terminal_release_open = s->terminal_release_remaining_ms != 0u;
-    if (terminal_cascade && s->phase_idx >= s->phase_count && terminal_release_open)
+    const int terminal_release_open = terminal->release_window_ms == 0u ||
+                                      s->terminal_release_remaining_ms != 0u;
+    if (terminal->deadband_enabled && terminal_cascade && s->phase_idx >= s->phase_count &&
+        s->terminal_release_remaining_ms != 0u)
         --s->terminal_release_remaining_ms;
-#endif
 #if POS_CTRL_PROJECTED_BRAKE_ACTIVE
     if ((axis == 0u && POS_CTRL_CH0_PROJECTED_BRAKE_ACTIVE) || ch2_scurve_cascade) {
         const int feedback_valid = ch2_scurve_cascade ? FPGA_IO_ENC_FeedbackValid(e) :
@@ -810,11 +833,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
     }
 #endif
     if (terminal_cascade) {
-        pos_hold(s, precise_error, avel, terminal_window);
+        pos_hold(s, precise_error, avel, terminal);
         VelCtrl_SetIntegratorHoldAxis(axis, s->hold_active);
     }
     if ((axis == 0u && !PosCtrl_DirectAxis(axis)) || terminal_cascade)
-        pos_recovery(axis, s, precise_error, avel, terminal_window);
+        pos_recovery(axis, s, precise_error, avel, terminal);
 
     /* 区选择（位置滞回+速度门控）：未降到低速前保持级联速度环，
      * 让速度环继续完成制动，避免微步直写阶段承接较大惯性。 */
@@ -900,11 +923,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
             const double previous_acceleration = s->cmd_acc;
 #endif
             s->cmd_vel = pos_cascade_command(axis, s, w, precise_error, vc.vel_dps,
-                                           vmax, acc, dec, jerk);
+                                            vmax, acc, dec, jerk, terminal->hold_speed);
 #if POS_CTRL_CH0_TERMINAL_BRAKE_ACTIVE || POS_CTRL_CH2_SCURVE_CASCADE_ENABLE
             if (pos_terminal_brake_enabled(axis) &&
                 s->phase_idx >= s->phase_count &&
-                fabs(precise_error) <= POS_CTRL_CH0_RECOVERY_MAX_ERROR &&
+                fabs(precise_error) <= terminal->recovery_max_error &&
                 avel <= POS_CTRL_MICRO_V_ENTER &&
                 fabs(s->cmd_vel) <= POS_CTRL_MICRO_V_ENTER) {
                 double selected;
@@ -939,7 +962,8 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
                         s->cmd_vel = previous_velocity;
                         s->cmd_acc = previous_acceleration;
                         s->cmd_vel = pos_cascade_command(axis, s, selected, precise_error,
-                                                        vc.vel_dps, vmax, acc, dec, jerk);
+                                                         vc.vel_dps, vmax, acc, dec, jerk,
+                                                         terminal->hold_speed);
                         braking = s->cmd_vel != governed;
                     } else {
                         /* Preserve the calibrated CH0 handover and rebase to
@@ -960,10 +984,9 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
         } else s->cmd_vel = pos_command_step(s->cmd_vel, &s->cmd_acc, w, vmax, acc, dec, jerk);
         VelCtrl_SetTargetFastAxis(axis, s->cmd_vel);
         VelCtrl_MarkTerminalBrakeAxis(axis, s->terminal_brake_active);
-#if POS_CTRL_CH0_TERMINAL_I_DEADBAND_ACTIVE
-        if (terminal_cascade &&
+        if (terminal->deadband_enabled && terminal_cascade &&
             s->phase_idx >= s->phase_count &&
-            fabs(precise_error) <= POS_CTRL_CH0_RECOVERY_MAX_ERROR &&
+            fabs(precise_error) <= terminal->recovery_max_error &&
             fabs(s->cmd_vel) <= POS_CTRL_MICRO_V_ENTER) {
             VelCtrl_SetIntegralDeadbandAxis(axis,
                 (float)((double)s->kp * 0.5 * terminal_window));
@@ -971,13 +994,8 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
              * dropout cannot restart the finite window or clear the I bias. */
             VelCtrl_SetTerminalReleaseAxis(axis,
                 (fabs(precise_error) <= 0.5 * terminal_window &&
-                 avel <= POS_CTRL_MICRO_V_ENTER
-#if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 0u
-                 && terminal_release_open
-#endif
-                ) ? 1u : 0u);
+                 avel <= POS_CTRL_MICRO_V_ENTER && terminal_release_open) ? 1u : 0u);
         }
-#endif
         s->out_v = vc.out_v; /* 本拍速度环已按上一拍指令写DAC，发布真实内环输出 */
     } else {
         /* ---- 微步段：旁路内环，直接电压 ---- */

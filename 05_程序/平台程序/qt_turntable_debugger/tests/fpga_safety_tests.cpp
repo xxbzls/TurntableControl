@@ -47,7 +47,19 @@ void assertNoRuntimeBusAccess(){
     QCOMPARE(reads,previousReads);QCOMPARE(writes,previousWrites);
 }
 constexpr uint32_t encoderControlStep(int axis){
-    return axis == 0 && FPGA_IO_CH0_BISS18_NORMALIZE ? 128u : 1u;
+    return ((axis == 0 && FPGA_IO_CH0_BISS18_NORMALIZE) ||
+            (axis == 2 && FPGA_IO_CH2_BISS18_NORMALIZE)) ? 1u << FPGA_IO_BISS_TO_CONTROL_SHIFT : 1u;
+}
+constexpr uint32_t encoderRawMask(int axis){
+    return FPGA_IO_ENC_CONTROL_POSITION_MASK / encoderControlStep(axis);
+}
+constexpr uint32_t encoderRawFactoryOrigin(int axis){
+    return axis == 2 ? FPGA_IO_CH2_ZERO_COUNT / encoderControlStep(axis) : 0u;
+}
+constexpr uint32_t encoderFactoryOriginResidual(int axis){
+    if (axis != 2) return 0u;
+    const uint32_t remainder = FPGA_IO_CH2_ZERO_COUNT % encoderControlStep(axis);
+    return (FPGA_IO_CH2_REVERSE_COORDINATE ? remainder : 0u - remainder) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
 }
 }
 extern "C" {
@@ -381,36 +393,84 @@ private slots:
             registers[FPGA_REG_ENC_AUTO_INFO] = FPGA_ENC_SNAPSHOT_VALID | window;
             FPGA_IO_1msIsrService();
         };
-        publish(1u, 0u, FPGA_IO_CH2_ZERO_COUNT, 0x0003u);
+        constexpr uint32_t rawOrigin = encoderRawFactoryOrigin(2);
+        constexpr uint32_t basePosition = encoderFactoryOriginResidual(2);
+        constexpr uint32_t controlStep = encoderControlStep(2);
+        publish(1u, 0u, rawOrigin, 0x0003u);
         QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(0));
         QVERIFY(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2)));
-        publish(2u, 0u, FPGA_IO_CH2_ZERO_COUNT, 0x000bu);
+        publish(2u, 0u, rawOrigin, 0x000bu);
         QCOMPARE(FPGA_IO_ENC_Position(0), 1234u * encoderControlStep(0));
-        QCOMPARE(FPGA_IO_ENC_Data(2)->position, uint32_t(0));
+        QCOMPARE(FPGA_IO_ENC_Data(2)->position, basePosition);
         QVERIFY(FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2)));
-        constexpr uint32_t mask = (1u << 25) - 1u;
-        constexpr uint32_t step = FPGA_IO_CH2_REVERSE_COORDINATE ? mask : 1u;
-        const uint32_t positive = (FPGA_IO_CH2_ZERO_COUNT + step) & mask;
-        const uint32_t negative = (FPGA_IO_CH2_ZERO_COUNT - step) & mask;
+        constexpr uint32_t rawMask = encoderRawMask(2);
+        constexpr uint32_t step = FPGA_IO_CH2_REVERSE_COORDINATE ? rawMask : 1u;
+        const uint32_t positive = (rawOrigin + step) & rawMask;
+        const uint32_t negative = (rawOrigin - step) & rawMask;
+        constexpr uint32_t expectedPositive = (basePosition + controlStep) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        constexpr uint32_t expectedNegative = (basePosition - controlStep) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
         publish(3u, 1u, positive, 0x000bu);
-        QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(1));
+        QCOMPARE(FPGA_IO_ENC_Position(2), expectedPositive);
         publish(4u, 1u, negative, 0x000bu);
-        QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(1));
-        publish(5u, 1u, FPGA_IO_CH2_ZERO_COUNT, 0u);
-        QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(1));
+        QCOMPARE(FPGA_IO_ENC_Position(2), expectedPositive);
+        publish(5u, 1u, rawOrigin, 0u);
+        QCOMPARE(FPGA_IO_ENC_Position(2), expectedPositive);
         QVERIFY(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2)));
         publish(6u, 1u, negative, 0x000bu);
-        QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(1));
+        QCOMPARE(FPGA_IO_ENC_Position(2), expectedPositive);
         QVERIFY(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2)));
         publish(7u, 2u, negative, 0x001bu);
-        QCOMPARE(FPGA_IO_ENC_Position(2), uint32_t(1));
+        QCOMPARE(FPGA_IO_ENC_Position(2), expectedPositive);
         QCOMPARE(FPGA_IO_ENC_Data(2)->sample_seq, uint16_t(1));
         QVERIFY(!FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2)));
         publish(8u, 2u, negative, 0x000bu);
-        QCOMPARE(FPGA_IO_ENC_Position(2), mask);
+        QCOMPARE(FPGA_IO_ENC_Position(2), expectedNegative);
         QCOMPARE(FPGA_IO_ENC_Data(2)->sample_seq, uint16_t(2));
         QVERIFY(FPGA_IO_ENC_FeedbackValid(FPGA_IO_ENC_Data(2)));
     }
+#if FPGA_IO_CH2_BISS18_NORMALIZE
+    void ch2NativeWrapPreservesFactoryCoordinateAndRejectsOutOfRangeFeedback(){
+        QCOMPARE(FPGA_IO_Init(),0);
+        const auto publish=[](uint16_t seq,uint32_t raw){
+            const int base=FPGA_REG_ENC_AUTO_WINDOW_BASE+10;
+            registers[base]=uint16_t(raw);
+            registers[base+1]=uint16_t(raw>>16);
+            registers[base+2]=seq;
+            registers[base+3]=0x000bu;
+            registers[FPGA_REG_ENC_AUTO_INFO]=FPGA_ENC_SNAPSHOT_VALID|seq;
+            FPGA_IO_1msIsrService();
+        };
+        constexpr uint32_t rawMax=FPGA_IO_BISS_POSITION_MASK;
+        constexpr uint32_t mask=FPGA_IO_ENC_CONTROL_POSITION_MASK;
+        constexpr uint32_t scale=encoderControlStep(2);
+        constexpr uint32_t forwardStep=FPGA_IO_CH2_REVERSE_COORDINATE ? (0u-scale)&mask : scale;
+        const auto *sample=FPGA_IO_ENC_Data(2);
+
+        publish(1,rawMax);
+        const uint32_t scaled=rawMax*scale;
+        const uint32_t factoryPosition=FPGA_IO_CH2_REVERSE_COORDINATE ? FPGA_IO_CH2_ZERO_COUNT-scaled :
+                                                                     scaled-FPGA_IO_CH2_ZERO_COUNT;
+        QCOMPARE(sample->position,factoryPosition&mask);
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(2),uint8_t(1));
+        QCOMPARE(sample->position,uint32_t(0));
+
+        publish(2,0);
+        QCOMPARE(sample->position,forwardStep);
+        QVERIFY(FPGA_IO_ENC_FeedbackValid(sample));
+        publish(3,rawMax+1u);
+        QCOMPARE(sample->position,forwardStep);
+        QCOMPARE(sample->sample_seq,uint16_t(2));
+        QVERIFY(!FPGA_IO_ENC_FeedbackValid(sample));
+        QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(2),uint8_t(0));
+
+        publish(4,1);
+        QCOMPARE(sample->position,(2u*forwardStep)&mask);
+        QCOMPARE(sample->sample_seq,uint16_t(4));
+        QVERIFY(FPGA_IO_ENC_FeedbackValid(sample));
+        publish(5,rawMax);
+        QCOMPARE(sample->position,uint32_t(0));
+    }
+#endif
     void mechanicalZeroUsesFreshValidSamples_data(){
         QTest::addColumn<int>("axis");
         QTest::newRow("azimuth") << 0;
@@ -422,11 +482,13 @@ private slots:
         QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(0));
         constexpr uint32_t mask = FPGA_IO_ENC_CONTROL_POSITION_MASK;
         const uint32_t controlStep = encoderControlStep(axis);
-        const uint32_t step = axis == 2 && FPGA_IO_CH2_REVERSE_COORDINATE ? mask : 1u;
-        const uint32_t origin = axis == 2 ? FPGA_IO_CH2_ZERO_COUNT : 0u;
-        const uint32_t rawAtZero = (origin + 12345u * step) & mask;
-        const uint32_t rawAhead = (rawAtZero + step) & mask;
-        const uint32_t rawBehind = (rawAtZero - step) & mask;
+        const uint32_t rawMask = encoderRawMask(axis);
+        const uint32_t step = axis == 2 && FPGA_IO_CH2_REVERSE_COORDINATE ? rawMask : 1u;
+        const uint32_t origin = encoderRawFactoryOrigin(axis);
+        const uint32_t basePosition = (encoderFactoryOriginResidual(axis) + 12345u * controlStep) & mask;
+        const uint32_t rawAtZero = (origin + 12345u * step) & rawMask;
+        const uint32_t rawAhead = (rawAtZero + step) & rawMask;
+        const uint32_t rawBehind = (rawAtZero - step) & rawMask;
         const uint8_t other = uint8_t(2 - axis);
         const auto publish = [axis, other](uint16_t window, uint16_t seq, uint32_t raw,
                                           uint16_t status) {
@@ -447,7 +509,7 @@ private slots:
         const auto *sample = FPGA_IO_ENC_Data(uint8_t(axis));
         const uint32_t otherPosition = FPGA_IO_ENC_Position(other);
         const auto readsBefore = reads, writesBefore = writes;
-        QCOMPARE(sample->position, 12345u * controlStep);
+        QCOMPARE(sample->position, basePosition);
         QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(1u), uint8_t(0));
         QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(1));
         QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(1));
@@ -455,12 +517,12 @@ private slots:
         QCOMPARE(writes, writesBefore);
         QCOMPARE(sample->position, uint32_t(0));
         QCOMPARE(sample->sample_seq, uint16_t(0xffffu));
-        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), 12345u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), basePosition);
         QCOMPARE(FPGA_IO_ENC_Position(other), otherPosition);
 
         publish(2u, 0u, rawAhead, 0x000bu);
         QCOMPARE(sample->position, controlStep);
-        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), 12346u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), (basePosition + controlStep) & mask);
         publish(3u, 0u, rawBehind, 0x000bu);
         QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(0));
         QCOMPARE(sample->position, controlStep);
@@ -470,12 +532,12 @@ private slots:
         publish(5u, 1u, rawBehind, 0x000bu);
         QCOMPARE(sample->position, (0u - controlStep) & mask);
         QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t(axis)), uint8_t(1));
-        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), 12344u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), (basePosition - controlStep) & mask);
 
         healthyRegisters();
         QCOMPARE(FPGA_IO_Init(), 0);
         publish(1u, 0u, rawAtZero, 0x000bu);
-        QCOMPARE(FPGA_IO_ENC_Position(uint8_t(axis)), 12345u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_Position(uint8_t(axis)), basePosition);
     }
     void runtimeDirectionPreservesCalibratedPositionAndZero_data(){
         QTest::addColumn<int>("axis");
@@ -499,11 +561,13 @@ private slots:
         QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 2u, 1u), uint8_t(0));
         QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, 0u), uint8_t(0));
 
-        const uint32_t step = defaultMeasurement == 2u ? mask : 1u;
-        const uint32_t origin = axis == 2 ? FPGA_IO_CH2_ZERO_COUNT : 0u;
-        const auto publish = [axis, step, origin](uint16_t seq, uint32_t baseCount) {
+        const uint32_t rawMask = encoderRawMask(axis);
+        const uint32_t step = defaultMeasurement == 2u ? rawMask : 1u;
+        const uint32_t origin = encoderRawFactoryOrigin(axis);
+        const uint32_t basePosition = encoderFactoryOriginResidual(axis);
+        const auto publish = [axis, step, origin, rawMask](uint16_t seq, uint32_t baseCount) {
             const int base = FPGA_REG_ENC_AUTO_WINDOW_BASE + 5 * axis;
-            const uint32_t raw = (origin + step * baseCount) & FPGA_IO_ENC_CONTROL_POSITION_MASK;
+            const uint32_t raw = (origin + step * baseCount) & rawMask;
             registers[base] = uint16_t(raw);
             registers[base + 1] = uint16_t(raw >> 16);
             registers[base + 2] = seq;
@@ -523,7 +587,7 @@ private slots:
         QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, reversedMeasurement), uint8_t(1));
         QCOMPARE(FPGA_IO_DirectionAxis(axis, 1u), reversedMeasurement);
         QCOMPARE(sample->position, (0u - controlStep) & mask);
-        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), 101u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), (basePosition + 101u * controlStep) & mask);
         QCOMPARE(sample->sample_seq, uint16_t(2));
         QVERIFY(FPGA_IO_ENC_FeedbackValid(sample));
         QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(0));
@@ -544,10 +608,10 @@ private slots:
         QCOMPARE(FPGA_IO_ENC_SetMechanicalZeroNow(axis), uint8_t(1));
         publish(5u, 103u);
         QCOMPARE(sample->position, (0u - controlStep) & mask);
-        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), 103u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), (basePosition + 103u * controlStep) & mask);
         QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, defaultMeasurement), uint8_t(1));
         QCOMPARE(sample->position, controlStep);
-        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), 103u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), (basePosition + 103u * controlStep) & mask);
 
         healthyRegisters();
         QCOMPARE(FPGA_IO_Init(), 0);
@@ -555,19 +619,19 @@ private slots:
         QCOMPARE(FPGA_IO_DirectionAxis(axis, 0u), defaultDac);
         QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(1));
         publish(1u, 103u);
-        QCOMPARE(FPGA_IO_ENC_Position(axis), 103u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_Position(axis), (basePosition + 103u * controlStep) & mask);
 
         healthyRegisters();
         QCOMPARE(FPGA_IO_Init(), 0);
         QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 0u, reversedDac), uint8_t(1));
         QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 1u, reversedMeasurement), uint8_t(1));
-        const uint32_t savedZero = (0u - 102u * controlStep) & mask;
+        const uint32_t savedZero = (0u - (basePosition + 102u * controlStep)) & mask;
         QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(axis, mask + 1u), uint8_t(0));
         QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(1u, savedZero), uint8_t(0));
         QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(axis, savedZero), uint8_t(1));
         publish(1u, 103u);
         QCOMPARE(FPGA_IO_ENC_Position(axis), (0u - controlStep) & mask);
-        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), 103u * controlStep);
+        QCOMPARE(FPGA_IO_ENC_BasePosition(sample), (basePosition + 103u * controlStep) & mask);
         QCOMPARE(FPGA_IO_ENC_RestoreMechanicalZero(axis, 0u), uint8_t(0));
         publish(2u, 102u);
         QCOMPARE(FPGA_IO_ENC_Position(axis), uint32_t(0));

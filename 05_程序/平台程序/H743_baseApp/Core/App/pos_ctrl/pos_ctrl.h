@@ -21,14 +21,14 @@
  * PSEL更新目标；PVMAX/PACC/PDEC只更新运动参数，不改变闭环模式。
  * 运动中更改目标/参数会从当前规划位置、速度重新规划，不突然反转。
  * CH0默认全程串级，包括最终定位/保持，不切入清积分的直接电压微步。
- * 两轴的末端积分由POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE选择：
+ * 末端积分由各轴的POS_CTRL_CHx_TERMINAL_I_DEADBAND_ENABLE选择：
  * 规划结束、误差在原0.01度恢复区、给定<=0.1度/秒时，同向增强I的给定采用死区，
  * 宽度为位置Kp乘本轴末端控制窗口的一半；完整位置P及I的实际速度反馈保持有效。
  * 反向纠偏及测速积分仍有效。两轴到位均按±1个编码器原始计数、持续50ms判定。
  * 微小末端指令已反向而I仍保留行程方向时，提前沿用原0.02V/s有界退回；
  * 不等到误差退出内带并判定停滞后才开始，不增加速率，不翻转积分符号。
  * 候选关闭时保留旧HOLD冻结方式及HOLD_WARMUP_MS对照开关。
- * CH2启用S曲线串级后共享末端积分和20ms净位移确认。制动请求仍经过
+ * CH2启用S曲线串级后使用相同的末端积分和20ms净位移确认算法。制动请求仍经过
  * 加速度和jerk约束，DAC全程由速度环写入；关闭时保留原末端微步。
  * POS_CTRL_CH0_MICRO_ENABLE=1可编译回退CH0微步。
  * CH0末端制动候选由POS_CTRL_CH0_TERMINAL_BRAKE_ENABLE选择：仅参考结束、
@@ -84,7 +84,9 @@
 #ifndef POS_CTRL_CH0_TERMINAL_WINDOW
 #define POS_CTRL_CH0_TERMINAL_WINDOW (1.0f / 3600.0f) /* CH0末端制动与积分控制窗口（°） */
 #endif
+#ifndef POS_CTRL_CH2_TERMINAL_WINDOW
 #define POS_CTRL_CH2_TERMINAL_WINDOW 0.0001f  /* CH2末端制动与积分控制窗口（°） */
+#endif
 #define POS_CTRL_SETTLE_MS         50u        /* 到位需持续（ms） */
 #ifndef POS_CTRL_CH0_BRAKE_ENVELOPE
 #define POS_CTRL_CH0_BRAKE_ENVELOPE 1u /* Predict remaining-distance braking after tracking correction. */
@@ -95,12 +97,15 @@
 #ifndef POS_CTRL_CH0_HOLD_ENABLE
 #define POS_CTRL_CH0_HOLD_ENABLE    1u /* Inner I freeze with retained output, not DAC bypass. */
 #endif
-/* Setting shared by both cascaded axes in the main Keil target. Legacy core only;
+/* Legacy velocity PID core only. Each cascaded axis selects its own setting;
  * overrides whole-I freezing with an I-setpoint dead zone after reference end.
  * Width is half the axis terminal control window mapped through position Kp.
  * Arrival tolerance, full position P, velocity feedback and I state are kept. */
 #ifndef POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE
 #define POS_CTRL_CH0_TERMINAL_I_DEADBAND_ENABLE 0u
+#endif
+#ifndef POS_CTRL_CH2_TERMINAL_I_DEADBAND_ENABLE
+#define POS_CTRL_CH2_TERMINAL_I_DEADBAND_ENABLE 0u
 #endif
 #ifndef VEL_CTRL_CH0_PID_CORE
 #define VEL_CTRL_CH0_PID_CORE 0u
@@ -113,23 +118,74 @@
 #ifndef POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS
 #define POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS 0u
 #endif
+#ifndef POS_CTRL_CH2_TERMINAL_RELEASE_WINDOW_MS
+#define POS_CTRL_CH2_TERMINAL_RELEASE_WINDOW_MS 0u
+#endif
 #if POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS > 65535u
 #error POS_CTRL_CH0_TERMINAL_RELEASE_WINDOW_MS exceeds uint16_t
 #endif
+#if POS_CTRL_CH2_TERMINAL_RELEASE_WINDOW_MS > 65535u
+#error POS_CTRL_CH2_TERMINAL_RELEASE_WINDOW_MS exceeds uint16_t
+#endif
 #define POS_CTRL_CH0_HOLD_ENTER     (0.5 * POS_CTRL_CH0_TERMINAL_WINDOW)
 #define POS_CTRL_CH0_HOLD_EXIT      (0.75 * POS_CTRL_CH0_TERMINAL_WINDOW)
+#ifndef POS_CTRL_CH0_HOLD_MS
 #define POS_CTRL_CH0_HOLD_MS        50u
+#endif
+#ifndef POS_CTRL_CH0_HOLD_V_ENTER
 #define POS_CTRL_CH0_HOLD_V_ENTER   0.05f
+#endif
 #ifndef POS_CTRL_CH0_HOLD_WARMUP_MS
 #define POS_CTRL_CH0_HOLD_WARMUP_MS 0u /* Previous 8000ms trial failed; retain only for explicit comparisons. */
 #endif
 #ifndef POS_CTRL_CH0_BIAS_RECOVERY_ENABLE
 #define POS_CTRL_CH0_BIAS_RECOVERY_ENABLE 1u
 #endif
+#ifndef POS_CTRL_CH0_RECOVERY_MS
 #define POS_CTRL_CH0_RECOVERY_MS 50u
+#endif
 #define POS_CTRL_CH0_RECOVERY_ENTER (0.5 * POS_CTRL_CH0_TERMINAL_WINDOW)
+#ifndef POS_CTRL_CH0_RECOVERY_MAX_ERROR
 #define POS_CTRL_CH0_RECOVERY_MAX_ERROR 0.01
+#endif
+#ifndef POS_CTRL_CH0_RECOVERY_PROGRESS
 #define POS_CTRL_CH0_RECOVERY_PROGRESS (720.0 / POS_CTRL_ENC_MODULO)
+#endif
+#ifndef POS_CTRL_CH0_RECOVERY_FILTER_ALPHA
+#define POS_CTRL_CH0_RECOVERY_FILTER_ALPHA 0.0625
+#endif
+
+#ifndef POS_CTRL_CH2_HOLD_ENABLE
+#define POS_CTRL_CH2_HOLD_ENABLE 1u
+#endif
+#ifndef POS_CTRL_CH2_HOLD_MS
+#define POS_CTRL_CH2_HOLD_MS 50u
+#endif
+#ifndef POS_CTRL_CH2_HOLD_V_ENTER
+#define POS_CTRL_CH2_HOLD_V_ENTER 0.05f
+#endif
+#ifndef POS_CTRL_CH2_HOLD_WARMUP_MS
+#define POS_CTRL_CH2_HOLD_WARMUP_MS 0u
+#endif
+#ifndef POS_CTRL_CH2_BIAS_RECOVERY_ENABLE
+#define POS_CTRL_CH2_BIAS_RECOVERY_ENABLE 1u
+#endif
+#ifndef POS_CTRL_CH2_RECOVERY_MS
+#define POS_CTRL_CH2_RECOVERY_MS 50u
+#endif
+#ifndef POS_CTRL_CH2_RECOVERY_MAX_ERROR
+#define POS_CTRL_CH2_RECOVERY_MAX_ERROR 0.01
+#endif
+#ifndef POS_CTRL_CH2_RECOVERY_PROGRESS
+#define POS_CTRL_CH2_RECOVERY_PROGRESS (720.0 / POS_CTRL_ENC_MODULO)
+#endif
+#ifndef POS_CTRL_CH2_RECOVERY_FILTER_ALPHA
+#define POS_CTRL_CH2_RECOVERY_FILTER_ALPHA 0.0625
+#endif
+#if POS_CTRL_CH0_HOLD_MS > 65535u || POS_CTRL_CH2_HOLD_MS > 65535u || \
+    POS_CTRL_CH0_RECOVERY_MS > 65535u || POS_CTRL_CH2_RECOVERY_MS > 65535u
+#error Position terminal hold and recovery counters must fit uint16_t.
+#endif
 #define POS_CTRL_TARGET_LIMIT      360.0f     /* 目标限幅（°） */
 #define POS_CTRL_STAT_N            16u        /* POSSTAT残差环形深度 */
 

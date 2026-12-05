@@ -16,8 +16,9 @@ extern "C" {
 #define PID_STORE_JOURNAL_CAPACITY 128u
 enum {
     PID_STORE_SECTION_PID=1, PID_STORE_SECTION_ZERO, PID_STORE_SECTION_LIMITS,
-    PID_STORE_SECTION_PROTECTION, PID_STORE_SECTION_DIRECTIONS
+    PID_STORE_SECTION_PROTECTION, PID_STORE_SECTION_DIRECTIONS, PID_STORE_SECTION_ROLL_HOLD
 };
+#define PID_STORE_PREVIEW_DEFAULT UINT8_MAX
 enum { PID_STORE_OK=0,PID_STORE_UNCHANGED=1,PID_STORE_INVALID=2,PID_STORE_IO_ERROR=3,PID_STORE_LAYOUT_ERROR=4 };
 enum { PID_STORE_HEALTH_OK=0,PID_STORE_HEALTH_EMPTY=1,PID_STORE_HEALTH_INVALID=2,PID_STORE_HEALTH_IO=3,PID_STORE_HEALTH_LAYOUT=4 };
 typedef struct {
@@ -28,6 +29,11 @@ typedef struct {
     uint8_t da,measurement;
 } PIDStore_Directions;
 typedef struct {
+    uint16_t rate_limit_tenths,kp_tenths,near_boost_tenths;
+    uint16_t accel_tenths,brake_tenths,brake_slew_tenths;
+    uint8_t preview_ms; /* PID_STORE_PREVIEW_DEFAULT follows the firmware default. */
+} PIDStore_RollHoldTuning;
+typedef struct {
     PIDStore_Directions directions;
     uint32_t mechanical_zero;
     int32_t lower,upper;  /* 1e-5 degree, relative to mechanical zero */
@@ -37,6 +43,7 @@ typedef struct {
     uint8_t zero_measurement; /* 1/2: measurement orientation of mechanical_zero. */
     uint32_t limit_zero; /* Offset and direction used when binding active limits. */
     uint8_t limit_measurement;
+    PIDStore_RollHoldTuning roll_hold_tuning;
 } PIDStore_AxisSettings;
 void PIDStore_Init(void);
 int PIDStore_LoadAxis(uint8_t axis,float pid[6]);

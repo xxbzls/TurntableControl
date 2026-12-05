@@ -320,10 +320,11 @@ private slots:
     void directionFlashSaveAndBootLoad();
     void mechanicalZeroAndAngleLimitsFlashRestore_data();
     void mechanicalZeroAndAngleLimitsFlashRestore();
-#if FPGA_IO_CH0_BISS18_NORMALIZE
-    void ch0Biss18KeepsFlashZeroInNativeCounts_data();
-    void ch0Biss18KeepsFlashZeroInNativeCounts();
-    void ch0Biss18RejectsIncompatibleFlashZero();
+#if FPGA_IO_CH0_BISS18_NORMALIZE || FPGA_IO_CH2_BISS18_NORMALIZE
+    void biss18KeepsFlashZeroInNativeCounts_data();
+    void biss18KeepsFlashZeroInNativeCounts();
+    void biss18RejectsIncompatibleFlashZero_data();
+    void biss18RejectsIncompatibleFlashZero();
 #endif
     void savedLimitsProtectTheirCoordinateBasis();
     void missingDisabledLimitRecordBlocksMismatchedZero();
@@ -2791,7 +2792,14 @@ void FirmwareTests::mechanicalZeroAndAngleLimitsFlashRestore(){
     QFETCH(quint16,firstSequence);
     constexpr quint32 mask=FPGA_IO_ENC_CONTROL_POSITION_MASK;
     constexpr quint32 countsPerStep=1048576u; // Exactly 11.25 degrees.
-    constexpr quint32 baseZero=3u*countsPerStep;
+    constexpr quint32 referenceZero=3u*countsPerStep;
+#if FPGA_IO_CH2_BISS18_NORMALIZE
+    constexpr quint32 rawAtZero=(FPGA_IO_CH2_ZERO_COUNT-referenceZero)&mask;
+    constexpr quint32 normalizedRaw=(rawAtZero>>FPGA_IO_BISS_TO_CONTROL_SHIFT)<<FPGA_IO_BISS_TO_CONTROL_SHIFT;
+    constexpr quint32 baseZero=(FPGA_IO_CH2_ZERO_COUNT-normalizedRaw)&mask;
+#else
+    constexpr quint32 baseZero=referenceZero;
+#endif
     constexpr qint32 lower=-1125000;
     const qint32 upper=upperEnabled?1125000:0;
     const quint8 flags=upperEnabled?TT_LIMIT_LOWER|TT_LIMIT_UPPER:TT_LIMIT_LOWER;
@@ -2893,98 +2901,133 @@ void FirmwareTests::mechanicalZeroAndAngleLimitsFlashRestore(){
         QCOMPARE(velocity.enabled,quint8(1));
     }
 }
-#if FPGA_IO_CH0_BISS18_NORMALIZE
-void FirmwareTests::ch0Biss18KeepsFlashZeroInNativeCounts_data(){
+#if FPGA_IO_CH0_BISS18_NORMALIZE || FPGA_IO_CH2_BISS18_NORMALIZE
+void FirmwareTests::biss18KeepsFlashZeroInNativeCounts_data(){
+    QTest::addColumn<quint8>("axis");
     QTest::addColumn<quint8>("direction");
-    QTest::newRow("forward")<<quint8(1);
-    QTest::newRow("reversed")<<quint8(2);
+#if FPGA_IO_CH0_BISS18_NORMALIZE
+    QTest::newRow("CH0-forward")<<quint8(0)<<quint8(1);
+    QTest::newRow("CH0-reversed")<<quint8(0)<<quint8(2);
+#endif
+#if FPGA_IO_CH2_BISS18_NORMALIZE
+    QTest::newRow("CH2-forward")<<quint8(2)<<quint8(1);
+    QTest::newRow("CH2-reversed")<<quint8(2)<<quint8(2);
+#endif
 }
 
-void FirmwareTests::ch0Biss18KeepsFlashZeroInNativeCounts(){
-    QFETCH(quint8,direction);
+void FirmwareTests::biss18KeepsFlashZeroInNativeCounts(){
+    QFETCH(quint8,axis);QFETCH(quint8,direction);
     constexpr quint32 mask=FPGA_IO_ENC_CONTROL_POSITION_MASK;
-    constexpr quint32 originalNative=262143u;
+    constexpr quint32 originalNative=FPGA_IO_BISS_POSITION_MASK;
     constexpr quint32 reboundNative=73u;
-    const auto orient=[=](quint32 count){
-        return direction==1u?count:(0u-count)&mask;
+    const quint32 origin=axis==2u?FPGA_IO_CH2_ZERO_COUNT:0u;
+    const quint8 wireAxis=axis+1u;
+    const auto orientedOffset=[=](quint32 count,quint8 measurement){
+        return (measurement==1u?count-origin:origin-count)&mask;
     };
+    const quint8 da=direction==defaultMeasurementDirection[axis]?
+        defaultDaDirection[axis]:quint8(3u-defaultDaDirection[axis]);
 
     PIDStore_AxisSettings settings{};
-    settings.directions={direction,direction};
-    settings.mechanical_zero=orient(originalNative);
+    settings.directions={da,direction};
+    settings.mechanical_zero=orientedOffset(originalNative,direction);
     settings.zero_measurement=direction;
-    QCOMPARE(PIDStore_SaveSection(0,PID_STORE_SECTION_DIRECTIONS,nullptr,&settings),int(PID_STORE_OK));
-    QCOMPARE(PIDStore_SaveSection(0,PID_STORE_SECTION_ZERO,nullptr,&settings),int(PID_STORE_OK));
+    QCOMPARE(PIDStore_SaveSection(axis,PID_STORE_SECTION_DIRECTIONS,nullptr,&settings),int(PID_STORE_OK));
+    QCOMPARE(PIDStore_SaveSection(axis,PID_STORE_SECTION_ZERO,nullptr,&settings),int(PID_STORE_OK));
 
-    encoders[0].position=originalNative*128u;
+    constexpr quint32 originalControl=originalNative<<FPGA_IO_BISS_TO_CONTROL_SHIFT;
+    constexpr quint32 reboundControl=reboundNative<<FPGA_IO_BISS_TO_CONTROL_SHIFT;
+    auto &encoder=encoders[axis];
+    encoder.position=orientedOffset(originalControl,defaultMeasurementDirection[axis]);
     Binary_Init();
-    QCOMPARE(measurementDirection[0],direction);
-    QCOMPARE(FPGA_IO_ENC_Position(0),0u);
-    QCOMPARE(encoders[0].mechanical_zero,orient(originalNative*128u));
-    deliverAxes(tt::buildPidStorage(1,0,101));
+    QCOMPARE(measurementDirection[axis],direction);
+    QCOMPARE(daDirection[axis],da);
+    QCOMPARE(FPGA_IO_ENC_Position(axis),0u);
+    QCOMPARE(encoder.mechanical_zero,orientedOffset(originalControl,direction));
+    deliverAxes(tt::buildPidStorage(wireAxis,0,101));
     QCOMPARE(takeStorageReply().loadedSections,quint8(18));
 
-    encoders[0].position=(orient(reboundNative*128u)-encoders[0].mechanical_zero)&mask;
-    deliverAxes(zeroRequest(1));
+    encoder.position=(orientedOffset(reboundControl,direction)-encoder.mechanical_zero)&mask;
+    ++encoder.sample_seq;
+    deliverAxes(zeroRequest(wireAxis));
     Binary_AfterControlAxes();
-    QVERIFY(tx.contains(zeroReply(1,TT_ZERO_OK)));
+    QVERIFY(tx.contains(zeroReply(wireAxis,TT_ZERO_OK)));
     tx.clear();
-    QCOMPARE(encoders[0].mechanical_zero,orient(reboundNative*128u));
+    QCOMPARE(encoder.mechanical_zero,orientedOffset(reboundControl,direction));
 
     const auto save=[&](quint8 section,quint32 revision){
-        ++encoders[0].sample_seq;
-        deliverAxes(tt::buildPidStorage(1,section,quint32(section),revision));
+        ++encoder.sample_seq;
+        deliverAxes(tt::buildPidStorage(wireAxis,section,quint32(section),revision));
         tick+=2;
         Binary_PersistenceTask();
         return takeStorageReply();
     };
     QCOMPARE(save(PID_STORE_SECTION_ZERO,1).result,quint8(0));
-    QVERIFY(PIDStore_GetAxisSettings(0,&settings));
-    QCOMPARE(settings.mechanical_zero,orient(reboundNative));
+    QVERIFY(PIDStore_GetAxisSettings(axis,&settings));
+    QCOMPARE(settings.mechanical_zero,orientedOffset(reboundNative,direction));
     QCOMPARE(settings.zero_measurement,direction);
 
     constexpr qint32 bound=20000; // 0.2 degrees from the newly bound zero.
-    deliverAxes(limitRequest(TT_LIMIT_SET,1,-bound,bound));
+    deliverAxes(limitRequest(TT_LIMIT_SET,wireAxis,-bound,bound));
     Binary_AfterControlAxes();
-    QVERIFY(tx.contains(limitReply(1,TT_LIMIT_OK,TT_LIMIT_LOWER|TT_LIMIT_UPPER,TT_LIMIT_NO_ALARM,-bound,bound)));
+    QVERIFY(tx.contains(limitReply(wireAxis,TT_LIMIT_OK,TT_LIMIT_LOWER|TT_LIMIT_UPPER,TT_LIMIT_NO_ALARM,-bound,bound)));
     tx.clear();
     QCOMPARE(save(PID_STORE_SECTION_LIMITS,2).result,quint8(0));
-    QVERIFY(PIDStore_GetAxisSettings(0,&settings));
-    QCOMPARE(settings.limit_zero,orient(reboundNative));
+    QVERIFY(PIDStore_GetAxisSettings(axis,&settings));
+    QCOMPARE(settings.limit_zero,orientedOffset(reboundNative,direction));
     QCOMPARE(settings.limit_measurement,direction);
 
-    encoders[0]={};
-    encoders[0].position=reboundNative*128u;
+    encoder={};
+    encoder.position=orientedOffset(reboundControl,defaultMeasurementDirection[axis]);
     daDirection=defaultDaDirection;
     measurementDirection=defaultMeasurementDirection;
     Binary_Init();
-    QCOMPARE(FPGA_IO_ENC_Position(0),0u);
-    QCOMPARE(encoders[0].mechanical_zero,orient(reboundNative*128u));
-    deliverAxes(tt::buildPidStorage(1,0,102));
+    QCOMPARE(FPGA_IO_ENC_Position(axis),0u);
+    QCOMPARE(encoder.mechanical_zero,orientedOffset(reboundControl,direction));
+    deliverAxes(tt::buildPidStorage(wireAxis,0,102));
     QCOMPARE(takeStorageReply().loadedSections,quint8(22));
 }
 
-void FirmwareTests::ch0Biss18RejectsIncompatibleFlashZero(){
+void FirmwareTests::biss18RejectsIncompatibleFlashZero_data(){
+    QTest::addColumn<quint8>("axis");
+#if FPGA_IO_CH0_BISS18_NORMALIZE
+    QTest::newRow("CH0")<<quint8(0);
+#endif
+#if FPGA_IO_CH2_BISS18_NORMALIZE
+    QTest::newRow("CH2")<<quint8(2);
+#endif
+}
+
+void FirmwareTests::biss18RejectsIncompatibleFlashZero(){
+    QFETCH(quint8,axis);
+    const quint8 wireAxis=axis+1u;
+    const quint32 origin=axis==2u?FPGA_IO_CH2_ZERO_COUNT:0u;
+    const quint32 invalidRaw=FPGA_IO_BISS_POSITION_MASK+1u+(origin==FPGA_IO_BISS_POSITION_MASK+1u);
     PIDStore_AxisSettings settings{};
-    settings.mechanical_zero=1u<<18; // Outside the native CH0 single-turn range.
-    settings.zero_measurement=1u;
-    QCOMPARE(PIDStore_SaveSection(0,PID_STORE_SECTION_ZERO,nullptr,&settings),int(PID_STORE_OK));
+    settings.zero_measurement=defaultMeasurementDirection[axis];
+    settings.mechanical_zero=(settings.zero_measurement==1u?invalidRaw-origin:origin-invalidRaw)&
+        FPGA_IO_ENC_CONTROL_POSITION_MASK;
+    QCOMPARE(PIDStore_SaveSection(axis,PID_STORE_SECTION_ZERO,nullptr,&settings),int(PID_STORE_OK));
+    const auto programs=pid_mock_programs;
     Binary_Init();
-    QCOMPARE(encoders[0].mechanical_zero,0u);
-    deliverAxes(tt::buildPidStorage(1,0,103));
+    QCOMPARE(encoders[axis].mechanical_zero,0u);
+    QCOMPARE(pid_mock_programs,programs);
+    deliverAxes(tt::buildPidStorage(wireAxis,0,103));
     const auto flash=takeStorageReply();
     QCOMPARE(flash.savedSections,quint8(2));
     QCOMPARE(flash.loadedSections,quint8(0));
 
-    const auto enable=overshootCommand(0x64,0.f,0.f,0);
+    const auto enable=overshootCommand(0x64,0.f,0.f,axis);
     deliverAxes(enable);
-    QCOMPARE(velocity0.enabled,quint8(0));
-    encoders[0].position=73u*128u;
-    deliverAxes(zeroRequest(1));
+    QCOMPARE(velocityFor(axis).enabled,quint8(0));
+    constexpr quint32 controlRaw=73u<<FPGA_IO_BISS_TO_CONTROL_SHIFT;
+    encoders[axis].position=(settings.zero_measurement==1u?controlRaw-origin:origin-controlRaw)&
+        FPGA_IO_ENC_CONTROL_POSITION_MASK;
+    deliverAxes(zeroRequest(wireAxis));
     Binary_AfterControlAxes();
-    QVERIFY(tx.contains(zeroReply(1,TT_ZERO_OK)));
+    QVERIFY(tx.contains(zeroReply(wireAxis,TT_ZERO_OK)));
     deliverAxes(enable);
-    QCOMPARE(velocity0.enabled,quint8(1));
+    QCOMPARE(velocityFor(axis).enabled,quint8(1));
 }
 #endif
 
@@ -3039,7 +3082,8 @@ void FirmwareTests::missingDisabledLimitRecordBlocksMismatchedZero(){
     QCOMPARE(PIDStore_SaveSection(2,PID_STORE_SECTION_LIMITS,nullptr,&settings),int(PID_STORE_OK));
     const PIDStore_AxisSettings disabled{};
     QCOMPARE(PIDStore_SaveSection(2,PID_STORE_SECTION_LIMITS,nullptr,&disabled),int(PID_STORE_OK));
-    settings.mechanical_zero=1048576u;
+    settings.mechanical_zero=FPGA_IO_CH2_BISS18_NORMALIZE?
+        (FPGA_IO_CH2_ZERO_COUNT-12345u)&FPGA_IO_ENC_CONTROL_POSITION_MASK:1048576u;
     settings.zero_measurement=2u;
     QCOMPARE(PIDStore_SaveSection(2,PID_STORE_SECTION_ZERO,nullptr,&settings),int(PID_STORE_OK));
 

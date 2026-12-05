@@ -603,6 +603,80 @@ private slots:
         QVERIFY(PIDStore_GetAxisSettings(0,&saved));
         QCOMPARE(saved.protection_threshold[1],140u);
     }
+
+    void stabilizationSettingsSurviveRebootAndJournalRotation(){
+        const uint8_t section=PID_STORE_SECTION_ROLL_HOLD;
+        const uint8_t stabilizationBit=1u<<(section-1u);
+        float ch0Pid[6]={.35f,25.f,0.f,5.f,0.f,80.f};
+        const float ch2Pid[6]={.31f,25.02f,0.f,5.f,0.f,65.f};
+        QCOMPARE(PIDStore_SaveAxis(0,ch0Pid),int(PID_STORE_OK));
+        QCOMPARE(PIDStore_SaveAxis(2,ch2Pid),int(PID_STORE_OK));
+        PIDStore_AxisSettings ch0{},ch2{};
+        ch2.protection_flags=TT_PROTECTION_SPEED_ENABLED;
+        ch2.protection_threshold[1]=140u;
+        QCOMPARE(PIDStore_SaveSection(2,PID_STORE_SECTION_PROTECTION,nullptr,&ch2),int(PID_STORE_OK));
+        ch0.roll_hold_tuning={250,240,50,151,152,153,12};
+        ch2.roll_hold_tuning={300,230,60,161,162,163,PID_STORE_PREVIEW_DEFAULT};
+        QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&ch0),int(PID_STORE_OK));
+        QCOMPARE(PIDStore_SaveSection(2,section,nullptr,&ch2),int(PID_STORE_OK));
+        QCOMPARE(PIDStore_LoadedSections(0)&stabilizationBit,0);
+        const auto programs=pid_mock_programs;
+        QCOMPARE(PIDStore_SaveSection(2,section,nullptr,&ch2),int(PID_STORE_UNCHANGED));
+        QCOMPARE(pid_mock_programs,programs);
+
+        PIDStore_Init();
+        QCOMPARE(PIDStore_LoadedSections(0),quint8(stabilizationBit|1u));
+        QCOMPARE(PIDStore_LoadedSections(2),quint8(stabilizationBit|9u));
+        const auto erases=pid_mock_erases;
+        for(unsigned i=0;i<PID_STORE_JOURNAL_CAPACITY&&pid_mock_erases==erases;++i){
+            ch0Pid[0]+=1.f;
+            QCOMPARE(PIDStore_SaveSection(0,PID_STORE_SECTION_PID,ch0Pid,nullptr),int(PID_STORE_OK));
+        }
+        QCOMPARE(pid_mock_erases,erases+1u);
+        PIDStore_Init();
+        QCOMPARE(PIDStore_LoadedSections(0),quint8(stabilizationBit|1u));
+        QCOMPARE(PIDStore_LoadedSections(2),quint8(stabilizationBit|9u));
+        float pid[6];
+        QVERIFY(PIDStore_LoadAxis(2,pid));
+        QCOMPARE(pid[0],ch2Pid[0]);
+        QVERIFY(PIDStore_LoadAxis(0,pid));
+        QCOMPARE(pid[0],ch0Pid[0]);
+        for(uint8_t axis:{uint8_t(0),uint8_t(2)}){
+            PIDStore_AxisSettings settings{};
+            QVERIFY(PIDStore_GetAxisSettings(axis,&settings));
+            const auto &actual=settings.roll_hold_tuning;
+            const auto &expected=(axis==0?ch0:ch2).roll_hold_tuning;
+            QCOMPARE(actual.rate_limit_tenths,expected.rate_limit_tenths);
+            QCOMPARE(actual.kp_tenths,expected.kp_tenths);
+            QCOMPARE(actual.near_boost_tenths,expected.near_boost_tenths);
+            QCOMPARE(actual.accel_tenths,expected.accel_tenths);
+            QCOMPARE(actual.brake_tenths,expected.brake_tenths);
+            QCOMPARE(actual.brake_slew_tenths,expected.brake_slew_tenths);
+            QCOMPARE(actual.preview_ms,expected.preview_ms);
+            QCOMPARE(settings.protection_threshold[1],axis==0?0u:140u);
+        }
+    }
+
+    void interruptedStabilizationSaveLeavesPreviousValue(){
+        const uint8_t section=PID_STORE_SECTION_ROLL_HOLD;
+        PIDStore_AxisSettings settings{};
+        settings.roll_hold_tuning={250,250,50,150,150,150,0};
+        QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&settings),int(PID_STORE_OK));
+        settings.roll_hold_tuning.preview_ms=21;
+        QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&settings),int(PID_STORE_INVALID));
+        settings.roll_hold_tuning.preview_ms=20;
+        pid_mock_fail_word=5;
+        QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&settings),int(PID_STORE_IO_ERROR));
+        pid_mock_fail_word=-1;
+        PIDStore_Init();
+        PIDStore_AxisSettings saved{};
+        QVERIFY(PIDStore_GetAxisSettings(0,&saved));
+        QCOMPARE(saved.roll_hold_tuning.preview_ms,quint8(0));
+        QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&settings),int(PID_STORE_OK));
+        PIDStore_Init();
+        QVERIFY(PIDStore_GetAxisSettings(0,&saved));
+        QCOMPARE(saved.roll_hold_tuning.preview_ms,quint8(20));
+    }
 };
 QTEST_GUILESS_MAIN(PidStoreTests)
 #include "pid_store_tests.moc"

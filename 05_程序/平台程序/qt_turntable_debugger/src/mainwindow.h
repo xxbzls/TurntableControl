@@ -33,10 +33,13 @@ private:
     void refreshDigitalIo(double now);
     bool digitalIoQueryReady() const;
     void requestDigitalIoStatus(bool manual);
+    void ingestDigitalIoStatus(const tt::DigitalIoStatus &status);
     void refreshRollHold(double now);
     void requestRollHold(int action);
+    void sendRollHoldStart(int axis,double now);
     void sendRollHoldStatusQuery(double now,const QString &description=QString());
     void ingestRollHold(const tt::RollHoldStatus &status);
+    void invalidateBoardTuning();
     void updateRollHoldAxis(int axis);
     int rollHoldAxis() const;
     bool rollHoldOwnsAxis(int axis) const;
@@ -50,12 +53,14 @@ private:
     QWidget *buildExtensionTab();
     QWidget *buildRateTestTab();
     void refreshRateTest();
-    void requestPidStorage(int operation,int axis);
+    enum class FlashQuery { Standard, RollHold, RollHoldFallback };
+    void requestPidStorage(int operation,int axis,FlashQuery query=FlashQuery::Standard);
     void addCalibrationFlashSave(QLayout *layout,int operation,const QString &text,const char *objectName);
     QString flashSaveBlockReason(int operation,int axis) const;
     QString flashStorageStatus(int axis,bool calibration) const;
     void ingestPidStorage(const tt::PidStorageStatus &data);
     void refreshPidStorage();
+    void refreshRollHoldFlash();
     void ingestParameters(const tt::ActualParameters &data);
     void requestMechanicalZero();
     void ingestMechanicalZero(const tt::MechanicalZeroAck &data);
@@ -166,10 +171,11 @@ private:
     QLabel *m_directionFeedback,*m_directionPairStatus;
     std::array<QLabel *,2> m_directionReadbacks;
     struct PidStoreState { tt::PidStorageStatus data; double received=-1; };
-    std::array<PidStoreState,3> m_pidStores;
+    std::array<PidStoreState,3> m_pidStores,m_rollHoldFlashStores;
     bool m_pidStorePending=false,m_pidStoreUncertain=false;
     quint32 m_pidStoreToken=0;
     int m_pidStoreAxis=0,m_pidStoreOperation=0;
+    FlashQuery m_pidStoreQueryKind=FlashQuery::Standard;
     QLabel *m_pidStoreStatus,*m_pidStoreValues;
     QPushButton *m_pidStoreQuery,*m_pidStoreSave;
     QLabel *m_calibrationFlashStatus;
@@ -224,12 +230,14 @@ private:
     double m_lastDigitalIo=-1,m_lastDigitalIoPoll=-1;
     tt::RollHoldStatus m_rollHold;
     double m_lastRollHold=-1,m_lastRollHoldPoll=-1,m_rollHoldStartRequested=-1;
+    double m_ch2RollHoldLockCheck=-1;
+    QString m_ch2RollHoldLockHint;
     double m_lastRollHoldGainStatus=-1,m_lastRollHoldExtendedStatus=-1,m_lastRollHoldWideStatus=-1,m_lastRollHoldTuningStatus=-1;
-    int m_nextRollHoldProbe=5;
-    double m_lastRollHoldTuningProbe=-1;
+    double m_lastRollHoldPreviewStatus=-1;
+    int m_nextRollHoldProbe=6;
+    double m_lastRollHoldTuningProbe=-1,m_lastRollHoldPreviewProbe=-1;
     int m_rollHoldRequestedAxis=-1,m_rollHoldPanelAxis=-1;
-    int m_rollHoldInputsAxis=-1;
-    bool m_rollHoldInputsV5=false;
+    int m_rollHoldInputsAxis=-1,m_rollHoldInputsVersion=0;
     struct DualRollHoldAxis {
         tt::RollHoldStatus status;
         double received=-1,startRequested=-1;
@@ -240,7 +248,8 @@ private:
     std::array<double,3> m_rollHoldKpPerSecond{{1.0,1.0,1.0}};
     struct RollHoldTuningUi {
         tt::RollHoldTuning draft,confirmed,submitted;
-        bool initialized=false,previousRejected=false;
+        bool initialized=false,previousRejected=false,submittedPreview=false,revisionKnown=false;
+        quint32 confirmedRevision=0;
         double requested=-1;
         quint32 previousTick=0;
         QString result;
@@ -272,10 +281,12 @@ private:
     QComboBox *m_rollHoldAxisChoice,*m_rollHoldDirection;
     QGroupBox *m_rollHoldMapping;
     std::array<QComboBox *,3> m_rollHoldAttitudeChoices{};
-    std::array<QDoubleSpinBox *,6> m_rollHoldInputs{};
+    std::array<QDoubleSpinBox *,7> m_rollHoldInputs{};
     QDoubleSpinBox *m_rollHoldRate,*m_rollHoldKp;
     QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold,*m_applyRollHoldTuning;
     QLabel *m_rollHoldStatus,*m_rollHoldHint,*m_rollHoldTuningStatus;
+    QPushButton *m_queryRollHoldFlash,*m_saveRollHoldFlash;
+    QLabel *m_rollHoldFlashStatus;
     QWidget *m_digitalIoView;
     QTableWidget *m_digitalIoTable;
     QPushButton *m_readDigitalIo;

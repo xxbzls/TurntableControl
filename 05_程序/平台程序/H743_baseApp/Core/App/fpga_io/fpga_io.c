@@ -505,8 +505,8 @@ int FPGA_IO_Init(void)
 
 static uint32_t fpga_io_enc_position_count(uint8_t ch, uint32_t raw)
 {
-    if (FPGA_IO_CH0_BISS18_NORMALIZE && ch == 0u) {
-        raw = (raw & FPGA_IO_CH0_BISS_POSITION_MASK) << FPGA_IO_CH0_BISS_TO_CONTROL_SHIFT;
+    if ((FPGA_IO_CH0_BISS18_NORMALIZE && ch == 0u) || (FPGA_IO_CH2_BISS18_NORMALIZE && ch == 2u)) {
+        raw = (raw & FPGA_IO_BISS_POSITION_MASK) << FPGA_IO_BISS_TO_CONTROL_SHIFT;
     }
     if ((FPGA_IO_CH2_ZERO_COUNT != 0u || FPGA_IO_CH2_REVERSE_COORDINATE) && ch == 2u) {
         raw = FPGA_IO_CH2_REVERSE_COORDINATE ? FPGA_IO_CH2_ZERO_COUNT - raw :
@@ -530,6 +530,22 @@ static int fpga_io_sample_is_new(uint8_t ch, uint16_t status, uint16_t seq)
 {
     return FPGA_IO_ENC_StatusValid(status) &&
            (!enc_has_sample[ch] || seq != enc_cache[ch].sample_seq);
+}
+
+static void fpga_io_publish_closed_loop_sample(uint8_t ch, uint32_t raw, uint16_t seq)
+{
+    FPGA_IO_Enc_t *const cache = &enc_cache[ch];
+    if (FPGA_IO_CH2_BISS18_NORMALIZE && ch == 2u && raw > FPGA_IO_BISS_POSITION_MASK) {
+        /* A wider word is outside the selected native format. Keep the last good position. */
+        cache->online = 0u;
+        return;
+    }
+    cache->position = fpga_io_enc_position_count(ch, raw);
+    cache->sample_seq = seq;
+    cache->new_sample = 1u;
+    enc_has_sample[ch] = 1u;
+    enc_fresh_mask |= (uint8_t)(1u << ch);
+    cache->online = 1u;
 }
 
 /* 简化对照版本：读取三路编码器的单圈位置及采集正确性相关信息。
@@ -575,22 +591,20 @@ static void fpga_io_enc_snapshot_service_simple(void)
 
         cache->status = status;
         cache->error_count = error_count;
-        if (fpga_io_closed_loop_channel(ch) ? fpga_io_sample_is_new(ch, status, seq) :
-                       ((status & (1u << 3)) != 0u && seq != cache->sample_seq)) {
-            const uint32_t raw = (uint32_t)FPGA_FMC_READ(base) |
-                                 ((uint32_t)FPGA_FMC_READ((uint16_t)(base + 1u)) << 16);
-            cache->position = fpga_io_enc_position_count(ch, raw);
-            cache->sample_seq = seq;
-            cache->new_sample = 1u;
-            if (fpga_io_closed_loop_channel(ch)) {
-                enc_has_sample[ch] = 1u;
-                enc_fresh_mask |= (uint8_t)(1u << ch);
-                cache->online = 1u;
-            }
-        }
         if (fpga_io_closed_loop_channel(ch)) {
-            if (!FPGA_IO_ENC_StatusValid(status)) cache->online = 0u;
+            if (fpga_io_sample_is_new(ch, status, seq)) {
+                const uint32_t raw = (uint32_t)FPGA_FMC_READ(base) |
+                                     ((uint32_t)FPGA_FMC_READ((uint16_t)(base + 1u)) << 16);
+                fpga_io_publish_closed_loop_sample(ch, raw, seq);
+            } else if (!FPGA_IO_ENC_StatusValid(status)) cache->online = 0u;
         } else {
+            if ((status & (1u << 3)) != 0u && seq != cache->sample_seq) {
+                const uint32_t raw = (uint32_t)FPGA_FMC_READ(base) |
+                                     ((uint32_t)FPGA_FMC_READ((uint16_t)(base + 1u)) << 16);
+                cache->position = fpga_io_enc_position_count(ch, raw);
+                cache->sample_seq = seq;
+                cache->new_sample = 1u;
+            }
             cache->online = (uint8_t)((status & 0x0003u) == 0x0003u);
         }
     }
@@ -667,12 +681,7 @@ static void fpga_io_enc_auto_window_service(void)
                 /* Fault status is visible immediately. The feedback value always
                  * stays in the calibrated coordinate, including through faults. */
                 if (fpga_io_sample_is_new(ch, stu[ch], squ[ch])) {
-                    cache->position = fpga_io_enc_position_count(ch, pos[ch]);
-                    cache->sample_seq = squ[ch];
-                    cache->new_sample = 1u;
-                    enc_has_sample[ch] = 1u;
-                    enc_fresh_mask |= (uint8_t)(1u << ch);
-                    cache->online = 1u;
+                    fpga_io_publish_closed_loop_sample(ch, pos[ch], squ[ch]);
                 } else if (!FPGA_IO_ENC_StatusValid(stu[ch])) cache->online = 0u;
             } else {
                 cache->position = pos[ch];

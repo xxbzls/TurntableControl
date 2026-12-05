@@ -22,6 +22,7 @@
 #define PID_JOURNAL_MAGIC 0x504a4e4cu
 #define PID_JOURNAL_RECORD 0x504a5200u
 #define PID_JOURNAL_VERSION 1u
+#define PID_JOURNAL_VERSION_ROLL_HOLD 2u
 #define PID_FLASH_WORD_BYTES 32u
 #define PID_JOURNAL_BYTES ((1u+PID_STORE_JOURNAL_CAPACITY)*PID_STORE_JOURNAL_ENTRY_BYTES)
 typedef char PIDStore_FloatMustBe32Bits[(sizeof(float)==4u)?1:-1];
@@ -79,6 +80,16 @@ static int valid_protection(const PIDStore_AxisSettings *settings){
         if(threshold>((flags&(1u<<i))?TT_PROTECTION_THRESHOLD_MAX:0u))return 0;
     }
     return 1;
+}
+static int valid_roll_hold_tuning(const PIDStore_RollHoldTuning *tuning){
+    return tuning->rate_limit_tenths>0u&&tuning->rate_limit_tenths<=TT_ROLL_HOLD_RATE_MAX_TENTHS&&
+           tuning->kp_tenths>0u&&tuning->kp_tenths<=TT_ROLL_HOLD_KP_MAX_TENTHS&&
+           tuning->near_boost_tenths<=TT_ROLL_HOLD_TUNING_MAX_TENTHS&&
+           tuning->accel_tenths>0u&&tuning->accel_tenths<=TT_ROLL_HOLD_TUNING_MAX_TENTHS&&
+           tuning->brake_tenths>0u&&tuning->brake_tenths<=TT_ROLL_HOLD_TUNING_MAX_TENTHS&&
+           tuning->brake_slew_tenths>0u&&tuning->brake_slew_tenths<=TT_ROLL_HOLD_TUNING_MAX_TENTHS&&
+           tuning->brake_tenths<=2u*tuning->brake_slew_tenths&&
+           (tuning->preview_ms<=TT_ROLL_HOLD_PREVIEW_MAX_MS||tuning->preview_ms==PID_STORE_PREVIEW_DEFAULT);
 }
 static void encode_axis_words(uint32_t *words,const PIDStore_AxisSettings *settings,int have_coordinates){
     if(!settings->directions.da)return;
@@ -237,6 +248,15 @@ static int encode_payload(uint8_t section,const float pid[6],
         if(!valid_directions(settings->directions))return 0;
         payload[0]=pack_directions(settings->directions);
         return 1;
+    case PID_STORE_SECTION_ROLL_HOLD: {
+        const PIDStore_RollHoldTuning *const tuning=&settings->roll_hold_tuning;
+        if(!valid_roll_hold_tuning(tuning))return 0;
+        payload[0]=tuning->rate_limit_tenths|((uint32_t)tuning->kp_tenths<<16);
+        payload[1]=tuning->near_boost_tenths|((uint32_t)tuning->accel_tenths<<16);
+        payload[2]=tuning->brake_tenths|((uint32_t)tuning->brake_slew_tenths<<16);
+        payload[3]=tuning->preview_ms;
+        return 1;
+    }
     default:
         return 0;
     }
@@ -267,6 +287,9 @@ static void copy_section(PIDStore_Config *config,unsigned index,uint8_t section,
     case PID_STORE_SECTION_DIRECTIONS:
         axis->directions=settings->directions;
         break;
+    case PID_STORE_SECTION_ROLL_HOLD:
+        axis->roll_hold_tuning=settings->roll_hold_tuning;
+        break;
     default:
         break;
     }
@@ -296,6 +319,14 @@ static int load_section(PIDStore_Config *config,unsigned index,uint8_t section,c
         settings.directions.da=(uint8_t)payload[0];
         settings.directions.measurement=(uint8_t)(payload[0]>>8);
         break;
+    case PID_STORE_SECTION_ROLL_HOLD:
+        settings.roll_hold_tuning=(PIDStore_RollHoldTuning){
+            .rate_limit_tenths=(uint16_t)payload[0],.kp_tenths=(uint16_t)(payload[0]>>16),
+            .near_boost_tenths=(uint16_t)payload[1],.accel_tenths=(uint16_t)(payload[1]>>16),
+            .brake_tenths=(uint16_t)payload[2],.brake_slew_tenths=(uint16_t)(payload[2]>>16),
+            .preview_ms=(uint8_t)payload[3]
+        };
+        break;
     default:
         return 0;
     }
@@ -311,7 +342,7 @@ static int cell_key(const uint32_t cell[16],unsigned *index,uint8_t *section){
     *index=(unsigned)((cell[0]>>5)&1u);
     *section=(uint8_t)(cell[0]&0x0fu);
     return cell[0]==record_key(*index,*section)&&
-           *section>=PID_STORE_SECTION_PID&&*section<=PID_STORE_SECTION_DIRECTIONS;
+           *section>=PID_STORE_SECTION_PID&&*section<=PID_STORE_SECTION_ROLL_HOLD;
 }
 
 typedef struct {
@@ -323,7 +354,9 @@ typedef struct {
 
 static int scan_journal(uint8_t slot,const uint32_t header[16],PIDStore_Slot *result){
     const uint32_t sections=header[3];
-    if(header[1]!=PID_JOURNAL_VERSION||!sections||(sections&~0x3ffu)||
+    const unsigned section_count=header[1]==PID_JOURNAL_VERSION_ROLL_HOLD?PID_STORE_SECTION_ROLL_HOLD:
+                                 header[1]==PID_JOURNAL_VERSION?PID_STORE_SECTION_DIRECTIONS:0u;
+    if(!section_count||!sections||(sections>>(2u*section_count))||
        header[4]||header[5]||header[6]||header[7]||!cell_is_committed(header,header[2]))return 0;
     result->generation=header[2];
     result->journal=1u;
@@ -333,8 +366,8 @@ static int scan_journal(uint8_t slot,const uint32_t header[16],PIDStore_Slot *re
     /* The activation header describes the mandatory prefix. If any snapshot
      * record is lost, fall back to the other sector as a whole. */
     for(unsigned index=0u;index<2u;++index){
-        for(uint8_t section=PID_STORE_SECTION_PID;section<=PID_STORE_SECTION_DIRECTIONS;++section){
-            if(!(sections&((uint32_t)section_bit(section)<<(5u*index))))continue;
+        for(uint8_t section=PID_STORE_SECTION_PID;section<=section_count;++section){
+            if(!(sections&((uint32_t)section_bit(section)<<(section_count*index))))continue;
             if(!PIDFlash_ReadAt(slot,cell_offset(cursor),cell,sizeof(cell))||
                cell[0]!=record_key(index,section)||cell[1]!=result->generation||
                !cell_is_committed(cell,cell[1])||
@@ -459,9 +492,11 @@ static int activate_sector(uint8_t slot,const PIDStore_Config *config,uint32_t g
                            unsigned *next){
     uint32_t header[16]={0};
     unsigned cursor=0u;
+    const int have_roll_hold=(config->sections[0]|config->sections[1])&section_bit(PID_STORE_SECTION_ROLL_HOLD);
+    const unsigned section_count=have_roll_hold?PID_STORE_SECTION_ROLL_HOLD:PID_STORE_SECTION_DIRECTIONS;
     if(!PIDFlash_Erase(slot))return 0;
     for(unsigned index=0u;index<2u;++index){
-        for(uint8_t section=PID_STORE_SECTION_PID;section<=PID_STORE_SECTION_DIRECTIONS;++section){
+        for(uint8_t section=PID_STORE_SECTION_PID;section<=section_count;++section){
             if(!(config->sections[index]&section_bit(section)))continue;
             uint32_t payload[6];
             if(!encode_payload(section,config->pid[index],&config->axis[index],payload)||
@@ -469,8 +504,8 @@ static int activate_sector(uint8_t slot,const PIDStore_Config *config,uint32_t g
             ++cursor;
         }
     }
-    header[0]=PID_JOURNAL_MAGIC;header[1]=PID_JOURNAL_VERSION;
-    header[2]=generation;header[3]=config->sections[0]|((uint32_t)config->sections[1]<<5);
+    header[0]=PID_JOURNAL_MAGIC;header[1]=have_roll_hold?PID_JOURNAL_VERSION_ROLL_HOLD:PID_JOURNAL_VERSION;
+    header[2]=generation;header[3]=config->sections[0]|((uint32_t)config->sections[1]<<section_count);
     if(!write_cell(slot,0u,header,generation))return 0;
     *next=cursor;
     return 1;
