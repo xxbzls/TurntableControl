@@ -84,7 +84,6 @@ private:
     void ingestCapture(const tt::CaptureChunk &data);
     void finishCaptureExport(const QString &error=QString());
     QWidget *buildContractTab();
-    QWidget *buildEncoderTab();
     void refreshPorts();
     void changeProfile();
     void connectSerial();
@@ -145,6 +144,7 @@ private:
     QLabel *m_angleLimitFeedback,*m_angleLimitAlarm;
     std::array<QLabel *,2> m_limitReadbacks;
     QTabWidget *m_controlTabs;
+    QWidget *m_rollHoldControlPage;
     QScrollArea *m_tuningScroll;
     int m_angleLimitTabIndex=-1;
     struct ProtectionInput { double value=0; bool enabled=false; };
@@ -217,6 +217,9 @@ private:
         QVector<PlotSample> debugSamples;
         tt::DebugData debugLatest;
         double lastDebug=-1;
+        double lastMovingFeedback=-1;
+        double rollExitRequested=-1,rollExitConfirmed=-1;
+        bool rollExitSent=false;
         quint64 requiredFeedbackGeneration=0;
         tt::ActualParameters actual;
         double lastActual=-1;
@@ -233,9 +236,9 @@ private:
     double m_ch2RollHoldLockCheck=-1;
     QString m_ch2RollHoldLockHint;
     double m_lastRollHoldGainStatus=-1,m_lastRollHoldExtendedStatus=-1,m_lastRollHoldWideStatus=-1,m_lastRollHoldTuningStatus=-1;
-    double m_lastRollHoldPreviewStatus=-1;
-    int m_nextRollHoldProbe=6;
-    double m_lastRollHoldTuningProbe=-1,m_lastRollHoldPreviewProbe=-1;
+    double m_lastRollHoldPreviewStatus=-1,m_lastRollHoldEngageStatus=-1;
+    int m_nextRollHoldProbe=7;
+    double m_lastRollHoldTuningProbe=-1,m_lastRollHoldPreviewProbe=-1,m_lastRollHoldEngageProbe=-1;
     int m_rollHoldRequestedAxis=-1,m_rollHoldPanelAxis=-1;
     int m_rollHoldInputsAxis=-1,m_rollHoldInputsVersion=0;
     struct DualRollHoldAxis {
@@ -248,7 +251,7 @@ private:
     std::array<double,3> m_rollHoldKpPerSecond{{1.0,1.0,1.0}};
     struct RollHoldTuningUi {
         tt::RollHoldTuning draft,confirmed,submitted;
-        bool initialized=false,previousRejected=false,submittedPreview=false,revisionKnown=false;
+        bool initialized=false,previousRejected=false,submittedPreview=false,submittedEngage=false,revisionKnown=false;
         quint32 confirmedRevision=0;
         double requested=-1;
         quint32 previousTick=0;
@@ -281,7 +284,7 @@ private:
     QComboBox *m_rollHoldAxisChoice,*m_rollHoldDirection;
     QGroupBox *m_rollHoldMapping;
     std::array<QComboBox *,3> m_rollHoldAttitudeChoices{};
-    std::array<QDoubleSpinBox *,7> m_rollHoldInputs{};
+    std::array<QDoubleSpinBox *,8> m_rollHoldInputs{};
     QDoubleSpinBox *m_rollHoldRate,*m_rollHoldKp;
     QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold,*m_applyRollHoldTuning;
     QLabel *m_rollHoldStatus,*m_rollHoldHint,*m_rollHoldTuningStatus;
@@ -313,9 +316,6 @@ private:
     QPlainTextEdit *m_log,*m_preview;
     QComboBox *m_rawOpcode[3];
     QDoubleSpinBox *m_rawP1[3],*m_rawP2[3];
-    QSpinBox *m_encChannel,*m_encBits,*m_encDivider,*m_encPeriod;
-    QComboBox *m_encProtocol;
-    QCheckBox *m_encAuto,*m_encConfirm;
     PlotWidget *m_plots[4];
     PlotWidget *m_debugPlots[3];
 };

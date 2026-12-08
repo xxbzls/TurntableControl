@@ -20,9 +20,16 @@ constexpr quint16 encoderValidBits=(1u<<0)|(1u<<1)|(1u<<3);
 constexpr quint16 encoderFaultBits=(1u<<4)|(1u<<9);
 constexpr qint64 positionHoldQualificationMs=10000;
 constexpr double insFreshSeconds=.5;
+constexpr double insNumbersPeriodSeconds=1.0;
 constexpr double insGapSeconds=.15;
 constexpr int insPlotCapacity=16000;
 constexpr int rollHoldMotionMode=10;
+constexpr int parkingMotionMode=9;
+constexpr quint8 axisMovingMask=0x10;
+constexpr quint8 axisAlarmMask=0x80;
+constexpr double displayMotionWindowSeconds=.12;
+constexpr double displayMotionStartDeg=.018;
+constexpr double displayMotionStopDeg=.010;
 constexpr double reportTargetRounding=0.0000051; // DF 单圈角度取整至 1e-5°。
 QString number(double value,int digits=6){return std::isfinite(value)?QString::number(value,'f',digits):dash;}
 QString axisName(int axis){return axis==0?QStringLiteral("方位轴 CH0"):QStringLiteral("横滚轴 CH2");}
@@ -60,36 +67,61 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
             m_overshootInfo->setStyleSheet("color:#52677c;border:0");box->addWidget(m_overshootInfo);
         }
     }
+    m_attitudeReadouts=new QWidget;
+    m_attitudeReadouts->setObjectName("dashboardAttitudeReadouts");
+    auto *sourceColumns=new QHBoxLayout(m_attitudeReadouts);
+    sourceColumns->setContentsMargins(0,0,0,0);
+    sourceColumns->setSpacing(8);
+    layout->addWidget(m_attitudeReadouts);
+
+    auto *insReadout=new QFrame;
+    insReadout->setObjectName("dashboardInsReadout");
+    insReadout->setMinimumWidth(166);
+    insReadout->setStyleSheet("QFrame#dashboardInsReadout{background:#edf3f9;border-radius:5px;}");
+    auto *insColumn=new QVBoxLayout(insReadout);
+    insColumn->setContentsMargins(10,6,10,6);
+    insColumn->setSpacing(4);
+    auto *insHeading=new QLabel(QStringLiteral("惯导姿态"));
+    insHeading->setStyleSheet("color:#173b61;font-weight:600");
+    insColumn->addWidget(insHeading);
     m_insValues=new QLabel;
     m_insValues->setObjectName("dashboardInsValues");
     m_insValues->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_insValues->setToolTip(QStringLiteral("数字每秒显示一次最新的有效惯导姿态。"));
     m_insValues->setStyleSheet("color:#173b61;font-size:16px;font-weight:600");
-    layout->addWidget(m_insValues);
+    m_insValues->setAlignment(Qt::AlignLeft|Qt::AlignTop);
+    m_insValues->setWordWrap(true);
+    insColumn->addWidget(m_insValues,1);
+    sourceColumns->addWidget(insReadout,1);
+
     m_platformAxisReadouts=new QFrame;
     m_platformAxisReadouts->setObjectName("dashboardPlatformAxisReadouts");
     m_platformAxisReadouts->setStyleSheet("QFrame#dashboardPlatformAxisReadouts{background:#edf3f9;border-radius:5px;}");
     auto *axisReadouts=new QGridLayout(m_platformAxisReadouts);
-    axisReadouts->setContentsMargins(8,4,8,4);
+    axisReadouts->setContentsMargins(10,6,10,6);
     axisReadouts->setVerticalSpacing(2);
     axisReadouts->setColumnStretch(1,1);
     axisReadouts->setColumnStretch(2,1);
-    axisReadouts->addWidget(new QLabel(QStringLiteral("执行轴反馈")),0,0);
-    axisReadouts->addWidget(new QLabel(QStringLiteral("角度（1秒平均） / °")),0,1);
-    axisReadouts->addWidget(new QLabel(QStringLiteral("速度（1秒平均） / °/s")),0,2);
+    auto *encoderHeading=new QLabel(QStringLiteral("编码器反馈（1 秒平均）"));
+    encoderHeading->setStyleSheet("color:#173b61;font-weight:600");
+    axisReadouts->addWidget(encoderHeading,0,0,1,3);
+    axisReadouts->addWidget(new QLabel(QStringLiteral("执行轴")),1,0);
+    axisReadouts->addWidget(new QLabel(QStringLiteral("角度 / °")),1,1,Qt::AlignRight);
+    axisReadouts->addWidget(new QLabel(QStringLiteral("速度 / °/s")),1,2,Qt::AlignRight);
     for(int axis:{0,2}){
         const int row=axis/2;
         auto *axisLabel=new QLabel(axisName(axis));
         axisLabel->setStyleSheet("color:#52677c");
-        axisReadouts->addWidget(axisLabel,row+1,0);
+        axisReadouts->addWidget(axisLabel,row+2,0);
         for(int column=0;column<2;++column){
             auto *value=new QLabel(dash);
             value->setTextInteractionFlags(Qt::TextSelectableByMouse);
             value->setStyleSheet("color:#173b61;font-size:16px;font-weight:600");
-            axisReadouts->addWidget(value,row+1,column+1);
+            axisReadouts->addWidget(value,row+2,column+1,Qt::AlignRight);
             m_platformAxisValues[row][column]=value;
         }
     }
-    layout->addWidget(m_platformAxisReadouts);
+    sourceColumns->addWidget(m_platformAxisReadouts,2);
     m_liveStatus=new QLabel;m_liveStatus->setObjectName("dashboardLiveStatus");m_liveStatus->setWordWrap(true);layout->addWidget(m_liveStatus);
     auto *options=new QHBoxLayout;
     auto *parameterDisclosure=new QToolButton;
@@ -158,10 +190,10 @@ void DebugDashboard::setTask(int task){if(task>=PositionTask&&task<=InsAttitudeT
 void DebugDashboard::updateTask(){
     const bool attitude=m_task->currentIndex()==InsAttitudeTask;
     const bool velocity=m_task->currentIndex()==VelocityTask;
-    m_axisTitle->setText(attitude?QStringLiteral("惯导姿态"):axisName(m_axis));
+    m_axisTitle->setText(axisName(m_axis));
+    m_axisTitle->setVisible(!attitude);
     m_motionCards->setVisible(!attitude);
-    m_insValues->setVisible(attitude);
-    m_platformAxisReadouts->setVisible(attitude);
+    m_attitudeReadouts->setVisible(attitude);
     m_statisticsPanel->setVisible(!attitude);
     m_errorChoice->setVisible(!velocity&&!attitude);
     m_positionDropouts->setVisible(!velocity&&!attitude);
@@ -197,7 +229,8 @@ void DebugDashboard::updateTask(){
 void DebugDashboard::ingestTelemetry(const tt::Telemetry &data,double hostTime){
     if(!data.hasStatus)return;
     for(int a:{0,2}){auto &axis=m_axes[a];const int mode=data.status[a]&15;
-        if(axis.lastStatus<0||mode!=(axis.status&15)){
+        const bool newMode=axis.lastStatus<0||mode!=(axis.status&15);
+        if(newMode){
             if(mode==rollHoldMotionMode)axis.task=InsAttitudeTask;
             else if(mode==0||mode==1)axis.task=mode;
             if(a==m_axis)setTask(axis.task);
@@ -207,13 +240,43 @@ void DebugDashboard::ingestTelemetry(const tt::Telemetry &data,double hostTime){
         else if(axis.lastStatus>=0&&hostTime-axis.lastStatus>.5)
             axis.positionHold.arrivedSinceMs=-1;
         if(mode!=0||!(data.status[a]&32))axis.positionStatistics.restartOnPosition=true;
+        // Estimate movement for display from a short span of encoder angles in
+        // stabilization/parking. Keep the original status for all control checks.
+        const bool useMotionDisplay=(mode==rollHoldMotionMode||mode==parkingMotionMode)&&
+            !(data.status[a]&axisAlarmMask)&&std::isfinite(data.position[a]);
+        if(newMode||!useMotionDisplay||axis.motionSamples.isEmpty()||
+           hostTime<axis.lastStatus||hostTime-axis.lastStatus>.25){
+            axis.motionSamples.clear();
+            axis.displayMoving=(data.status[a]&axisMovingMask)!=0;
+        }
+        if(useMotionDisplay){
+            auto &samples=axis.motionSamples;
+            if(!samples.isEmpty()&&hostTime==samples.last().time)samples.last().position=data.position[a];
+            else samples.append({hostTime,data.position[a]});
+            while(samples.size()>1&&hostTime-samples[1].time>=displayMotionWindowSeconds)samples.removeFirst();
+            double minimum=0.0,maximum=0.0;
+            for(const auto &sample:samples){
+                const double offset=tt::wrap180(sample.position-data.position[a]);
+                minimum=qMin(minimum,offset);
+                maximum=qMax(maximum,offset);
+            }
+            const double span=maximum-minimum;
+            if(span>=displayMotionStartDeg)axis.displayMoving=true;
+            else if(span<=displayMotionStopDeg&&hostTime-samples.first().time>=displayMotionWindowSeconds)
+                axis.displayMoving=false;
+        }
         axis.status=data.status[a];axis.lastStatus=hostTime;}
+}
+quint8 DebugDashboard::displayStatus(int axis) const{
+    const auto &readback=m_axes[axis];
+    if(readback.motionSamples.isEmpty())return readback.status;
+    return quint8((readback.status&~axisMovingMask)|(readback.displayMoving?axisMovingMask:0));
 }
 void DebugDashboard::clearInsAttitude(){
     m_insPlots.clear();
     m_insClock={};
     m_insLatest={};
-    m_lastInsFrame=-1;
+    m_lastInsFrame=m_lastInsNumbers=-1;
     m_insGap=false;
 }
 void DebugDashboard::ingestInsAttitude(const tt::InsAttitudeStatus &data,double hostTime){
@@ -224,7 +287,7 @@ void DebugDashboard::ingestInsAttitude(const tt::InsAttitudeStatus &data,double 
         return;
     }
     const double time=m_insClock.map(data.tick)*.001;
-    if(m_insClock.reset)m_insPlots.clear();
+    if(m_insClock.reset){m_insPlots.clear();m_lastInsNumbers=-1;}
     if(!m_insPlots.isEmpty()){
         const double lastTime=m_insPlots.last().time;
         if(time<=lastTime)return;
@@ -389,11 +452,14 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
     const bool attitude=m_task->currentIndex()==InsAttitudeTask;
     if(attitude){
         const bool fresh=connected&&m_lastInsFrame>=0&&hostTime-m_lastInsFrame<=insFreshSeconds;
-        if(fresh&&m_insLatest.valid){
-            m_insValues->setText(QStringLiteral("横滚 %1° · 俯仰 %2°").arg(number(m_insLatest.rollDeg),number(m_insLatest.pitchDeg)));
-        }else{
-            m_insValues->setText(m_lastInsFrame<0?QStringLiteral("等待主板惯导姿态数据"):
-                fresh?QStringLiteral("惯导姿态暂不可用"):QStringLiteral("惯导反馈已超时，曲线为历史数据"));
+        if(!fresh||!m_insLatest.valid){
+            m_lastInsNumbers=-1;
+            const QString message=m_lastInsFrame<0?QStringLiteral("等待主板惯导姿态数据"):
+                fresh?QStringLiteral("惯导姿态暂不可用"):QStringLiteral("惯导反馈已超时，曲线为历史数据");
+            if(m_insValues->text()!=message)m_insValues->setText(message);
+        }else if(m_lastInsNumbers<0||hostTime-m_lastInsNumbers>=insNumbersPeriodSeconds){
+            m_lastInsNumbers=hostTime;
+            m_insValues->setText(QStringLiteral("横滚 %1°\n俯仰 %2°").arg(number(m_insLatest.rollDeg),number(m_insLatest.pitchDeg)));
         }
         for(int shaft:{0,2}){
             const auto &readback=m_axes[shaft];
@@ -415,7 +481,7 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
         m_values[2]->setText(positionMode&&debug?number(tt::wrap180(debug->target-debug->rawPosition[m_axis]*360./33554432.)):dash);
         m_values[3]->setText(debug?number(debug->output):dash);
     }
-    const QString basicStatus=statusLive?tt::statusText(axis.status):QStringLiteral("基本状态待回传");
+    const QString basicStatus=statusLive?tt::statusText(displayStatus(m_axis)):QStringLiteral("基本状态待回传");
     QString status;
     QString diagnostics;
     if(debug){
@@ -545,6 +611,7 @@ void DebugDashboard::clearAxis(int axis){
     auto &state=m_axes[axis];
     state.rows.clear();
     state.plots.clear();
+    state.motionSamples.clear();
     state.haveTick=false;
     state.elapsedMs=0;
     state.clock={};

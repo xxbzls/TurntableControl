@@ -1679,6 +1679,7 @@ void FirmwareTests::rollHoldRejectsMovingAxis(){
     const auto start=rollHoldCommand(TT_ROLL_HOLD_START,1);
     for(int n=0;n<100;++n)rollTick(.2f,4);
     actuator.vel_dps=.2f;
+    setPosition(rollTestAxis,.01);
     rollTick(.2f,4,start);
     QCOMPARE(takeRollReply().reason,quint8(TT_ROLL_HOLD_CH2_NOT_READY));
     QCOMPARE(actuator.enabled,uint8_t(0));

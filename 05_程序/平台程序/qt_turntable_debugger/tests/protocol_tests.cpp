@@ -238,6 +238,30 @@ void ProtocolTests::rollHoldTuningRequestVectors(){
         QVERIFY(tt::buildRollHoldTuningUpdate(2,invalid,true).isEmpty());
         QVERIFY(tt::buildRollHoldTuningStart(2,0,tt::RollHoldPitch,invalid,true).isEmpty());
     }
+    const auto v7Query=tt::buildRollHoldTuningQuery(true,true);
+    QCOMPARE(v7Query.size(),26);
+    QCOMPARE(quint8(v7Query[3]),quint8(7));
+    QCOMPARE(quint8(v7Query[25]),tt::sum(v7Query,2,25));
+    tuning.engageSpeedTenths=tt::RollHoldDefaultEngageSpeedTenths;
+    const auto v7Update=tt::buildRollHoldTuningUpdate(0,tuning,true,true);
+    QCOMPARE(v7Update.size(),26);
+    QCOMPARE(quint8(v7Update[3]),quint8(7));
+    QCOMPARE(qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(v7Update.constData()+23)),quint16(50));
+    QCOMPARE(quint8(v7Update[25]),tt::sum(v7Update,2,25));
+    const auto v7Start=tt::buildRollHoldTuningStart(2,0,tt::RollHoldPitch,tuning,true,true);
+    QCOMPARE(v7Start.size(),26);
+    QCOMPARE(quint8(v7Start[3]),quint8(7));
+    QCOMPARE(qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(v7Start.constData()+23)),quint16(50));
+    for(const int engageTenths:{-1,tt::RollHoldMaxEngageSpeedTenths+1}){
+        auto invalid=tuning;
+        invalid.engageSpeedTenths=engageTenths;
+        QVERIFY(tt::buildRollHoldTuningUpdate(2,invalid,true,true).isEmpty());
+        QVERIFY(tt::buildRollHoldTuningStart(2,0,tt::RollHoldPitch,invalid,true,true).isEmpty());
+    }
+    tuning.engageSpeedTenths=0;
+    QVERIFY(!tt::buildRollHoldTuningUpdate(2,tuning,true,true).isEmpty());
+    tuning.engageSpeedTenths=tt::RollHoldMaxEngageSpeedTenths;
+    QVERIFY(!tt::buildRollHoldTuningUpdate(2,tuning,true,true).isEmpty());
     QVERIFY(tt::buildRollHoldTuningStart(0,0,tt::RollHoldRoll,tuning).isEmpty());
     QVERIFY(tt::buildRollHoldTuningStart(1,0,2,tuning).isEmpty());
     QVERIFY(tt::buildRollHoldTuningUpdate(1,tuning).isEmpty());
@@ -331,6 +355,23 @@ void ProtocolTests::rollHoldTuningStatusAndRecovery(){
     QCOMPARE(recovered[2].rollHold.tuning.previewMs,tt::RollHoldPreviewMaxMs);
     QCOMPARE(recovered[3].rollHold.protocolVersion,quint8(6));
     QCOMPARE(recovered[3].rollHold.tuning.previewMs,0);
+
+    QByteArray v7=preview;
+    v7.resize(39);
+    v7[3]=char(7);
+    v7[4]=char(39);
+    v7[35]=char(12);
+    qToLittleEndian<quint16>(75,reinterpret_cast<uchar *>(v7.data()+36));
+    v7[38]=char(tt::sum(v7,2,38));
+    auto badV7Engage=v7;
+    qToLittleEndian<quint16>(tt::RollHoldMaxEngageSpeedTenths+1,reinterpret_cast<uchar *>(badV7Engage.data()+36));
+    badV7Engage[38]=char(tt::sum(badV7Engage,2,38));
+    tt::Parser v7Parser;
+    const auto v7Packets=v7Parser.feed(badV7Engage+v7);
+    QCOMPARE(v7Packets.size(),1);
+    QCOMPARE(v7Packets[0].rollHold.protocolVersion,quint8(7));
+    QCOMPARE(v7Packets[0].rollHold.tuning.previewMs,12);
+    QCOMPARE(v7Packets[0].rollHold.tuning.engageSpeedTenths,75);
 }
 void ProtocolTests::rollHoldStatusAndRecovery(){
     const auto frame=QByteArray::fromHex("a5a5e1011800010078563412000020c00000003e04030236");

@@ -20,15 +20,18 @@ constexpr int rollHoldTuningRequestSize=23;
 constexpr int rollHoldTuningStatusSize=36;
 constexpr int rollHoldPreviewRequestSize=24;
 constexpr int rollHoldPreviewStatusSize=37;
+constexpr int rollHoldEngageRequestSize=26;
+constexpr int rollHoldEngageStatusSize=39;
 
-bool validRollHoldTuning(const RollHoldTuning &tuning,bool withPreview) {
+bool validRollHoldTuning(const RollHoldTuning &tuning,bool withPreview,bool withEngageLimit) {
     return tuning.rateTenths>0&&tuning.rateTenths<=RollHoldMaxRateTenths&&
            tuning.kpTenths>0&&tuning.kpTenths<=RollHoldMaxKpTenths&&
            tuning.boostTenths>=0&&tuning.boostTenths<=RollHoldTuningMaxTenths&&
            tuning.accelTenths>=0&&tuning.accelTenths<=RollHoldTuningMaxTenths&&
            tuning.brakeTenths>=0&&tuning.brakeTenths<=RollHoldTuningMaxTenths&&
            tuning.slewTenths>=0&&tuning.slewTenths<=RollHoldTuningMaxTenths&&
-           (!withPreview||(tuning.previewMs>=0&&tuning.previewMs<=RollHoldPreviewMaxMs));
+           (!withPreview||(tuning.previewMs>=0&&tuning.previewMs<=RollHoldPreviewMaxMs))&&
+           (!withEngageLimit||(tuning.engageSpeedTenths>=0&&tuning.engageSpeedTenths<=RollHoldMaxEngageSpeedTenths));
 }
 
 bool validDirection(Direction direction) {
@@ -144,7 +147,8 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
                 if((version==1&&n==24)||(version==2&&n==25)||(version==3&&n==26)||(version==4&&n==28)||
                    (version==5&&n==rollHoldTuningStatusSize)||
-                   (version==6&&n==rollHoldPreviewStatusSize))size=n;
+                   (version==6&&n==rollHoldPreviewStatusSize)||
+                   (version==7&&n==rollHoldEngageStatusSize))size=n;
             }
             if(type==0xe4){
                 if(m_buffer.size()<6)break;
@@ -210,7 +214,8 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 d.protocolVersion=data[3];
                 d.extendedRange=d.protocolVersion>=3;
                 const bool tuning=d.protocolVersion>=5;
-                const bool withPreview=d.protocolVersion==6;
+                const bool withPreview=d.protocolVersion>=6;
+                const bool withEngageLimit=d.protocolVersion>=7;
                 const bool wide=d.protocolVersion>=4;
                 const unsigned knownFlags=RollHoldReady|RollHoldHasSample|RollHoldAxisCH0|RollHoldSelectableAxis|
                                           RollHoldDualAxis|RollHoldMeasurePitch|RollHoldRateConfig|
@@ -247,7 +252,8 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     d.tuning.brakeTenths=qFromLittleEndian<quint16>(data+31);
                     d.tuning.slewTenths=qFromLittleEndian<quint16>(data+33);
                     if(withPreview)d.tuning.previewMs=data[35];
-                    if(!validRollHoldTuning(d.tuning,withPreview)){discard(1);continue;}
+                    if(withEngageLimit)d.tuning.engageSpeedTenths=qFromLittleEndian<quint16>(data+36);
+                    if(!validRollHoldTuning(d.tuning,withPreview,withEngageLimit)){discard(1);continue;}
                 }
                 p.kind=Packet::RollHold;++m_stats.parameterFrames;
             }else if(type==0xdf){
@@ -630,9 +636,11 @@ QByteArray buildRollHoldWideQuery(){
     return b;
 }
 static QByteArray rollHoldTuningRequest(int action,int direction,int axis,int attitude,
-                                       const RollHoldTuning &tuning,bool withPreview){
-    QByteArray b(withPreview?rollHoldPreviewRequestSize:rollHoldTuningRequestSize,0);
-    b[0]=b[1]=char(0xa5);b[2]=char(0xe0);b[3]=withPreview?6:5;b[4]=char(b.size());
+                                       const RollHoldTuning &tuning,bool withPreview,bool withEngageLimit){
+    const bool usePreview=withPreview||withEngageLimit;
+    const int size=withEngageLimit?rollHoldEngageRequestSize:(usePreview?rollHoldPreviewRequestSize:rollHoldTuningRequestSize);
+    QByteArray b(size,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xe0);b[3]=withEngageLimit?7:(usePreview?6:5);b[4]=char(b.size());
     b[6]=char(action);b[7]=char(direction);b[8]=char(axis==0);b[9]=char(attitude);
     auto *payload=reinterpret_cast<uchar *>(b.data());
     qToLittleEndian<quint16>(quint16(tuning.rateTenths),payload+10);
@@ -641,21 +649,24 @@ static QByteArray rollHoldTuningRequest(int action,int direction,int axis,int at
     qToLittleEndian<quint16>(quint16(tuning.accelTenths),payload+16);
     qToLittleEndian<quint16>(quint16(tuning.brakeTenths),payload+18);
     qToLittleEndian<quint16>(quint16(tuning.slewTenths),payload+20);
-    if(withPreview)b[22]=char(tuning.previewMs);
+    if(usePreview)b[22]=char(tuning.previewMs);
+    if(withEngageLimit)qToLittleEndian<quint16>(quint16(tuning.engageSpeedTenths),payload+23);
     b[b.size()-1]=char(sum(b,2,b.size()-1));
     return b;
 }
-QByteArray buildRollHoldTuningQuery(bool withPreview){
-    return rollHoldTuningRequest(0,0,2,RollHoldRoll,{},withPreview);
+QByteArray buildRollHoldTuningQuery(bool withPreview,bool withEngageLimit){
+    return rollHoldTuningRequest(0,0,2,RollHoldRoll,{},withPreview,withEngageLimit);
 }
-QByteArray buildRollHoldTuningUpdate(int axis,const RollHoldTuning &tuning,bool withPreview){
-    if((axis!=0&&axis!=2)||!validRollHoldTuning(tuning,withPreview))return {};
-    return rollHoldTuningRequest(3,0,axis,RollHoldRoll,tuning,withPreview);
+QByteArray buildRollHoldTuningUpdate(int axis,const RollHoldTuning &tuning,bool withPreview,bool withEngageLimit){
+    if((axis!=0&&axis!=2)||!validRollHoldTuning(tuning,withPreview||withEngageLimit,withEngageLimit))return {};
+    return rollHoldTuningRequest(3,0,axis,RollHoldRoll,tuning,withPreview,withEngageLimit);
 }
-QByteArray buildRollHoldTuningStart(int direction,int axis,int attitude,const RollHoldTuning &tuning,bool withPreview){
+QByteArray buildRollHoldTuningStart(int direction,int axis,int attitude,const RollHoldTuning &tuning,
+                                    bool withPreview,bool withEngageLimit){
     if((axis!=0&&axis!=2)||(direction!=1&&direction!=2)||
-       (attitude!=RollHoldRoll&&attitude!=RollHoldPitch)||!validRollHoldTuning(tuning,withPreview))return {};
-    return rollHoldTuningRequest(1,direction,axis,attitude,tuning,withPreview);
+       (attitude!=RollHoldRoll&&attitude!=RollHoldPitch)||
+       !validRollHoldTuning(tuning,withPreview||withEngageLimit,withEngageLimit))return {};
+    return rollHoldTuningRequest(1,direction,axis,attitude,tuning,withPreview,withEngageLimit);
 }
 QByteArray buildDigitalStatusQuery(){
     QByteArray b(digitalQuerySize,0);

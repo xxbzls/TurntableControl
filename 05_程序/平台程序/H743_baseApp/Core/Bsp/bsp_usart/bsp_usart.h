@@ -53,5 +53,8 @@ uint8_t Uart_tx_busy(UartType uartType);
 /* 读取接收块，最多maxBufLen字节；未读尾部留到下次，0表示暂无数据。
  * HT/TC/IDLE只划分传输块，业务协议必须允许跨块增量解析。 */
 uint16_t Uart_rxData_get(UartType uartType, uint8_t *buf, uint16_t maxBufLen);
+/* 主动从循环DMA接收缓存提取已到达字节入队（内部关中断互斥，可在TIM1控制中断调用，
+ * 无需等待UART IDLE即可立即获取已收完的惯导帧）。 */
+void Uart_rxPoll(UartType uartType);
 
 #endif /* __BSP_USART_H */

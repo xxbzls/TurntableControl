@@ -177,6 +177,128 @@ private slots:
         VelCtrl_InitAxis(0);VelCtrl_SetShapeAxis(0,0);PosCtrl_InitAxis(0);VelCtrl_Init();PosCtrl_Init();Binary_Init();
     }
 
+#if FPGA_IO_CH0_BISS18_NORMALIZE && FPGA_IO_CH2_BISS18_NORMALIZE && !VEL_CTRL_CH0_AVERAGE_ENABLE
+    void stabilizationQualifiesNativeStandstill_data(){
+        QTest::addColumn<int>("axis");
+        QTest::addColumn<int>("failure");
+        QTest::addColumn<bool>("clockJitter");
+        QTest::newRow("CH0 dither across zero")<<0<<0<<false;
+        QTest::newRow("CH2 dither across zero")<<2<<0<<false;
+        QTest::newRow("CH0 dither with 2 ms FPGA tick gaps")<<0<<0<<true;
+        QTest::newRow("CH0 genuine motion")<<0<<1<<false;
+        QTest::newRow("CH0 stale sample")<<0<<2<<false;
+        QTest::newRow("CH0 invalid sample")<<0<<3<<false;
+    }
+    void stabilizationQualifiesNativeStandstill(){
+        QFETCH(int,axis);
+        QFETCH(int,failure);
+        QFETCH(bool,clockJitter);
+        const auto channel=uint8_t(axis);
+        auto &sample=axisEncoder(channel);
+        constexpr uint32_t step=1u<<FPGA_IO_BISS_TO_CONTROL_SHIFT;
+        const auto cycle=[&](int heldAxis=-1){
+            Binary_UpdateAttitudeInput(.04f,-.03f,4,appTick+1u);
+            axesFunctionCycle(heldAxis);
+        };
+        const auto nextDither=[&](int i){
+            if(clockJitter&&i%7==0){
+                cycle(axis); // Read the previous publication for one host tick.
+                ++sample.sample_seq; // The following poll can see the sequence advance twice.
+            }
+            sample.position=(i%2)?0u:(0u-step)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+            cycle();
+        };
+        for(int i=0;i<120;++i)nextDither(i);
+        uartTx.clear();
+        for(int i=0;i<25;++i){
+            if(failure==1){
+                sample.position=(sample.position+step)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+                cycle();
+            }else nextDither(i);
+        }
+        QVERIFY(qAbs(axisStatus(channel).vel_dps)>.1f);
+        tt::Parser parser;
+        bool gotFeedback=false;
+        for(const auto &packet:parser.feed(uartTx))if(packet.kind==tt::Packet::Feedback){
+            gotFeedback=true;
+            QCOMPARE(bool(packet.telemetry.status[channel]&0x10),failure==1);
+        }
+        QVERIFY(gotFeedback);
+        if(failure==2)cycle(axis);
+        if(failure==3)sample.status=0x13;
+
+        const auto attitude=axis==0?tt::RollHoldRoll:tt::RollHoldPitch;
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        // Explicitly select 0.0 deg/s strict standstill mode so native 18-bit standstill qualification is exercised.
+        tt::RollHoldTuning strict{10,10,30,100,100,100,0,0};
+        receiveControl(tt::buildRollHoldTuningUpdate(axis,strict,true,true));
+        cycle();
+#endif
+        const auto start=tt::buildRollHold(1,2,axis,attitude);
+        receiveControl(start);
+        uartTx.clear();
+        for(int i=0;i<7;++i){
+            if(failure==1){sample.position=(sample.position+step)&FPGA_IO_ENC_CONTROL_POSITION_MASK;cycle();}
+            else cycle(failure==2?axis:-1);
+        }
+        QCOMPARE(bool(axisStatus(channel).enabled),failure==0);
+        if(failure){
+            bool gotRejection=false;
+            for(const auto &packet:parser.feed(uartTx))if(packet.kind==tt::Packet::RollHold&&packet.rollHold.axis==axis)
+                gotRejection|=packet.rollHold.reason==TT_ROLL_HOLD_CH2_NOT_READY;
+            QVERIFY(gotRejection);
+            sample.status=0x0b;
+            for(int i=0;i<52;++i)nextDither(i);
+            QVERIFY(!axisStatus(channel).enabled);
+            receiveControl(start);
+            for(int i=0;i<7;++i)nextDither(i);
+            QVERIFY(axisStatus(channel).enabled);
+        }
+    }
+    void stabilizationAcceptsOnlyFinishedNativePositionHandover_data(){
+        QTest::addColumn<float>("target");
+        QTest::addColumn<int>("holdTicks");
+        QTest::addColumn<bool>("accepted");
+        QTest::newRow("settled within one count")<<.001f<<750<<true;
+        QTest::newRow("settled outside one count")<<.015f<<750<<false;
+        QTest::newRow("still planning")<<.050f<<10<<false;
+    }
+    void stabilizationAcceptsOnlyFinishedNativePositionHandover(){
+        QFETCH(float,target);
+        QFETCH(int,holdTicks);
+        QFETCH(bool,accepted);
+        const auto cycle=[](){
+            Binary_UpdateRollInput(.04f,4,appTick+1u);
+            axesFunctionCycle();
+        };
+        for(int i=0;i<110;++i)cycle();
+        std::array<tt::AxisCommand,3> command{};
+        command[0].opcode=0x64;
+        receiveControl(axesControlFrame(command));
+        for(int i=0;i<4;++i)cycle();
+        QVERIFY(axisStatus(0).enabled);
+        command[0]={0x61,target,1.0};
+        receiveControl(axesControlFrame(command));
+        for(int i=0;i<holdTicks;++i)cycle();
+        QCOMPARE(Binary_VelocityMode(0),uint8_t(0));
+        const auto position=axisPositionStatus(0);
+        QVERIFY(position.active);
+        QCOMPARE(bool(position.profile_busy),holdTicks==10);
+        if(accepted)QVERIFY(qAbs(position.err)>1./3600.);
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll));
+        for(int i=0;i<8;++i)cycle();
+        QCOMPARE(bool(Binary_VelocityMode(0)),accepted);
+    }
+    void native18BitTerminalWindowMatchesNativeCount(){
+        QCOMPARE(POS_CTRL_CH0_TERMINAL_WINDOW,POS_CTRL_ARRIVAL_TOL_DEG);
+        QCOMPARE(POS_CTRL_CH2_TERMINAL_WINDOW,POS_CTRL_ARRIVAL_TOL_DEG);
+        QCOMPARE(POS_CTRL_CH0_ENC_COUNT_DEG,POS_CTRL_ARRIVAL_TOL_DEG);
+        QCOMPARE(POS_CTRL_CH2_ENC_COUNT_DEG,POS_CTRL_ARRIVAL_TOL_DEG);
+        QCOMPARE(POS_CTRL_CH0_RECOVERY_PROGRESS,2.0*POS_CTRL_ARRIVAL_TOL_DEG);
+        QCOMPARE(POS_CTRL_CH2_RECOVERY_PROGRESS,2.0*POS_CTRL_ARRIVAL_TOL_DEG);
+    }
+#endif
+
     void stabilizedRateUsesSelectedRamp(){
         constexpr bool single=TT_ROLL_HOLD_SINGLE_RAMP||VEL_CTRL_STABILIZATION_GYRO_FEEDBACK;
         constexpr float firstAxisStep=TT_ROLL_HOLD_FAST_SETTLE?.010001f:.002001f;
@@ -779,6 +901,75 @@ private slots:
         QVERIFY(std::abs(axisStatus(2).target_ramp-pitch)<1.e-5f);
         QCOMPARE(readTuning()[2].tuning.previewMs,0);
     }
+
+    void stabilizedAttitudeIntegralCancelsGyroBiasAndHoldsZero(){
+        constexpr float biasDps=0.01f; // Simulated uncompensated gyro bias / Earth-rate offset.
+        const std::array<float,3> gyro{biasDps,0.f,0.f};
+        uint8_t sequence=0;
+        const auto runWithError=[&](float rollDeg,const std::array<float,3> &g,int ticks){
+            for(int n=0;n<ticks;++n){
+                Binary_UpdateInsFrame(rollDeg,0.f,g.data(),4,++sequence,appTick+1);
+                axesFunctionCycle();
+            }
+        };
+        // Start with direction=1: positive roll requires negative command, and positive gyro maps to +inertial.
+        runWithError(0.f,gyro,110);
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll,10,10));
+        runWithError(0.f,gyro,8);
+        QVERIFY(axisStatus(0).enabled);
+
+        // During fast motion (|rate| > 0.15 deg/s), the quasi-static bias integrator must not wind up.
+        const std::array<float,3> fastGyro{0.5f,0.f,0.f};
+        runWithError(0.01f,fastGyro,300);
+        // Immediately return to 0 deg and verify zero command (no wound-up integral).
+        runWithError(0.f,fastGyro,100);
+        QVERIFY(qAbs(axisStatus(0).target_ramp)<1.e-6f);
+
+        // Now hold a small steady error (0.01 deg) at low rate for > 150 ms dwell + integration time.
+        runWithError(0.01f,gyro,400);
+        // Return error to 0.000 deg: the learned bias integral must remain held (not crushed by brake_rate=0).
+        runWithError(0.f,gyro,100);
+        const float learnedBias=axisStatus(0).target_ramp;
+        QVERIFY(learnedBias>0.0005f&&learnedBias<=0.050001f);
+
+        // Stop must clear the attitude integrator cleanly.
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
+        runWithError(0.f,gyro,4);
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+        QCOMPARE(axisStatus(0).target_ramp,0.f);
+    }
+
+    void stabilizedGyroDerivativeScalesWithSampleSpan(){
+        QCOMPARE(VelCtrl_SetPidAxis(0,0.2f,0.f,0.01f),0);
+        uint8_t sequence=0;
+        std::array<float,3> gyro{0.f,0.f,0.f};
+        for(int n=0;n<110;++n){
+            Binary_UpdateInsFrame(0.f,0.f,gyro.data(),4,++sequence,appTick+1);
+            axesFunctionCycle();
+        }
+        receiveControl(tt::buildRollHold(1,1,0,tt::RollHoldRoll,10,10));
+        for(int n=0;n<10;++n){
+            Binary_UpdateInsFrame(0.f,0.f,gyro.data(),4,++sequence,appTick+1);
+            axesFunctionCycle();
+        }
+        QVERIFY(axisStatus(0).enabled);
+        // Simulate a 4 ms INS update interval (250 Hz) with a 0.4 deg/s step (true filtered step = 0.2 deg/s in 4 ms -> 50 deg/s^2).
+        axesFunctionCycle();
+        axesFunctionCycle();
+        axesFunctionCycle();
+        gyro[0]=0.4f;
+        Binary_UpdateInsFrame(0.f,0.f,gyro.data(),4,++sequence,appTick+1);
+        axesFunctionCycle();
+        VelCtrl_Diagnostics_t d{};
+        VelCtrl_GetDiagnosticsAxis(0,&d);
+        // With 1 ms scaling, 0.2 deg/s * 1000 Hz * 0.01 would be 2.0 V; with 4 ms scaling it is 0.5 V (or filtered <= 0.5 V).
+        QVERIFY(std::abs(d.d_term)>0.1f&&std::abs(d.d_term)<=0.501f);
+        // Next held tick must not drop D to a zero-spike when D filter is active (or must remain bounded).
+        axesFunctionCycle();
+        VelCtrl_Diagnostics_t held{};
+        VelCtrl_GetDiagnosticsAxis(0,&held);
+        QVERIFY(std::abs(held.d_term)<=0.501f);
+    }
 #endif
 #endif
 #endif
@@ -787,6 +978,15 @@ private slots:
 #if TT_ROLL_HOLD_NEAR_LEVEL_BOOST
         const float maxStep=TT_ROLL_HOLD_FAST_SETTLE?
             qMin(TT_ROLL_HOLD_ACCEL_DPS2,VEL_CTRL_DEF_ACC_DPS2)*.001f+.000001f:.002001f;
+        const auto expectedRate=[](float kp,float boost,float error){
+            float rate=kp*error;
+            if(boost>kp&&error>.001f){
+                const float span=.25f-.001f;
+                const float u=qMin(1.f,(error-.001f)/span);
+                rate+=(boost-kp)*span*(u-.5f*u*u);
+            }
+            return rate;
+        };
         const auto attitudeCycle=[&](float roll,float pitch){
             Binary_UpdateAttitudeInput(roll,pitch,4,appTick+1);
             axesFunctionCycle();
@@ -806,14 +1006,23 @@ private slots:
             QCOMPARE(after0.target_ramp,after0.target_set);
             QCOMPARE(after2.target_ramp,after2.target_set);
         }
-        QVERIFY(qAbs(axisStatus(0).target_ramp-.208f)<1.e-6f);
-        QVERIFY(qAbs(axisStatus(2).target_ramp+.209f)<1.e-6f);
-        for(int n=0;n<160;++n)attitudeCycle(.15f,-.15f);
-        QVERIFY(qAbs(axisStatus(0).target_ramp-.25f)<1.e-6f);
-        for(int n=0;n<160;++n)attitudeCycle(.27f,-.27f);
-        QVERIFY(qAbs(axisStatus(0).target_ramp-.27f)<1.e-6f);
-        QVERIFY(qAbs(axisStatus(2).target_ramp+.54f)<1.e-6f);
-        for(int n=0;n<300;++n)attitudeCycle(.0008f,-.0008f);
+        const float at007=expectedRate(1.f,3.f,.07f);
+        QVERIFY(qAbs(axisStatus(0).target_ramp-at007)<1.e-5f);
+        QVERIFY(qAbs(axisStatus(2).target_ramp+expectedRate(2.f,3.f,.07f))<1.e-5f);
+        // Verify no zero-slope flat plateau between 0.084 deg and 0.25 deg: strictly increasing!
+        for(int n=0;n<250;++n)attitudeCycle(.15f,-.15f);
+        const float at015=axisStatus(0).target_ramp;
+        QVERIFY(qAbs(at015-expectedRate(1.f,3.f,.15f))<1.e-5f);
+        QVERIFY(at015>at007+.10f);
+        for(int n=0;n<250;++n)attitudeCycle(.25f,-.25f);
+        const float at025=axisStatus(0).target_ramp;
+        QVERIFY(qAbs(at025-expectedRate(1.f,3.f,.25f))<1.e-5f);
+        QVERIFY(at025>at015+.10f);
+        for(int n=0;n<250;++n)attitudeCycle(.27f,-.27f);
+        // Beyond 0.25 deg, slope returns smoothly to Kp (delta = Kp * 0.02).
+        QVERIFY(qAbs(axisStatus(0).target_ramp-(at025+.02f))<1.e-5f);
+        QVERIFY(qAbs(axisStatus(2).target_ramp+expectedRate(2.f,3.f,.27f))<1.e-5f);
+        for(int n=0;n<400;++n)attitudeCycle(.0008f,-.0008f);
         QVERIFY(qAbs(axisStatus(0).target_ramp-.0008f)<1.e-6f);
         QVERIFY(qAbs(axisStatus(2).target_ramp+.0016f)<1.e-6f);
 #else
@@ -890,7 +1099,7 @@ private slots:
 #if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
         const auto readTuning=[&]{
             uartTx.clear();
-            receiveControl(tt::buildRollHoldTuningQuery(true));
+            receiveControl(tt::buildRollHoldTuningQuery(true,true));
             for(int i=0;i<8;++i)axesFunctionCycle();
             tt::Parser parser;
             std::array<tt::RollHoldStatus,3> replies{};
@@ -919,12 +1128,14 @@ private slots:
         auto ch0=initial[0].tuning;
         auto ch2=initial[2].tuning;
         QCOMPARE(ch2.accelTenths,160);
+        QCOMPARE(ch0.engageSpeedTenths,tt::RollHoldDefaultEngageSpeedTenths);
+        QCOMPARE(ch2.engageSpeedTenths,tt::RollHoldDefaultEngageSpeedTenths);
         ch0.rateTenths=60;ch0.kpTenths=120;ch0.boostTenths=200;
-        ch0.accelTenths=240;ch0.brakeTenths=180;ch0.slewTenths=130;
-        ch2.rateTenths=80;ch2.kpTenths=140;ch2.boostTenths=180;ch2.previewMs=17;
-        receiveControl(tt::buildRollHoldTuningUpdate(0,ch0,true));
+        ch0.accelTenths=240;ch0.brakeTenths=180;ch0.slewTenths=130;ch0.engageSpeedTenths=75;
+        ch2.rateTenths=80;ch2.kpTenths=140;ch2.boostTenths=180;ch2.previewMs=17;ch2.engageSpeedTenths=0;
+        receiveControl(tt::buildRollHoldTuningUpdate(0,ch0,true,true));
         axesFunctionCycle();
-        receiveControl(tt::buildRollHoldTuningUpdate(2,ch2,true));
+        receiveControl(tt::buildRollHoldTuningUpdate(2,ch2,true,true));
         axesFunctionCycle();
         const int section=PID_STORE_SECTION_ROLL_HOLD;
         QCOMPARE(storage(0,section,0).result,quint8(5));
@@ -937,6 +1148,7 @@ private slots:
         QVERIFY(PIDStore_GetAxisSettings(0,&savedSettings));
         // Persist the effective CH0 default as shown by E1, including the trial's 12 ms.
         QCOMPARE(int(savedSettings.roll_hold_tuning.preview_ms),ch0.previewMs);
+        QCOMPARE(int(savedSettings.roll_hold_tuning.engage_speed_tenths),ch0.engageSpeedTenths);
         QCOMPARE(storage(2,0,0).savedSections,quint8(0));
         QCOMPARE(storage(2,section,1).result,quint8(0));
         const auto legacy=storage(0,0,0,false);
@@ -952,6 +1164,92 @@ private slots:
             QCOMPARE(restored[axis].state,quint8(TT_ROLL_HOLD_OFF));
             QCOMPARE(storage(axis,0,0).loadedSections,quint8(0x20));
         }
+#else
+        QSKIP("This build has no stabilization gyro tuning.");
+#endif
+    }
+    void stabilizationDynamicEngageAndBumplessHandover(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        constexpr uint8_t axis=0;
+        auto &sample=axisEncoder(axis);
+        const auto readV7=[&]{
+            uartTx.clear();
+            receiveControl(tt::buildRollHoldTuningQuery(true,true));
+            for(int i=0;i<8;++i)axesFunctionCycle();
+            tt::Parser parser;
+            tt::RollHoldStatus reply{};
+            for(const auto &packet:parser.feed(uartTx))
+                if(packet.kind==tt::Packet::RollHold&&packet.rollHold.axis==axis)reply=packet.rollHold;
+            return reply;
+        };
+        const auto advanceMotion=[&](double dps,float rollDeg,float gyroXDps,int ticks){
+            const double countsPerMs=dps*(33554432.0/360.0)*0.001;
+            double accum=0.0;
+            const float gyro[3]={gyroXDps,0.f,0.f};
+            for(int i=0;i<ticks;++i){
+                accum+=countsPerMs;
+                const int32_t step=int32_t(std::lround(accum));
+                accum-=step;
+                sample.position=(sample.position+uint32_t(step))&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+                Binary_UpdateInsFrame(rollDeg,0.f,gyro,4,uint8_t(appTick+1),appTick+1);
+                axesFunctionCycle();
+            }
+        };
+
+        // Warm up INS readiness while unpowered axis sways at +3.0 deg/s (within default +/-5.0 deg/s).
+        advanceMotion(3.0,2.0f,3.0f,110);
+        const auto initial=readV7();
+        QCOMPARE(int(initial.protocolVersion),7);
+        QCOMPARE(initial.tuning.engageSpeedTenths,50);
+
+        // Engage while swaying at +3.0 deg/s: accepted and seeds command smoothly near measured rate.
+        auto startTuning=initial.tuning;
+        startTuning.rateTenths=100; // 10 deg/s limit.
+        receiveControl(tt::buildRollHoldTuningStart(2,axis,tt::RollHoldRoll,startTuning,true,true));
+        advanceMotion(3.0,2.0f,3.0f,4);
+        QVERIFY(axisStatus(axis).enabled);
+        QVERIFY2(axisStatus(axis).target_ramp>2.0f,
+                 qPrintable(QString("Expected bumpless handover near +3.0 deg/s, got %1").arg(axisStatus(axis).target_ramp)));
+
+        // Stop stabilization, then sway at +7.0 deg/s (> default +/-5.0 deg/s): must be rejected.
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,axis));
+        advanceMotion(7.0,2.0f,7.0f,40);
+        QVERIFY(!axisStatus(axis).enabled);
+        uartTx.clear();
+        receiveControl(tt::buildRollHoldTuningStart(2,axis,tt::RollHoldRoll,startTuning,true,true));
+        advanceMotion(7.0,2.0f,7.0f,5);
+        QVERIFY(!axisStatus(axis).enabled);
+        tt::Parser parser;
+        bool rejected=false;
+        for(const auto &packet:parser.feed(uartTx))
+            if(packet.kind==tt::Packet::RollHold&&packet.rollHold.axis==axis)
+                rejected|=packet.rollHold.reason==TT_ROLL_HOLD_CH2_NOT_READY;
+        QVERIFY(rejected);
+
+        // Raise engage speed limit to +/-10.0 deg/s via E0 v7 UPDATE: +7.0 deg/s is now accepted.
+        startTuning.engageSpeedTenths=100;
+        receiveControl(tt::buildRollHoldTuningUpdate(axis,startTuning,true,true));
+        advanceMotion(7.0,2.0f,7.0f,5);
+        QCOMPARE(readV7().tuning.engageSpeedTenths,100);
+        receiveControl(tt::buildRollHoldTuningStart(2,axis,tt::RollHoldRoll,startTuning,true,true));
+        advanceMotion(7.0,2.0f,7.0f,5);
+        QVERIFY(axisStatus(axis).enabled);
+
+        // Active host rate command (even < 10 deg/s) must still be rejected.
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,axis));
+        advanceMotion(0.0,0.0f,0.0f,20);
+        receiveControl(controlFrame(0x64));
+        advanceMotion(0.0,0.0f,0.0f,5);
+        receiveControl(controlFrame(0x69,2.0f,10.0f));
+        advanceMotion(2.0,1.0f,2.0f,20);
+        uartTx.clear();
+        receiveControl(tt::buildRollHoldTuningStart(2,axis,tt::RollHoldRoll,startTuning,true,true));
+        advanceMotion(2.0,1.0f,2.0f,5);
+        bool activeCmdRejected=false;
+        for(const auto &packet:parser.feed(uartTx))
+            if(packet.kind==tt::Packet::RollHold&&packet.rollHold.axis==axis)
+                activeCmdRejected|=packet.rollHold.reason==TT_ROLL_HOLD_CH2_NOT_READY;
+        QVERIFY(activeCmdRejected);
 #else
         QSKIP("This build has no stabilization gyro tuning.");
 #endif
@@ -1268,8 +1566,9 @@ private slots:
         VelCtrl_GetDiagnosticsAxis(0,&after);QCOMPARE(after.i_candidate,before.i_candidate);
         QVERIFY(axisStatus(0).out_v<-.05f);QCOMPARE(axisStatus(0).enabled,uint8_t(1));
         QCOMPARE(dacWrites[0]-writes,3000u);QCOMPARE(dacWrites[2],writes2);
-        // Release at0.75arcsec, without waiting to violate the1arcsec arrival window.
-        for(int i=1;i<=20;++i){setAxisAngle(0,200.00005-.00030*i/20.);tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
+        // Release at 0.75 * terminal window, without waiting to violate the full arrival window.
+        const double releaseStep=0.00005+0.85*POS_CTRL_CH0_TERMINAL_WINDOW;
+        for(int i=1;i<=20;++i){setAxisAngle(0,200.00005-releaseStep*i/20.);tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
         QCOMPARE(axisPositionStatus(0).zone,uint8_t(0));QCOMPARE(axisPositionStatus(0).in_position,uint8_t(1));
         for(int i=0;i<100;++i){tickAxis(0);PosCtrl_1msIsrAxis(0,1);}
         VelCtrl_GetDiagnosticsAxis(0,&after);QVERIFY(after.i_candidate>before.i_candidate+1.e-6f);
@@ -1370,21 +1669,22 @@ private slots:
     }
     void ch0RecoveryDoesNotWaitForNoisyArrivalViolation(){
         QFETCH(int,sign);
-        setAxisAngle(0,100+sign*.0002);PosCtrl_SetTargetPosAxis(0,100);
+        const double meanError=0.72*POS_CTRL_CH0_TERMINAL_WINDOW;
+        setAxisAngle(0,100+sign*meanError);PosCtrl_SetTargetPosAxis(0,100);
         VelCtrl_SetPidAxis(0,.4f,.44f,0);PosCtrl_SetPidPAxis(0,8,0,0);
         VelCtrl_EnableAxis(0,1);tickAxis(0);tickAxis(0);PosCtrl_1msIsrAxis(0,1);
         VelCtrl_SetTargetFastAxis(0,sign*.1f);
         for(int i=0;i<5000;++i)tickAxis(0);
         int applied=0;
         for(int i=0;i<2000;++i){
-            // Entire trace stays within the1arcsec arrival window. Mean error
-            // is above the inner0.5arcsec recovery band; jitter crosses that
-            // inner boundary briefly and must not keep restarting the timer.
-            setAxisAngle(0,100+sign*.0002+(i%2?6:-6)*360./33554432.);
+            // Entire trace stays within the arrival window. Mean error is above
+            // the inner 0.5*window recovery band; jitter crosses that inner
+            // boundary briefly and must not keep restarting the timer.
+            setAxisAngle(0,100+sign*meanError+(i%2?6:-6)*360./33554432.);
             tickAxis(0);PosCtrl_1msIsrAxis(0,1);
             VelCtrl_Diagnostics_t d;VelCtrl_GetDiagnosticsAxis(0,&d);applied+=d.bias_recovery;
             const double err=100.-axisEncoder(0).position*360./33554432.;
-            QVERIFY(std::abs(err)<1./3600.);
+            QVERIFY(std::abs(err)<POS_CTRL_CH0_TERMINAL_WINDOW);
         }
         QVERIFY(applied>1000);
         setAxisAngle(0,100);

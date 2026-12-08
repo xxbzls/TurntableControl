@@ -81,11 +81,25 @@
                                               * 受DAC量化(1LSB≈153uV)与1ms脉冲
                                               * 节拍限制，实际落点≈0.0002° */
 #define POS_CTRL_ARRIVAL_TOL_DEG   (360.0 / (1u << FPGA_IO_BISS_POSITION_BITS))
+#define POS_CTRL_CH0_ENC_COUNT_DEG (FPGA_IO_CH0_BISS18_NORMALIZE ? \
+                                    (360.0 / (1u << FPGA_IO_BISS_POSITION_BITS)) : \
+                                    (360.0 / POS_CTRL_ENC_MODULO))
+#define POS_CTRL_CH2_ENC_COUNT_DEG (FPGA_IO_CH2_BISS18_NORMALIZE ? \
+                                    (360.0 / (1u << FPGA_IO_BISS_POSITION_BITS)) : \
+                                    (360.0 / POS_CTRL_ENC_MODULO))
 #ifndef POS_CTRL_CH0_TERMINAL_WINDOW
+#if FPGA_IO_CH0_BISS18_NORMALIZE
+#define POS_CTRL_CH0_TERMINAL_WINDOW POS_CTRL_ARRIVAL_TOL_DEG /* 18位平台按1个原始计数匹配末端窗口 */
+#else
 #define POS_CTRL_CH0_TERMINAL_WINDOW (1.0f / 3600.0f) /* CH0末端制动与积分控制窗口（°） */
 #endif
+#endif
 #ifndef POS_CTRL_CH2_TERMINAL_WINDOW
+#if FPGA_IO_CH2_BISS18_NORMALIZE
+#define POS_CTRL_CH2_TERMINAL_WINDOW POS_CTRL_ARRIVAL_TOL_DEG /* 18位平台按1个原始计数匹配末端窗口 */
+#else
 #define POS_CTRL_CH2_TERMINAL_WINDOW 0.0001f  /* CH2末端制动与积分控制窗口（°） */
+#endif
 #endif
 #define POS_CTRL_SETTLE_MS         50u        /* 到位需持续（ms） */
 #ifndef POS_CTRL_CH0_BRAKE_ENVELOPE
@@ -149,7 +163,7 @@
 #define POS_CTRL_CH0_RECOVERY_MAX_ERROR 0.01
 #endif
 #ifndef POS_CTRL_CH0_RECOVERY_PROGRESS
-#define POS_CTRL_CH0_RECOVERY_PROGRESS (720.0 / POS_CTRL_ENC_MODULO)
+#define POS_CTRL_CH0_RECOVERY_PROGRESS (2.0 * POS_CTRL_CH0_ENC_COUNT_DEG)
 #endif
 #ifndef POS_CTRL_CH0_RECOVERY_FILTER_ALPHA
 #define POS_CTRL_CH0_RECOVERY_FILTER_ALPHA 0.0625
@@ -177,7 +191,7 @@
 #define POS_CTRL_CH2_RECOVERY_MAX_ERROR 0.01
 #endif
 #ifndef POS_CTRL_CH2_RECOVERY_PROGRESS
-#define POS_CTRL_CH2_RECOVERY_PROGRESS (720.0 / POS_CTRL_ENC_MODULO)
+#define POS_CTRL_CH2_RECOVERY_PROGRESS (2.0 * POS_CTRL_CH2_ENC_COUNT_DEG)
 #endif
 #ifndef POS_CTRL_CH2_RECOVERY_FILTER_ALPHA
 #define POS_CTRL_CH2_RECOVERY_FILTER_ALPHA 0.0625

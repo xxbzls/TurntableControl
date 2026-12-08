@@ -200,6 +200,12 @@ static void Uart_rxDrain(UartType u)
     __set_PRIMASK(mask);
 }
 
+void Uart_rxPoll(UartType uartType)
+{
+    if ((unsigned)uartType >= Uart_Number) return;
+    Uart_rxDrain(uartType);
+}
+
 /* Existing HAL circular-DMA completion paths call these weak user callbacks.
    HT guarantees service before a full lap, even with no UART IDLE gaps. */
 void HAL_UART_RxHalfCpltCallback(UART_HandleTypeDef *huart)

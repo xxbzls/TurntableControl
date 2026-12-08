@@ -9,6 +9,7 @@ extern "C" {
 #include "ins_receiver.h"
 #include "turntable_wire.h"
 void USART6_IRQHandler(void);
+void UART4_IRQHandler(void);
 }
 
 namespace {
@@ -106,6 +107,7 @@ private slots:
     void insRecoversAcrossFragmentationAndChecksumErrors();
     void insReportsGapsAndDoesNotRefreshDuplicateSamples();
     void insUsesSeparateDmaChannelFromCommands();
+    void uartRxPollDrainsCircularDmaWithoutIdleIrq();
 };
 void TransportTests::insDecodesSignedAndUnsignedFields(){
     InsReceiver receiver={};
@@ -331,6 +333,17 @@ void TransportTests::halStoppedReceiverRestartsAfterError(){
     mask=1;HAL_UART_ErrorCallback(&huart1);QCOMPARE(mask,uint32_t(1));mask=0;
     QCOMPARE(receiveStarts,uint32_t(8));QCOMPARE(huart1.RxState,uint32_t(HAL_UART_STATE_BUSY_RX));QCOMPARE(rxStreams[0].NDTR,uint32_t(500));
     feed(command(0x62));idle();QCOMPARE(drain(),command(0x62));feed(pattern(777));idle();QCOMPARE(drain(),pattern(777));
+}
+void TransportTests::uartRxPollDrainsCircularDmaWithoutIdleIrq(){
+    const auto frame=insFrame(19u);
+    feed(frame,false,Uart4);
+    Uart_rxPoll(Uart4);
+    QCOMPARE(drain(Uart4),frame);
+    // A subsequent IDLE IRQ at the same DMA counter must not duplicate bytes.
+    tt_test_uart_registers[Uart4].ISR|=UART_FLAG_IDLE;
+    UART4_IRQHandler();
+    QVERIFY(drain(Uart4).isEmpty());
+    Uart_rxPoll(Uart_Number);
 }
 QTEST_GUILESS_MAIN(TransportTests)
 #include "transport_tests.moc"

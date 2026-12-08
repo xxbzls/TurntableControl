@@ -19,6 +19,7 @@ enum {
     PID_STORE_SECTION_PROTECTION, PID_STORE_SECTION_DIRECTIONS, PID_STORE_SECTION_ROLL_HOLD
 };
 #define PID_STORE_PREVIEW_DEFAULT UINT8_MAX
+#define PID_STORE_ENGAGE_SPEED_DEFAULT UINT16_MAX
 enum { PID_STORE_OK=0,PID_STORE_UNCHANGED=1,PID_STORE_INVALID=2,PID_STORE_IO_ERROR=3,PID_STORE_LAYOUT_ERROR=4 };
 enum { PID_STORE_HEALTH_OK=0,PID_STORE_HEALTH_EMPTY=1,PID_STORE_HEALTH_INVALID=2,PID_STORE_HEALTH_IO=3,PID_STORE_HEALTH_LAYOUT=4 };
 typedef struct {
@@ -32,6 +33,7 @@ typedef struct {
     uint16_t rate_limit_tenths,kp_tenths,near_boost_tenths;
     uint16_t accel_tenths,brake_tenths,brake_slew_tenths;
     uint8_t preview_ms; /* PID_STORE_PREVIEW_DEFAULT follows the firmware default. */
+    uint16_t engage_speed_tenths; /* PID_STORE_ENGAGE_SPEED_DEFAULT follows the firmware default (+/-5.0 deg/s). */
 } PIDStore_RollHoldTuning;
 typedef struct {
     PIDStore_Directions directions;

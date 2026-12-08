@@ -27,6 +27,7 @@ public:
     void ingestParameters(const tt::ActualParameters &data,double hostTime);
     void ingestOvershoot(const tt::OvershootStatus &data,double hostTime);
     void refresh(double hostTime,bool connected,bool simulated=false);
+    quint8 displayStatus(int axis) const;
     void setWindow(double seconds);
     void setPaused(bool paused);
     void follow();
@@ -50,8 +51,10 @@ private:
         bool latestValid=false,restartOnPosition=false;
     };
     struct Axis {
+        struct MotionSample { double time,position; };
         QVector<Row> rows;
         QVector<PlotSample> plots;
+        QVector<MotionSample> motionSamples;
         tt::ActualParameters parameters;
         tt::OvershootStatus overshoot;
         PositionHold positionHold;
@@ -59,6 +62,7 @@ private:
         double lastDebug=-1,lastParameters=-1,lastStatus=-1;
         double lastOvershoot=-1;
         quint8 status=0;
+        bool displayMoving=false;
         quint32 previousTick=0;
         quint64 elapsedMs=0;
         bool haveTick=false;
@@ -77,13 +81,13 @@ private:
     QVector<PlotSample> m_insPlots;
     tt::DisplayClock m_insClock;
     tt::InsAttitudeStatus m_insLatest;
-    double m_lastInsFrame=-1;
+    double m_lastInsFrame=-1,m_lastInsNumbers=-1;
     bool m_insGap=false;
     int m_axis=0;
     QComboBox *m_task,*m_errorChoice;
     QLabel *m_axisTitle,*m_liveStatus,*m_parameterStatus,*m_parameterNote,*m_statisticsNote,*m_positionDropouts;
     std::array<QLabel *,4> m_values;
-    QWidget *m_motionCards,*m_platformAxisReadouts,*m_statisticsPanel;
+    QWidget *m_motionCards,*m_attitudeReadouts,*m_platformAxisReadouts,*m_statisticsPanel;
     std::array<std::array<QLabel *,2>,2> m_platformAxisValues;
     QLabel *m_insValues;
     QFrame *m_overshootCard;

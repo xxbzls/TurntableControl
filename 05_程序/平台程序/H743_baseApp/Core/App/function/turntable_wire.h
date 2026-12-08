@@ -18,6 +18,7 @@ typedef struct { uint8_t opcode; float p1,p2; } TT_AxisCommand;
 typedef struct {
     uint16_t boost_tenths, accel_tenths, brake_tenths, slew_tenths;
     uint8_t preview_ms;
+    uint16_t engage_speed_tenths;
 } TT_RollHoldTuning;
 typedef struct {
     uint8_t kind, axis, selector, enabled, rate, attitude, roll_hold_protocol;
@@ -169,12 +170,14 @@ void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_Ove
 #define TT_ROLL_HOLD_WIDE_REQUEST_SIZE 15u
 #define TT_ROLL_HOLD_TUNING_REQUEST_SIZE 23u
 #define TT_ROLL_HOLD_PREVIEW_REQUEST_SIZE 24u
+#define TT_ROLL_HOLD_ENGAGE_REQUEST_SIZE 26u
 #define TT_ROLL_HOLD_STATUS_SIZE 24u
 #define TT_ROLL_HOLD_GAIN_STATUS_SIZE 25u
 #define TT_ROLL_HOLD_EXTENDED_STATUS_SIZE 26u
 #define TT_ROLL_HOLD_WIDE_STATUS_SIZE 28u
 #define TT_ROLL_HOLD_TUNING_STATUS_SIZE 36u
 #define TT_ROLL_HOLD_PREVIEW_STATUS_SIZE 37u
+#define TT_ROLL_HOLD_ENGAGE_STATUS_SIZE 39u
 /* E0 byte 8 is zero on a query. For start/stop/update, 0 is CH2 and 1 is CH0.
  * Bytes 9 and 10 select the measured angle and limit in 0.1 deg/s on start.
  * E0 v2/v3 START stores the attitude in byte 9 bit 0 and Kp in 0.1 s^-1 in bits 1..7.
@@ -184,7 +187,9 @@ void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_Ove
  * E0 v5 adds Boost/Accel/Brake/Slew as u16 LE in tenths at 14/16/18/20.
  * E1 v5 reports those fields at 27/29/31/33. E0 v5 UPDATE carries no attitude/direction.
  * E0/E1 v6 append the gyro preview in whole milliseconds at byte 22/35 (0 disables it).
- * In v1-v4 a zero rate requests the default. E0 v5/v6 START/UPDATE require a nonzero rate and Kp.
+ * E0/E1 v7 append the dynamic engage speed limit as u16 LE in 0.1 deg/s at 23..24/36..37
+ * (0 selects strict standstill; default is 50 = +/-5.0 deg/s).
+ * In v1-v4 a zero rate requests the default. E0 v5-v7 START/UPDATE require a nonzero rate and Kp.
  * All query settings must be zero. STOP remains an E0 v1 command. */
 enum { TT_ROLL_HOLD_QUERY, TT_ROLL_HOLD_START, TT_ROLL_HOLD_STOP, TT_ROLL_HOLD_UPDATE };
 enum { TT_ROLL_HOLD_ROLL, TT_ROLL_HOLD_PITCH };
@@ -192,7 +197,9 @@ enum { TT_ROLL_HOLD_RATE_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_RATE_LEGACY_MAX_TENT
        TT_ROLL_HOLD_RATE_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_RATE_MAX_TENTHS = 500u };
 enum { TT_ROLL_HOLD_KP_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_KP_LEGACY_MAX_TENTHS = 20u,
        TT_ROLL_HOLD_KP_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_KP_MAX_TENTHS = 500u };
-enum { TT_ROLL_HOLD_TUNING_MAX_TENTHS = 500u, TT_ROLL_HOLD_PREVIEW_MAX_MS = 20u };
+enum { TT_ROLL_HOLD_TUNING_MAX_TENTHS = 500u, TT_ROLL_HOLD_PREVIEW_MAX_MS = 20u,
+       TT_ROLL_HOLD_ENGAGE_SPEED_DEFAULT_TENTHS = 50u,
+       TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS = 500u };
 enum { TT_ROLL_HOLD_OFF, TT_ROLL_HOLD_ACTIVE, TT_ROLL_HOLD_FAULT };
 enum {
     TT_ROLL_HOLD_NONE, TT_ROLL_HOLD_INS_NOT_READY, TT_ROLL_HOLD_CH2_NOT_READY,

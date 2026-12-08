@@ -71,7 +71,7 @@ static PosCtrl_State_t s_axes[2] = {
 };
 
 typedef struct {
-    double window, recovery_max_error, recovery_progress, recovery_filter_alpha;
+    double window, encoder_count_deg, recovery_max_error, recovery_progress, recovery_filter_alpha;
     float hold_speed;
     uint32_t hold_warmup_ms;
     uint16_t hold_ms, recovery_ms, release_window_ms;
@@ -81,6 +81,7 @@ typedef struct {
 static const PosCtrl_TerminalConfig s_terminal[2] = {
     {
         .window = POS_CTRL_CH0_TERMINAL_WINDOW,
+        .encoder_count_deg = POS_CTRL_CH0_ENC_COUNT_DEG,
         .recovery_max_error = POS_CTRL_CH0_RECOVERY_MAX_ERROR,
         .recovery_progress = POS_CTRL_CH0_RECOVERY_PROGRESS,
         .recovery_filter_alpha = POS_CTRL_CH0_RECOVERY_FILTER_ALPHA,
@@ -96,6 +97,7 @@ static const PosCtrl_TerminalConfig s_terminal[2] = {
     },
     {
         .window = POS_CTRL_CH2_TERMINAL_WINDOW,
+        .encoder_count_deg = POS_CTRL_CH2_ENC_COUNT_DEG,
         .recovery_max_error = POS_CTRL_CH2_RECOVERY_MAX_ERROR,
         .recovery_progress = POS_CTRL_CH2_RECOVERY_PROGRESS,
         .recovery_filter_alpha = POS_CTRL_CH2_RECOVERY_FILTER_ALPHA,
@@ -936,7 +938,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
                         vmax, terminal_window,
                         PosTerminal_FeedbackSpanSeconds(axis == 0u && VEL_CTRL_CH0_AVERAGE_ENABLE,
                                                         VEL_CTRL_CH0_AVERAGE_MS),
-                        360.0 / POS_CTRL_ENC_MODULO, &selected);
+                        terminal->encoder_count_deg, &selected);
 #if POS_CTRL_PROJECTED_BRAKE_ACTIVE
                 const double terminal_speed = fabs(terminal_motion);
                 if (!braking && terminal_speed >= POS_TERMINAL_MIN_TRAVEL_SPEED &&
@@ -949,7 +951,7 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
                         (axis == 0u ? PosTerminal_BrakingAllowanceSeconds(physical_motion) : 0.0);
                     const double predicted_stop = pos_braking_distance(terminal_speed, 0.0, dec, jerk) +
                         terminal_speed * delay +
-                        360.0 / POS_CTRL_ENC_MODULO;
+                        terminal->encoder_count_deg;
                     braking = PosTerminal_SelectProjected(precise_error, vc.vel_dps, terminal_motion,
                         s->cmd_vel, requested, terminal_window, predicted_stop, &selected);
                 }
@@ -989,11 +991,11 @@ void PosCtrl_1msIsrAxis(uint8_t axis, uint8_t active)
             fabs(precise_error) <= terminal->recovery_max_error &&
             fabs(s->cmd_vel) <= POS_CTRL_MICRO_V_ENTER) {
             VelCtrl_SetIntegralDeadbandAxis(axis,
-                (float)((double)s->kp * 0.5 * terminal_window));
+                (float)((double)s->kp * (0.5 * terminal_window + 1e-6)));
             /* Use the existing inner-band and low-speed gates. An arrival
              * dropout cannot restart the finite window or clear the I bias. */
             VelCtrl_SetTerminalReleaseAxis(axis,
-                (fabs(precise_error) <= 0.5 * terminal_window &&
+                (fabs(precise_error) <= 0.5 * terminal_window + 1e-6 &&
                  avel <= POS_CTRL_MICRO_V_ENTER && terminal_release_open) ? 1u : 0u);
         }
         s->out_v = vc.out_v; /* 本拍速度环已按上一拍指令写DAC，发布真实内环输出 */

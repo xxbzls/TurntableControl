@@ -615,8 +615,8 @@ private slots:
         ch2.protection_flags=TT_PROTECTION_SPEED_ENABLED;
         ch2.protection_threshold[1]=140u;
         QCOMPARE(PIDStore_SaveSection(2,PID_STORE_SECTION_PROTECTION,nullptr,&ch2),int(PID_STORE_OK));
-        ch0.roll_hold_tuning={250,240,50,151,152,153,12};
-        ch2.roll_hold_tuning={300,230,60,161,162,163,PID_STORE_PREVIEW_DEFAULT};
+        ch0.roll_hold_tuning={250,240,50,151,152,153,12,85};
+        ch2.roll_hold_tuning={300,230,60,161,162,163,PID_STORE_PREVIEW_DEFAULT,PID_STORE_ENGAGE_SPEED_DEFAULT};
         QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&ch0),int(PID_STORE_OK));
         QCOMPARE(PIDStore_SaveSection(2,section,nullptr,&ch2),int(PID_STORE_OK));
         QCOMPARE(PIDStore_LoadedSections(0)&stabilizationBit,0);
@@ -653,6 +653,7 @@ private slots:
             QCOMPARE(actual.brake_tenths,expected.brake_tenths);
             QCOMPARE(actual.brake_slew_tenths,expected.brake_slew_tenths);
             QCOMPARE(actual.preview_ms,expected.preview_ms);
+            QCOMPARE(actual.engage_speed_tenths,expected.engage_speed_tenths);
             QCOMPARE(settings.protection_threshold[1],axis==0?0u:140u);
         }
     }
@@ -665,6 +666,9 @@ private slots:
         settings.roll_hold_tuning.preview_ms=21;
         QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&settings),int(PID_STORE_INVALID));
         settings.roll_hold_tuning.preview_ms=20;
+        settings.roll_hold_tuning.engage_speed_tenths=TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS+1u;
+        QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&settings),int(PID_STORE_INVALID));
+        settings.roll_hold_tuning.engage_speed_tenths=75u;
         pid_mock_fail_word=5;
         QCOMPARE(PIDStore_SaveSection(0,section,nullptr,&settings),int(PID_STORE_IO_ERROR));
         pid_mock_fail_word=-1;
@@ -676,6 +680,7 @@ private slots:
         PIDStore_Init();
         QVERIFY(PIDStore_GetAxisSettings(0,&saved));
         QCOMPARE(saved.roll_hold_tuning.preview_ms,quint8(20));
+        QCOMPARE(saved.roll_hold_tuning.engage_speed_tenths,quint16(75));
     }
 };
 QTEST_GUILESS_MAIN(PidStoreTests)

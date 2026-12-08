@@ -49,7 +49,8 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
         if(id==0xdd)length=TT_DIRECTION_QUERY_SIZE;
         if(id==0xe0){
             if(p->size<4u)return 0;
-            if(p->data[3]==6u)length=TT_ROLL_HOLD_PREVIEW_REQUEST_SIZE;
+            if(p->data[3]==7u)length=TT_ROLL_HOLD_ENGAGE_REQUEST_SIZE;
+            else if(p->data[3]==6u)length=TT_ROLL_HOLD_PREVIEW_REQUEST_SIZE;
             else if(p->data[3]==5u)length=TT_ROLL_HOLD_TUNING_REQUEST_SIZE;
             else length=p->data[3]==4u?TT_ROLL_HOLD_WIDE_REQUEST_SIZE:TT_ROLL_HOLD_REQUEST_SIZE;
         }
@@ -69,7 +70,7 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
             e->kind=0;for(i=0;i<3;++i){unsigned b=2+i*9;e->command[i].opcode=p->data[b];e->command[i].p1=read_scaled(p->data+b+1);e->command[i].p2=read_scaled(p->data+b+5);}
         }else{
             const uint8_t protocol=p->data[3];
-            const uint8_t max_protocol=id==0xe0u?6u:(id==0xd6u?2u:1u);
+            const uint8_t max_protocol=id==0xe0u?7u:(id==0xd6u?2u:1u);
             if(!protocol||protocol>max_protocol||p->data[4]!=length||p->data[5]!=0){drop(p);continue;}
             if(id==0xc6||id==0xd3){e->axis=p->data[6];e->selector=p->data[7];for(i=0;i<3;++i)e->pid[i]=id==0xc6?(float)((double)read_le32(p->data+8+i*4)/100.0):read_float(p->data+8+i*4);}
             else if(id==0xd1){e->axis=p->data[6];e->selector=p->data[7];e->value=read_float(p->data+8);if(!isfinite(e->value)){drop(p);continue;}}
@@ -136,18 +137,21 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
                 if(protocol>=5u){
                     const TT_RollHoldTuning tuning={read_le16(p->data+14),read_le16(p->data+16),
                                                     read_le16(p->data+18),read_le16(p->data+20),
-                                                    protocol==6u?p->data[22]:0u};
+                                                    protocol>=6u?p->data[22]:0u,
+                                                    protocol>=7u?read_le16(p->data+23):0u};
                     if(axis>1u||attitude>TT_ROLL_HOLD_PITCH||
                        (action==TT_ROLL_HOLD_START?(direction!=1u&&direction!=2u):(direction!=0u||attitude!=0u))||
                        (action==TT_ROLL_HOLD_QUERY?(axis||rate_limit||kp||tuning.boost_tenths||
-                            tuning.accel_tenths||tuning.brake_tenths||tuning.slew_tenths||tuning.preview_ms):
+                            tuning.accel_tenths||tuning.brake_tenths||tuning.slew_tenths||
+                            tuning.preview_ms||tuning.engage_speed_tenths):
                         ((action!=TT_ROLL_HOLD_START&&action!=TT_ROLL_HOLD_UPDATE)||
                          !rate_limit||rate_limit>max_rate||!kp||kp>max_kp||
                          tuning.boost_tenths>TT_ROLL_HOLD_TUNING_MAX_TENTHS||
                          tuning.accel_tenths>TT_ROLL_HOLD_TUNING_MAX_TENTHS||
                          tuning.brake_tenths>TT_ROLL_HOLD_TUNING_MAX_TENTHS||
                          tuning.slew_tenths>TT_ROLL_HOLD_TUNING_MAX_TENTHS||
-                         tuning.preview_ms>TT_ROLL_HOLD_PREVIEW_MAX_MS))){
+                         tuning.preview_ms>TT_ROLL_HOLD_PREVIEW_MAX_MS||
+                         tuning.engage_speed_tenths>TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS))){
                         drop(p);continue;
                     }
                     e->roll_hold_tuning=tuning;
@@ -312,7 +316,8 @@ void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_Ove
 uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status)
 {
     /* An out-of-range legacy reply would misstate the current setting. */
-    const uint8_t preview=(uint8_t)(status->protocol==6u);
+    const uint8_t engage=(uint8_t)(status->protocol==7u);
+    const uint8_t preview=(uint8_t)(engage||status->protocol==6u);
     const uint8_t tuning=(uint8_t)(preview||status->protocol==5u);
     const uint8_t wide=(uint8_t)(tuning||status->protocol==4u||
         status->rate_limit_tenths>TT_ROLL_HOLD_RATE_V3_MAX_TENTHS||
@@ -320,10 +325,11 @@ uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status)
     const uint8_t extended=(uint8_t)(status->protocol>=3u||
         status->rate_limit_tenths>TT_ROLL_HOLD_RATE_LEGACY_MAX_TENTHS||
         status->kp_tenths>TT_ROLL_HOLD_KP_LEGACY_MAX_TENTHS);
-    const uint8_t protocol=preview?6u:(tuning?5u:(wide?4u:(extended?3u:(status->protocol==2u?2u:1u))));
-    const uint8_t length=preview?TT_ROLL_HOLD_PREVIEW_STATUS_SIZE:(tuning?TT_ROLL_HOLD_TUNING_STATUS_SIZE:
+    const uint8_t protocol=engage?7u:(preview?6u:(tuning?5u:(wide?4u:(extended?3u:(status->protocol==2u?2u:1u)))));
+    const uint8_t length=engage?TT_ROLL_HOLD_ENGAGE_STATUS_SIZE:
+        (preview?TT_ROLL_HOLD_PREVIEW_STATUS_SIZE:(tuning?TT_ROLL_HOLD_TUNING_STATUS_SIZE:
         (wide?TT_ROLL_HOLD_WIDE_STATUS_SIZE:(extended?TT_ROLL_HOLD_EXTENDED_STATUS_SIZE:
-         (protocol==2u?TT_ROLL_HOLD_GAIN_STATUS_SIZE:TT_ROLL_HOLD_STATUS_SIZE))));
+         (protocol==2u?TT_ROLL_HOLD_GAIN_STATUS_SIZE:TT_ROLL_HOLD_STATUS_SIZE)))));
     out[0]=out[1]=0xa5;out[2]=0xe1;out[3]=protocol;
     put_le16(out+4,length);
     out[6]=status->state;out[7]=status->reason;
@@ -342,6 +348,7 @@ uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status)
             put_le16(out+31,status->tuning.brake_tenths);
             put_le16(out+33,status->tuning.slew_tenths);
             if(preview)out[35]=status->tuning.preview_ms;
+            if(engage)put_le16(out+36,status->tuning.engage_speed_tenths);
         }
     }else{
         if(extended)out[24]=(uint8_t)status->rate_limit_tenths;

@@ -142,15 +142,18 @@ constexpr int RollHoldV3MaxKpTenths=100;
 constexpr int RollHoldMaxKpTenths=500;
 constexpr int RollHoldTuningMaxTenths=500;
 constexpr int RollHoldPreviewMaxMs=20;
+constexpr int RollHoldDefaultEngageSpeedTenths=50;
+constexpr int RollHoldMaxEngageSpeedTenths=500;
 enum RollHoldAttitude : quint8 { RollHoldRoll, RollHoldPitch };
 struct RollHoldTuning {
     int rateTenths=0,kpTenths=0,boostTenths=0,accelTenths=0,brakeTenths=0,slewTenths=0;
     int previewMs=0;
+    int engageSpeedTenths=0;
     bool operator==(const RollHoldTuning &other) const {
         return rateTenths==other.rateTenths&&kpTenths==other.kpTenths&&
             boostTenths==other.boostTenths&&accelTenths==other.accelTenths&&
             brakeTenths==other.brakeTenths&&slewTenths==other.slewTenths&&
-            previewMs==other.previewMs;
+            previewMs==other.previewMs&&engageSpeedTenths==other.engageSpeedTenths;
     }
     bool operator!=(const RollHoldTuning &other) const { return !(*this==other); }
 };
@@ -258,10 +261,11 @@ QByteArray buildRollHold(int action,int direction=0,int axis=2,int attitude=Roll
                          int rateTenths=0,int kpTenths=0);
 QByteArray buildRollHoldGainQuery(bool extendedRange=false);
 QByteArray buildRollHoldWideQuery();
-QByteArray buildRollHoldTuningQuery(bool withPreview=false);
-QByteArray buildRollHoldTuningUpdate(int axis,const RollHoldTuning &tuning,bool withPreview=false);
+QByteArray buildRollHoldTuningQuery(bool withPreview=false,bool withEngageLimit=false);
+QByteArray buildRollHoldTuningUpdate(int axis,const RollHoldTuning &tuning,bool withPreview=false,
+                                     bool withEngageLimit=false);
 QByteArray buildRollHoldTuningStart(int direction,int axis,int attitude,const RollHoldTuning &tuning,
-                                  bool withPreview=false);
+                                  bool withPreview=false,bool withEngageLimit=false);
 QByteArray buildDigitalStatusQuery();
 enum CaptureMode { CaptureManual, CaptureRateSettled, CaptureCh0Hold, CaptureIns };
 QByteArray buildCaptureCommand(int axis,int operation,quint32 id=0,quint16 index=0,int mode=CaptureRateSettled);

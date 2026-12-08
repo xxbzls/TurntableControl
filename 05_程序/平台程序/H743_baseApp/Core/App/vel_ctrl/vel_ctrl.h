@@ -185,6 +185,9 @@ int VelCtrl_SetShapedTargetAxis(uint8_t axis, float dps);
  * When holding an old INS sample, hold_integrator preserves the integral bias. */
 int VelCtrl_SetStabilizationTargetAxis(uint8_t axis, float dps, float inertial_dps, float weight,
                                       uint8_t hold_integrator);
+/* ISR-only: pass the INS rate update span in ms (0=repeated/held frame, >=1=fresh sample span)
+ * so inner-loop D scales by the real gyro interval instead of encoder 1ms ticks. */
+void VelCtrl_SetStabilizationRateSpanAxis(uint8_t axis, uint16_t span_ms);
 void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps);
 int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2);
 void VelCtrl_ResetIntegratorAxis(uint8_t axis);

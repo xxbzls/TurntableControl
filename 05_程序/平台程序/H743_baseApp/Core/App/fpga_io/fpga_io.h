@@ -238,9 +238,12 @@ uint8_t  FPGA_IO_DOUT_SafeActive(void);
 int      FPGA_IO_DAC_Set(uint8_t ch, uint16_t code);
 /* 回读某路最近一次完整发送的码值（ISR每100ms回读的缓存） */
 uint16_t FPGA_IO_DAC_GetApplied(uint8_t ch);
-/* 仅1ms中断上下文调用：联锁允许时直写DAC影子，下一个FPGA刷新边界生效。
- * 主循环禁止调用（主循环用FPGA_IO_DAC_Set）。 */
+/* 仅1ms中断上下文调用：联锁允许时直写DAC影子，配合FPGA_IO_DAC_CommitIsr
+ * 或下一个FPGA刷新边界生效。主循环禁止调用（主循环用FPGA_IO_DAC_Set）。 */
 void     FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code);
+/* 仅1ms中断上下文调用：立即提交已写入的DAC影子（bit0/1/2对应DAC0/1/2），
+ * 同步发起SPI发送，消除≤1ms的异步自动刷新拍频抖动。 */
+void     FPGA_IO_DAC_CommitIsr(uint8_t channel_mask);
 
 /*---------------------------------------------------------------------------
  * 4) ENC：3路编码器（1ms服务自动更新缓存）

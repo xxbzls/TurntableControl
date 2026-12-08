@@ -88,6 +88,8 @@ void Function_1msIsr(void)
             PosCtrl_1msIsrAxis(axis, (Binary_VelocityMode(axis) == 0u && vc.enabled) ? 1u : 0u);
         }
     }
+    /* 两轴DAC影子均已就绪，同步触发SPI发送，消除≤1ms异步自动刷新延迟。 */
+    FPGA_IO_DAC_CommitIsr((uint8_t)((1u << 0) | (1u << 2)));
     Binary_AfterControlAxes();
 #else
 
@@ -106,6 +108,7 @@ void Function_1msIsr(void)
         }
         PosCtrl_1msIsr(pos_active);
     }
+    FPGA_IO_DAC_CommitIsr((uint8_t)(1u << 2));
 
     /* 1kHz STREAM遥测：数据取自本拍刚刷新的编码器/闭环状态缓存。 */
     Stream_1msIsr();
@@ -521,7 +524,9 @@ void Function_Task(void)
 #endif
 
 #if TT_INS_RS422_3_RX
-    /* DMA/IDLE chunks can start or end anywhere in an INS frame. */
+    /* DMA/IDLE chunks can start or end anywhere in an INS frame.
+     * Keep parsing and Euler sinf/cosf/tanf projection in the preemptible
+     * foreground loop so TIM1 priority-0 ISR stays lean for USART1 host I/O. */
     static uint32_t lastPollMs;
     static uint8_t discardBacklog;
     const uint32_t pollMs = App_Timer1_GetTick();

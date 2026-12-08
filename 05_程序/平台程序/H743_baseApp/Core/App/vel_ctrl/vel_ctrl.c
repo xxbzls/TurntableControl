@@ -35,6 +35,7 @@ typedef struct {
     uint8_t shaped_target; /* Rate command has already been limited by the caller. */
     float inertial_rate;   /* Gyro rate in the command frame, written with a shaped target. */
     float inertial_weight; /* 0 = encoder feedback, 1 = gyro feedback. */
+    uint16_t inertial_sample_span; /* 0 = held INS frame; >=1 = ms since previous fresh INS frame. */
     uint8_t inertial_active;
     uint8_t fast_target; /* Diagnostic marker only; no control-state change. */
     uint8_t terminal_brake_command;
@@ -167,6 +168,9 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     TT_PIDReset(&s->pid_memory);
     s->target_ramp = 0.0f;
     s->shaped_target = 0u;
+    s->inertial_weight = 0.0f;
+    s->inertial_sample_span = 1u;
+    s->inertial_active = 0u;
     s->fast_target = 0u;
     s->ramp_velocity = s->ramp_acceleration = 0.0;
     s->terminal_brake_command = 0u;
@@ -664,8 +668,10 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
         /* PID（1ms）：P+I(clamping抗饱和)+D */
         {
             const int terminal_command = s->fast_target && vel_cascaded_axis(axis);
-            const float derivative_hz = synchronized && sample_span > 1u ?
-                                        1000.0f / (float)sample_span : 1000.0f;
+            const uint16_t d_span_ms = inertial_feedback ? s->inertial_sample_span :
+                                       (uint16_t)(synchronized && sample_span > 1u ? sample_span : 1u);
+            const int update_derivative = (!inertial_feedback || d_span_ms > 0u);
+            const float derivative_hz = d_span_ms > 1u ? 1000.0f / (float)d_span_ms : 1000.0f;
             float err = s->target_ramp - measured_velocity;
             if (s->inertial_active != inertial_feedback) {
                 /* Changing the feedback source must not differentiate the step. */
@@ -687,17 +693,20 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             }
 #endif
             float p = s->kp * err;
-            float d = s->kd * (err - s->err_last) * derivative_hz;
+            float d = update_derivative ? s->kd * (err - s->err_last) * derivative_hz : 0.0f;
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u || VEL_CTRL_CH2_D_FILTER_MS > 0u
             const uint32_t d_filter_ms = axis == 0u ? VEL_CTRL_CH0_D_FILTER_MS : VEL_CTRL_CH2_D_FILTER_MS;
             if (d_filter_ms > 0u && vel_cascaded_axis(axis)) {
-                /* Backward-Euler low pass on the error derivative at the 1 ms control tick. */
-                const float weight = 1.0f / (1.0f + (float)d_filter_ms);
-                if (s->derivative_ready != 0u) {
-                    const float error_rate = (err - s->err_last) * derivative_hz;
-                    s->filtered_error_rate += weight * (error_rate - s->filtered_error_rate);
+                /* Backward-Euler low pass on the error derivative using the real feedback interval. */
+                if (update_derivative) {
+                    const float dt_ms = (float)(d_span_ms > 0u ? d_span_ms : 1u);
+                    const float weight = dt_ms / (dt_ms + (float)d_filter_ms);
+                    if (s->derivative_ready != 0u) {
+                        const float error_rate = (err - s->err_last) * derivative_hz;
+                        s->filtered_error_rate += weight * (error_rate - s->filtered_error_rate);
+                    }
+                    s->derivative_ready = 1u;
                 }
-                s->derivative_ready = 1u;
                 d = s->kd * s->filtered_error_rate;
             }
 #endif
@@ -776,7 +785,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                 s->diag.terminal_unwind = (!band_release && s->bias_recovery_direction == 0) ? 1u : 0u;
             }
 
-            s->err_last = err;
+            if (update_derivative) s->err_last = err;
             if (!TT_PIDFloatInRange(p) || !TT_PIDFloatInRange(d) ||
                 !TT_PIDFloatInRange(i_new)) {
                 VelCtrl_StopFaultAxis(axis);
@@ -899,6 +908,7 @@ static int vel_set_rate_target(uint8_t axis,float dps,uint8_t shaped)
 
     s->shaped_target = shaped;
     s->inertial_weight = 0.0f;
+    s->inertial_sample_span = 1u;
     s->fast_target = 0u;
     s->integrator_hold = 0u; /* Explicit rate command must not inherit position I hold. */
     s->integral_deadband = 0.0f;
@@ -932,6 +942,13 @@ int VelCtrl_SetStabilizationTargetAxis(uint8_t axis,float dps,float inertial_dps
     s->inertial_rate = inertial_dps;
     s->inertial_weight = weight < 1.0f ? weight : 1.0f;
     return 0;
+}
+
+void VelCtrl_SetStabilizationRateSpanAxis(uint8_t axis, uint16_t span_ms)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0) return;
+    s->inertial_sample_span = span_ms > VEL_CTRL_MAX_SAMPLE_SPAN ? VEL_CTRL_MAX_SAMPLE_SPAN : span_ms;
 }
 
 void VelCtrl_SetTargetFastAxis(uint8_t axis, float dps)

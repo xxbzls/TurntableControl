@@ -43,7 +43,7 @@ void healthyRegisters(){
 }
 void assertNoRuntimeBusAccess(){
     const auto previousReads=reads,previousWrites=writes;
-    QCOMPARE(FPGA_IO_DAC_Set(2,0),-1);FPGA_IO_DAC_WriteIsr(2,0);FPGA_IO_1msIsrService();
+    QCOMPARE(FPGA_IO_DAC_Set(2,0),-1);FPGA_IO_DAC_WriteIsr(2,0);FPGA_IO_DAC_CommitIsr(0x05u);FPGA_IO_1msIsrService();
     QCOMPARE(reads,previousReads);QCOMPARE(writes,previousWrites);
 }
 constexpr uint32_t encoderControlStep(int axis){
@@ -706,6 +706,12 @@ private slots:
         QCOMPARE(registers[FPGA_REG_DAC0_VALUE_SHADOW],uint16_t(0x1234));
         QCOMPARE(registers[FPGA_REG_DAC2_VALUE_SHADOW],uint16_t(0xabcd));
         FPGA_IO_DAC_WriteIsr(0,0x4567);FPGA_IO_DAC_WriteIsr(2,0xcdef);
+        const auto commitsBefore=registerWrites[FPGA_REG_DAC_COMMIT];
+        FPGA_IO_DAC_CommitIsr(0x05u);
+        QCOMPARE(registerWrites[FPGA_REG_DAC_COMMIT],commitsBefore+1u);
+        QCOMPARE(registers[FPGA_REG_DAC_COMMIT],uint16_t(0x0005u));
+        FPGA_IO_DAC_CommitIsr(0u);
+        QCOMPARE(registerWrites[FPGA_REG_DAC_COMMIT],commitsBefore+1u);
         FPGA_IO_1msIsrService();
         QCOMPARE(registers[FPGA_REG_DAC0_VALUE_SHADOW],uint16_t(0x4567));
         QCOMPARE(registers[FPGA_REG_DAC2_VALUE_SHADOW],uint16_t(0xcdef));

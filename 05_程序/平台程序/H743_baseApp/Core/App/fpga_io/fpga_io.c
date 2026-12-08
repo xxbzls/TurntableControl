@@ -924,7 +924,7 @@ uint16_t FPGA_IO_DAC_GetApplied(uint8_t ch)
 }
 
 /* ⚠️ 仅1ms中断上下文调用（控制环直写影子，不占请求槽）：主循环禁止调用。
- * 写后下一个FPGA刷新边界（≤1ms）生效。CH0/CH2由各自控制器专写。 */
+ * 写后由FPGA_IO_DAC_CommitIsr同步提交或下一个FPGA刷新边界生效。 */
 void FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code)
 {
     if (fpga_io_ready == 0u || fpga_io_fault_reason != 0u || ch >= FPGA_IO_DAC_CH_COUNT) {
@@ -935,6 +935,22 @@ void FPGA_IO_DAC_WriteIsr(uint8_t ch, uint16_t code)
 #endif
     FPGA_FMC_WRITE((uint16_t)(FPGA_REG_DAC0_VALUE_SHADOW + (uint16_t)ch * 4u), code);
     __DSB();
+}
+
+/* ⚠️ 仅1ms中断上下文调用：在控制环更新完各轴DAC影子后立即写DAC_COMMIT，
+ * 同步触发FPGA串行DAC发送，消除TIM1与FPGA自动刷新之间的0~1ms拍频抖动。 */
+void FPGA_IO_DAC_CommitIsr(uint8_t channel_mask)
+{
+    const uint16_t mask = (uint16_t)(channel_mask & 0x07u);
+    if (fpga_io_ready == 0u || fpga_io_fault_reason != 0u || mask == 0u) {
+        return;
+    }
+#if FPGA_IO_CH0_SYNC_DIAG_ONLY
+    return;
+#else
+    FPGA_FMC_WRITE(FPGA_REG_DAC_COMMIT, mask);
+    __DSB();
+#endif
 }
 
 /*=============================================================================
