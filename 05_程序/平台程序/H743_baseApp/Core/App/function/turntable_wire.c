@@ -360,17 +360,51 @@ uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status)
     return length;
 }
 
-void TT_EncodeInsAttitudeStatus(uint8_t out[TT_INS_ATTITUDE_STATUS_SIZE],const TT_InsAttitudeStatus *status)
+uint8_t TT_EncodeInsAttitudeStatus(uint8_t *out,const TT_InsAttitudeStatus *status)
 {
-    out[0]=out[1]=0xa5;out[2]=0xe4;out[3]=1u;
-    put_le16(out+4,TT_INS_ATTITUDE_STATUS_SIZE);
+    const uint8_t with_stats=(uint8_t)(status->protocol>=2u);
+    const uint8_t version=with_stats?2u:1u;
+    const uint8_t length=with_stats?TT_INS_ATTITUDE_STATS_STATUS_SIZE:TT_INS_ATTITUDE_STATUS_SIZE;
+    out[0]=out[1]=0xa5;out[2]=0xe4;out[3]=version;
+    put_le16(out+4,length);
     put_le32(out+6,status->tick);
     put_float(out+10,status->roll_deg);
     put_float(out+14,status->pitch_deg);
     out[18]=status->sequence;
     out[19]=status->nav_status;
     out[20]=status->valid;
-    out[21]=sum(out,2u,21u);
+    if(with_stats){
+        put_le32(out+21,status->rx_frames);
+        put_le32(out+25,status->checksum_errors);
+        put_le32(out+29,status->sequence_gaps);
+        put_le32(out+33,status->duplicates);
+    }
+    out[length-1u]=sum(out,2u,length-1u);
+    return length;
+}
+
+void TT_EncodeControlBoardStatus(uint8_t out[TT_CONTROL_BOARD_STATUS_SIZE],
+                                 const TT_ControlBoardStatus *status)
+{
+    out[0]=0xaau;out[1]=0xaau;out[2]=0xddu;
+    out[3]=(uint8_t)(status->inner_enabled?1u:0u);
+    out[4]=(uint8_t)(status->outer_enabled?1u:0u);
+    out[5]=(uint8_t)(status->limit_lock_mask&0x3fu);
+    put_le32(out+6,(uint32_t)status->inner_angle_1e4);
+    put_le32(out+10,(uint32_t)status->outer_angle_1e4);
+    out[14]=sum(out,2u,14u);
+}
+
+void TT_EncodeTelemetry1k(uint8_t out[TT_TELEMETRY_1K_SIZE],const TT_Telemetry1k *t)
+{
+    out[0]=0xebu;out[1]=0x90u;out[2]=TT_TELEMETRY_1K_TYPE;out[3]=TT_TELEMETRY_1K_SIZE;
+    out[4]=t->counter;out[5]=t->nav_status;out[6]=t->ins_sequence;out[7]=t->flags;
+    put_le32(out+8,t->tick);
+    put_float(out+12,t->gyro_dps[0]);put_float(out+16,t->gyro_dps[1]);put_float(out+20,t->gyro_dps[2]);
+    put_float(out+24,t->roll_deg);put_float(out+28,t->pitch_deg);
+    put_le32(out+32,t->encoder_1e7[0]);put_le32(out+36,t->encoder_1e7[1]);
+    put_float(out+40,t->da_v[0]);put_float(out+44,t->da_v[1]);
+    out[48]=sum(out,2u,48u);
 }
 
 void TT_EncodeDigitalStatus(uint8_t out[TT_DIGITAL_STATUS_SIZE],const TT_DigitalStatus *status)

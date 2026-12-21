@@ -261,6 +261,7 @@ private:
     bool m_rollHoldDual=false;
     double m_lastFeedback=-1;
     bool m_demo=false,m_haveFeedback=false,m_dirty=false;
+    bool m_batchReceiving=false,m_debugViewDirty=false,m_rollHoldDirty=false;
     bool m_sessionLocked=false;
     tt::Profile m_sessionProfile=tt::Profile::Document;
     tt::ControlContract m_sessionContract;

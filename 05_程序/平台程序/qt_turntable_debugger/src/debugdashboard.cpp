@@ -30,8 +30,10 @@ constexpr quint8 axisAlarmMask=0x80;
 constexpr double displayMotionWindowSeconds=.12;
 constexpr double displayMotionStartDeg=.018;
 constexpr double displayMotionStopDeg=.010;
+const QString meanVelocityHint=QStringLiteral("编码器平均速度取自主板基础反馈，按最近 1 秒的净位移计算。静止附近的往复运动可能相互抵消。");
 constexpr double reportTargetRounding=0.0000051; // DF 单圈角度取整至 1e-5°。
 QString number(double value,int digits=6){return std::isfinite(value)?QString::number(value,'f',digits):dash;}
+void setStyleIfChanged(QWidget *w,const QString &css){if(w&&w->styleSheet()!=css)w->setStyleSheet(css);}
 QString axisName(int axis){return axis==0?QStringLiteral("方位轴 CH0"):QStringLiteral("横滚轴 CH2");}
 QTableWidget *table(int rows,int columns,QWidget *parent){
     auto *t=new QTableWidget(rows,columns,parent);t->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -68,6 +70,7 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
         }
     }
     m_attitudeReadouts=new QWidget;
+    m_values[1]->setToolTip(meanVelocityHint);
     m_attitudeReadouts->setObjectName("dashboardAttitudeReadouts");
     auto *sourceColumns=new QHBoxLayout(m_attitudeReadouts);
     sourceColumns->setContentsMargins(0,0,0,0);
@@ -92,6 +95,13 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
     m_insValues->setAlignment(Qt::AlignLeft|Qt::AlignTop);
     m_insValues->setWordWrap(true);
     insColumn->addWidget(m_insValues,1);
+    m_insLinkStats=new QLabel(QStringLiteral("RS422-3 惯导接收：等待统计"));
+    m_insLinkStats->setObjectName("dashboardInsLinkStats");
+    m_insLinkStats->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_insLinkStats->setWordWrap(true);
+    m_insLinkStats->setStyleSheet("color:#52677c;font-size:11px");
+    m_insLinkStats->setToolTip(QStringLiteral("主板 RS422-3 实时统计：有效帧含重复帧；序号跳变/重复反映连续性，校验错反映累加和错误。"));
+    insColumn->addWidget(m_insLinkStats);
     sourceColumns->addWidget(insReadout,1);
 
     m_platformAxisReadouts=new QFrame;
@@ -119,6 +129,7 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
             value->setStyleSheet("color:#173b61;font-size:16px;font-weight:600");
             axisReadouts->addWidget(value,row+2,column+1,Qt::AlignRight);
             m_platformAxisValues[row][column]=value;
+            if(column==1)value->setToolTip(meanVelocityHint);
         }
     }
     sourceColumns->addWidget(m_platformAxisReadouts,2);
@@ -227,8 +238,16 @@ void DebugDashboard::updateTask(){
     m_statistics->setHorizontalHeaderLabels({velocity?QStringLiteral("平均速度误差 °/s"):QStringLiteral("稳态平均残差 °"),velocity?QStringLiteral("标准差 °/s"):QStringLiteral("标准差 °"),velocity?QStringLiteral("RMS误差 °/s"):QStringLiteral("RMS残差 °"),velocity?QStringLiteral("最大绝对误差 °/s"):QStringLiteral("最大绝对残差 °"),velocity?QStringLiteral("峰峰值 °/s"):QStringLiteral("峰峰值 °")});
 }
 void DebugDashboard::ingestTelemetry(const tt::Telemetry &data,double hostTime){
-    if(!data.hasStatus)return;
-    for(int a:{0,2}){auto &axis=m_axes[a];const int mode=data.status[a]&15;
+    for(int a:{0,2}){
+        auto &axis=m_axes[a];
+        // The 44-byte packet reports net encoder travel over the board's rolling
+        // one-second window. Sparse D0 samples can alias individual encoder steps.
+        const bool valid=data.hasStatus&&!data.legacy&&data.hasVelocity[a]&&
+            !(data.status[a]&axisAlarmMask)&&std::isfinite(data.velocity[a]);
+        axis.lastMeanVelocityTime=valid?hostTime:-1;
+        if(valid)axis.meanVelocity=data.velocity[a];
+        if(!data.hasStatus)continue;
+        const int mode=data.status[a]&15;
         const bool newMode=axis.lastStatus<0||mode!=(axis.status&15);
         if(newMode){
             if(mode==rollHoldMotionMode)axis.task=InsAttitudeTask;
@@ -280,6 +299,13 @@ void DebugDashboard::clearInsAttitude(){
     m_insGap=false;
 }
 void DebugDashboard::ingestInsAttitude(const tt::InsAttitudeStatus &data,double hostTime){
+    if(data.hasLinkStats){
+        m_insLatest.hasLinkStats=true;
+        m_insLatest.rxFrames=data.rxFrames;
+        m_insLatest.checksumErrors=data.checksumErrors;
+        m_insLatest.sequenceGaps=data.sequenceGaps;
+        m_insLatest.duplicates=data.duplicates;
+    }
     if(!data.valid||!std::isfinite(data.rollDeg)||!std::isfinite(data.pitchDeg)){
         m_lastInsFrame=hostTime;
         m_insLatest.valid=false;
@@ -315,6 +341,7 @@ void DebugDashboard::ingestDebug(const tt::DebugData &data,double hostTime){
     const qint64 ms=axis.clock.map(data.tick);
     if(axis.clock.reset){
         axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.lastDisplay=-1;axis.positionHold={};
+        axis.lastMeanVelocityTime=-1;
         if(tickDelta<0)axis.positionStatistics={};
     }
     else if(tickDelta<0)return;
@@ -390,6 +417,7 @@ void DebugDashboard::ingestDisplay(const tt::DisplayData &data,double hostTime){
         if(axis.clock.reset){
             if(axis.haveTick&&qint32(data.tick-axis.previousTick)<0)axis.positionStatistics={};
             axis.rows.clear();axis.plots.clear();axis.numbers.clear();axis.haveTick=false;axis.positionHold={};
+            axis.lastMeanVelocityTime=-1;
         }
         if(axis.lastDisplay<0||hostTime-axis.lastDisplay>.5)axis.numbers.clear();
         axis.lastDisplay=hostTime;axis.numbers.append(ms,data.position[a],data.velocity[a]);
@@ -449,6 +477,10 @@ void DebugDashboard::updateOvershoot(const Axis &axis,double hostTime,bool conne
 }
 void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
     const auto &axis=m_axes[m_axis];const bool live=connected&&axis.lastDebug>=0&&hostTime-axis.lastDebug<=.5;
+    const auto speedText=[hostTime,connected](const Axis &shaft){
+        const double age=hostTime-shaft.lastMeanVelocityTime;
+        return connected&&shaft.lastMeanVelocityTime>=0&&age>=0&&age<=.5?number(shaft.meanVelocity):dash;
+    };
     const bool attitude=m_task->currentIndex()==InsAttitudeTask;
     if(attitude){
         const bool fresh=connected&&m_lastInsFrame>=0&&hostTime-m_lastInsFrame<=insFreshSeconds;
@@ -461,13 +493,33 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
             m_lastInsNumbers=hostTime;
             m_insValues->setText(QStringLiteral("横滚 %1°\n俯仰 %2°").arg(number(m_insLatest.rollDeg),number(m_insLatest.pitchDeg)));
         }
+        if(!fresh){
+            const QString msg=m_lastInsFrame<0?QStringLiteral("RS422-3 惯导接收：等待统计"):
+                QStringLiteral("RS422-3 惯导接收：反馈超时（历史）");
+            if(m_insLinkStats->text()!=msg)m_insLinkStats->setText(msg);
+            setStyleIfChanged(m_insLinkStats,"color:#a45b1b;font-size:11px");
+        }else if(!m_insLatest.hasLinkStats){
+            const QString msg=QStringLiteral("RS422-3 惯导接收统计：旧版主板固件未上报");
+            if(m_insLinkStats->text()!=msg)m_insLinkStats->setText(msg);
+            setStyleIfChanged(m_insLinkStats,"color:#52677c;font-size:11px");
+        }else{
+            const bool linkFault=m_insLatest.checksumErrors>0||m_insLatest.sequenceGaps>0||m_insLatest.duplicates>0;
+            const QString msg=QStringLiteral("RS422-3 惯导：%1 | 有效帧 %2 | 序号跳变 %3 | 重复 %4 | 校验错 %5")
+                .arg(linkFault?QStringLiteral("异常"):QStringLiteral("连续正常"))
+                .arg(m_insLatest.rxFrames)
+                .arg(m_insLatest.sequenceGaps)
+                .arg(m_insLatest.duplicates)
+                .arg(m_insLatest.checksumErrors);
+            if(m_insLinkStats->text()!=msg)m_insLinkStats->setText(msg);
+            setStyleIfChanged(m_insLinkStats,linkFault?"color:#b54728;font-size:11px;font-weight:600":"color:#176b50;font-size:11px");
+        }
         for(int shaft:{0,2}){
             const auto &readback=m_axes[shaft];
             const double received=qMax(readback.lastDisplay,readback.lastDebug);
             const bool current=connected&&received>=0&&hostTime-received<=.5;
             const auto &values=m_platformAxisValues[shaft/2];
             values[0]->setText(current?number(readback.numbers.position()):dash);
-            values[1]->setText(current?number(readback.numbers.velocity()):dash);
+            values[1]->setText(speedText(readback));
         }
     }
     updateOvershoot(axis,hostTime,connected);
@@ -476,11 +528,12 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
     const auto *debug=live&&!axis.rows.isEmpty()?&axis.rows.last().data:nullptr;
     if(axis.plots.isEmpty()){for(auto *value:m_values)value->setText(dash);}
     else{
-        m_values[0]->setText(number(axis.numbers.position()));m_values[1]->setText(number(axis.numbers.velocity()));
+        m_values[0]->setText(number(axis.numbers.position()));
         const bool positionMode=statusLive&&(axis.status&15)==0;
         m_values[2]->setText(positionMode&&debug?number(tt::wrap180(debug->target-debug->rawPosition[m_axis]*360./33554432.)):dash);
         m_values[3]->setText(debug?number(debug->output):dash);
     }
+    m_values[1]->setText(speedText(axis));
     const QString basicStatus=statusLive?tt::statusText(displayStatus(m_axis)):QStringLiteral("基本状态待回传");
     QString status;
     QString diagnostics;
@@ -517,12 +570,13 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
     m_liveStatus->setText(status);
     m_liveStatus->setToolTip(statusDetail);
     const bool alarm=(statusLive&&(axis.status&128))||(debug&&(debug->watchdog||debug->lastError));
-    m_liveStatus->setStyleSheet(alarm?"color:#b54728":!statusLive||(!live&&!displayLive)?"color:#a45b1b":"color:#176b50");
-    for(auto *value:m_values)value->setStyleSheet((live||displayLive)?"font-size:20px;font-weight:600;color:#173b61;border:0":"font-size:20px;font-weight:600;color:#8794a3;border:0");
+    setStyleIfChanged(m_liveStatus,alarm?"color:#b54728":!statusLive||(!live&&!displayLive)?"color:#a45b1b":"color:#176b50");
+    const QString valueStyle=(live||displayLive)?"font-size:20px;font-weight:600;color:#173b61;border:0":"font-size:20px;font-weight:600;color:#8794a3;border:0";
+    for(auto *value:m_values)setStyleIfChanged(value,valueStyle);
     const bool actual=axis.lastParameters>=0,actualLive=connected&&actual&&hostTime-axis.lastParameters<=2;
     m_parameterStatus->setText(!actual?QStringLiteral("等待主板实际参数，输入框不代表生效值"):
         QStringLiteral("%1 · 参数版本 %2").arg(actualLive?(simulated?QStringLiteral("模拟回读"):QStringLiteral("实际回读有效")):QStringLiteral("历史回读 / 已超时")).arg(axis.parameters.revision));
-    m_parameterStatus->setStyleSheet(actualLive?"color:#176b50":"color:#a45b1b");
+    setStyleIfChanged(m_parameterStatus,actualLive?"color:#176b50":"color:#a45b1b");
     const int offsets[2][7]={{0,1,2,-1,6,-1,7},{3,4,5,9,10,11,12}};
     const bool direct=!axis.rows.isEmpty()&&axis.rows.last().data.zone==3;
     m_parameters->verticalHeaderItem(1)->setText(direct?QStringLiteral("位置直驱"):QStringLiteral("位置环"));
@@ -547,7 +601,7 @@ void DebugDashboard::updateStatistics(const Axis &axis,bool live,bool statusLive
         hold.qualified?QString():QStringLiteral(" · 等待连续到位 10 秒");
     m_positionDropouts->setText(QStringLiteral("稳态后掉标次数 %1%2")
         .arg(count,state));
-    auto empty=[&](const QString &reason){for(int c=0;c<5;++c)m_statistics->item(0,c)->setText(dash);m_statisticsNote->setText(reason);m_statisticsNote->setToolTip(reason);m_statisticsNote->setStyleSheet("color:#617287");};
+    auto empty=[&](const QString &reason){for(int c=0;c<5;++c)m_statistics->item(0,c)->setText(dash);m_statisticsNote->setText(reason);m_statisticsNote->setToolTip(reason);setStyleIfChanged(m_statisticsNote,"color:#617287");};
     if(m_task->currentIndex()==0){
         const auto &stats=axis.positionStatistics;
         if(!stats.count){
@@ -563,7 +617,7 @@ void DebugDashboard::updateStatistics(const Axis &axis,bool live,bool statusLive
         m_statisticsNote->setText(QStringLiteral("当前目标稳定后累计 %1 点%2")
             .arg(stats.count).arg(collecting?QString():QStringLiteral(" · 暂停收样")));
         m_statisticsNote->setToolTip(QStringLiteral("连续到位满 10 秒时开始累计有效 D0 样本。此后保持阶段掉标期间的有效样本也计入。位置误差取目标与实际角度的最短环绕差。"));
-        m_statisticsNote->setStyleSheet(collecting?"color:#47617a":"color:#617287");
+        setStyleIfChanged(m_statisticsNote,collecting?"color:#47617a":"color:#617287");
         return;
     }
     if(!live||axis.rows.isEmpty()){empty(QStringLiteral("等待新鲜D0反馈；历史值不作当前稳定性判断。"));return;}
@@ -593,7 +647,7 @@ void DebugDashboard::updateStatistics(const Axis &axis,bool live,bool statusLive
     const QString range=maximumAbs<=.01?QStringLiteral("处于"):QStringLiteral("超过");
     m_statisticsNote->setText(QStringLiteral("恒速抽样 %1 点 / %2 秒，误差%3 ±0.01°/s。").arg(errors.size()).arg(sampleDuration,range));
     m_statisticsNote->setToolTip(QStringLiteral("统计当前恒定给定的最近 10 秒，排除最初 2 秒。D0 抽样不能代替 1 kHz 验证。"));
-    m_statisticsNote->setStyleSheet(maximumAbs>.01?"color:#b54728":"color:#47617a");
+    setStyleIfChanged(m_statisticsNote,maximumAbs>.01?"color:#b54728":"color:#47617a");
 }
 void DebugDashboard::setWindow(double seconds){for(auto *plot:{m_primary,m_error,m_dac})plot->setWindow(seconds);}
 void DebugDashboard::setPaused(bool paused){for(auto *plot:{m_primary,m_error,m_dac})plot->setPaused(paused);}
@@ -602,6 +656,8 @@ void DebugDashboard::clearSelected(){
     if(m_task->currentIndex()==InsAttitudeTask){
         clearInsAttitude();
         m_insValues->setText(QStringLiteral("等待主板惯导姿态数据"));
+        m_insLinkStats->setText(QStringLiteral("RS422-3 惯导接收：等待统计"));
+        setStyleIfChanged(m_insLinkStats,"color:#52677c;font-size:11px");
         m_primary->update();
         m_error->update();
     }
@@ -616,6 +672,7 @@ void DebugDashboard::clearAxis(int axis){
     state.elapsedMs=0;
     state.clock={};
     state.numbers.clear();
+    state.lastMeanVelocityTime=-1;
     state.lastDisplay=-1;
     state.lastDebug=-1;
     state.positionHold={};

@@ -13,11 +13,22 @@
  * Uart7硬件上备用。
  * 应用代码一律使用RS422/RS232宏选择串口，避免混淆。
  *============================================================================*/
-#define UART_RS422_1   Uart1      /* RS422_1 -> 自身串口1（USART1） */
-#define UART_RS422_2   Uart6      /* RS422_2 -> 自身串口6（USART6） */
-#define UART_RS422_3   Uart4      /* RS422_3 -> 自身串口4（UART4） */
+#define UART_RS422_1   Uart1      /* RS422_1 -> 自身串口1（USART1，921600，1kHz EB 90 31 记录帧 + 1Hz AA AA DD） */
+#define UART_RS422_2   Uart6      /* RS422_2 -> 自身串口6（USART6，460800，调试上位机） */
+#define UART_RS422_3   Uart4      /* RS422_3 -> 自身串口4（UART4，460800，惯导 RX 1kHz / TX 100Hz AA AA DD） */
 #define UART_RS232_1   Uart3      /* RS232_1 -> 自身串口3（USART3） */
 #define UART_RS232_2   Uart5      /* RS232_2 -> 自身串口5（UART5） */
+
+/* 系统数据口逻辑角色映射（符合《稳定平台用控制板数据口配置说明》） */
+#ifndef UART_DEBUG_PORT
+#define UART_DEBUG_PORT      UART_RS422_2
+#endif
+#ifndef UART_NET_STATUS_PORT
+#define UART_NET_STATUS_PORT UART_RS422_1
+#endif
+#ifndef UART_INS_STATUS_PORT
+#define UART_INS_STATUS_PORT UART_RS422_3
+#endif
 
 /* 旧名称保留兼容 */
 #define UART_HW_1      UART_RS422_1

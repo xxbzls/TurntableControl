@@ -58,6 +58,7 @@ private slots:
     void digitalStatusQueryVector();
     void digitalStatusReplyFragmentation();
     void digitalStatusReplyValidation();
+    void telemetry1kMixedStreamAndGaps();
 };
 
 void ProtocolTests::pidStorageRequestVectors(){
@@ -474,7 +475,7 @@ void ProtocolTests::rollHoldStatusAndRecovery(){
     badFlag[21]=char(0x83);
     badFlag[23]=char(tt::sum(badFlag,2,23));
     auto badReason=frame;
-    badReason[7]=char(9);
+    badReason[7]=char(11); // 9/10 为编码器工作区拒绝与限位归零保持，11 起无效。
     badReason[23]=char(tt::sum(badReason,2,23));
     auto badValue=frame;
     badValue.replace(12,4,QByteArray::fromHex("0000807f"));
@@ -1051,6 +1052,35 @@ void ProtocolTests::overshootParserReset(){
     QCOMPARE(p.stats().parameterFrames,quint64(0));
     QCOMPARE(p.feed(complete).size(),1);
     QCOMPARE(p.stats().parameterFrames,quint64(1));
+}
+void ProtocolTests::telemetry1kMixedStreamAndGaps(){
+    tt::Telemetry1kFrame a;
+    a.counter=254;a.navStatus=4;a.insSequence=11;a.flags=7;a.tick=1000;
+    a.gyroDps={{12.5,-3.25,0.75}};a.rollDeg=1.5;a.pitchDeg=-2.25;
+    a.encoderDeg={{10.1234567,350.7654321}};a.daVolts={{1.25,-0.5}};
+    auto b=a;b.counter=255;b.tick=1001;
+    auto c=a;c.counter=2;c.tick=1004; // 跳变丢失 0、1 两帧。
+    QByteArray board(15,0);
+    board[0]=char(0xaa);board[1]=char(0xaa);board[2]=char(0xdd);
+    board[3]=1;board[4]=1;board[5]=0x3f;
+    board[14]=char(tt::sum(board,2,14));
+    auto bad=tt::encodeTelemetry1k(a);bad[48]=char(quint8(bad[48])^0xffu);
+    const QByteArray stream=QByteArray::fromHex("1122")+tt::encodeTelemetry1k(a)+board+bad+
+        tt::encodeTelemetry1k(b)+tt::encodeTelemetry1k(c);
+    tt::Telemetry1kParser p;
+    QVector<tt::Telemetry1kFrame> got;
+    for(int i=0;i<stream.size();i+=7)got+=p.feed(stream.mid(i,7));
+    QCOMPARE(got.size(),3);
+    QCOMPARE(got[0].counter,quint8(254));
+    QCOMPARE(got[0].gyroDps[0],12.5);QCOMPARE(got[0].gyroDps[1],-3.25);QCOMPARE(got[0].gyroDps[2],0.75);
+    QCOMPARE(got[0].rollDeg,1.5);QCOMPARE(got[0].pitchDeg,-2.25);
+    QVERIFY(std::abs(got[0].encoderDeg[0]-10.1234567)<1e-6);
+    QVERIFY(std::abs(got[0].encoderDeg[1]-350.7654321)<1e-6);
+    QCOMPARE(got[0].daVolts[0],1.25);QCOMPARE(got[0].daVolts[1],-0.5);
+    QCOMPARE(p.stats().boardFrames,quint64(1));
+    QCOMPARE(p.stats().badChecksums,quint64(1));
+    QCOMPARE(p.stats().counterGaps,quint64(1));
+    QCOMPARE(p.stats().lostFrames,quint64(2));
 }
 QTEST_GUILESS_MAIN(ProtocolTests)
 #include "protocol_tests.moc"

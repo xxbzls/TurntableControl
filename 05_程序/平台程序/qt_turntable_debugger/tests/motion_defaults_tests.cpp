@@ -20,7 +20,7 @@ extern "C" {
 namespace {
 FPGA_IO_Enc_t encoder;
 FPGA_IO_Enc_t auxiliaryEncoders[2];
-QByteArray uartRx,uartTx;
+QByteArray uartRx,uartTx,uartInsTx,uartNetTx;
 quint32 appTick;
 uint8_t velocityMode;
 GPIO_PinState enablePin=GPIO_PIN_RESET;
@@ -149,12 +149,15 @@ uint8_t FPGA_IO_DirectionsMatchedAxis(uint8_t axis){
 float FPGA_IO_DAC_Voltage(uint8_t axis,float voltage){
     return FPGA_IO_DirectionAxis(axis,0u)==2u?-voltage:voltage;
 }
-uint16_t Uart_rxData_get(int,uint8_t *bytes,uint16_t size){
+uint16_t Uart_rxData_get(int uart,uint8_t *bytes,uint16_t size){
+    if(uart!=UART_DEBUG_PORT)return 0u;
     const auto n=qMin(int(size),uartRx.size());std::memcpy(bytes,uartRx.constData(),size_t(n));uartRx.remove(0,n);return uint16_t(n);
 }
 int Uart_tx_busy(int){return 0;}
-uint8_t Uart_try_send(int,const uint8_t *bytes,uint16_t size){
-    uartTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);
+uint8_t Uart_try_send(int uart,const uint8_t *bytes,uint16_t size){
+    if(uart==UART_DEBUG_PORT)uartTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);
+    else if(uart==UART_INS_STATUS_PORT)uartInsTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);
+    else if(uart==UART_NET_STATUS_PORT)uartNetTx+=QByteArray(reinterpret_cast<const char *>(bytes),size);
     return 1u;
 }
 void Uart_send(int uart,uint8_t *bytes,uint16_t size){(void)Uart_try_send(uart,bytes,size);}
@@ -170,7 +173,7 @@ private slots:
     void init(){PIDFlashMock_Reset();
         fpgaReady=true;std::memset(&encoder,0,sizeof(encoder));std::memset(auxiliaryEncoders,0,sizeof(auxiliaryEncoders));
         encoder.online=1;encoder.status=11;for(auto &e:auxiliaryEncoders){e.online=1;e.status=11;}
-        uartRx.clear();uartTx.clear();appTick=0;velocityMode=1;
+        uartRx.clear();uartTx.clear();uartInsTx.clear();uartNetTx.clear();appTick=0;velocityMode=1;
         enablePin=enablePin0=GPIO_PIN_RESET;invalidHardwareWrite=false;
         std::memset(dacCodes,0,sizeof(dacCodes));std::memset(dacWrites,0,sizeof(dacWrites));
         std::memset(dacFlips,0,sizeof(dacFlips));
@@ -547,7 +550,7 @@ private slots:
         };
         for(int n=0;n<110;++n)publish();
         receiveControl(tt::buildRollHold(1,1,0,tt::RollHoldRoll));
-        for(int n=0;n<8;++n)publish();
+        for(int n=0;n<200;++n)publish();
         QVERIFY(axisStatus(0).enabled);
         const auto fresh=diagnostic();
         QVERIFY(std::abs(fresh.p_term+.3f)<1.e-6f);
@@ -667,10 +670,10 @@ private slots:
             if(publish)Binary_UpdateInsFrame(0.f,0.f,gyro.data(),4,++sequence,appTick+1);
             axesFunctionCycle();
         };
-        setAxisAngle(0,90.);
+        setAxisAngle(0,10.);
         for(int n=0;n<110;++n)attitudeCycle();
         receiveControl(tt::buildRollHold(1,1,0,tt::RollHoldRoll));
-        for(int n=0;n<8;++n)attitudeCycle();
+        for(int n=0;n<200;++n)attitudeCycle();
         QVERIFY(axisStatus(0).enabled);
 #if TT_ROLL_HOLD_GYRO_SIGN_CHECK
         int firstConflict=-1;
@@ -679,7 +682,7 @@ private slots:
             const bool publish=n%3==0&&(n<30||n>35);
             if(n==35)firstConflict=-1;
             if(publish&&firstConflict<0&&axisStatus(0).vel_dps<-1.f)firstConflict=n;
-            setAxisAngle(0,90.-n*.002);
+            setAxisAngle(0,10.-n*.002);
             attitudeCycle(publish);
             if(publish&&firstConflict>=0&&n-firstConflict>=50){
                 QCOMPARE(axisStatus(0).enabled,uint8_t(0));
@@ -690,7 +693,7 @@ private slots:
         QFAIL("Commissioning never tripped on a confirmed 50 ms sign mismatch");
 #else
         for(int n=1;n<=80;++n){
-            setAxisAngle(0,90.-n*.002); // -2 deg/s relative to the simulated base.
+            setAxisAngle(0,10.-n*.002); // -2 deg/s relative to the simulated base.
             attitudeCycle();
         }
         QVERIFY(axisStatus(0).enabled);
@@ -1175,7 +1178,11 @@ private slots:
         const auto readV7=[&]{
             uartTx.clear();
             receiveControl(tt::buildRollHoldTuningQuery(true,true));
-            for(int i=0;i<8;++i)axesFunctionCycle();
+            const float zeroGyro[3]={0.f,0.f,0.f};
+            for(int i=0;i<8;++i){
+                Binary_UpdateInsFrame(2.0f,0.f,zeroGyro,4,uint8_t(appTick+1),appTick+1);
+                axesFunctionCycle();
+            }
             tt::Parser parser;
             tt::RollHoldStatus reply{};
             for(const auto &packet:parser.feed(uartTx))
@@ -1196,17 +1203,18 @@ private slots:
             }
         };
 
-        // Warm up INS readiness while unpowered axis sways at +3.0 deg/s (within default +/-5.0 deg/s).
-        advanceMotion(3.0,2.0f,3.0f,110);
+        // Warm up INS readiness while unpowered axis sways at +3.0 deg/s (direction=2: positive motion -> -3.0 deg/s roll gyro).
+        advanceMotion(3.0,2.0f,-3.0f,110);
         const auto initial=readV7();
         QCOMPARE(int(initial.protocolVersion),7);
         QCOMPARE(initial.tuning.engageSpeedTenths,50);
 
-        // Engage while swaying at +3.0 deg/s: accepted and seeds command smoothly near measured rate.
+        // Re-warm INS readiness while swaying at +3.0 deg/s, then engage smoothly.
+        advanceMotion(3.0,2.0f,-3.0f,110);
         auto startTuning=initial.tuning;
         startTuning.rateTenths=100; // 10 deg/s limit.
         receiveControl(tt::buildRollHoldTuningStart(2,axis,tt::RollHoldRoll,startTuning,true,true));
-        advanceMotion(3.0,2.0f,3.0f,4);
+        advanceMotion(3.0,2.0f,-3.0f,4);
         QVERIFY(axisStatus(axis).enabled);
         QVERIFY2(axisStatus(axis).target_ramp>2.0f,
                  qPrintable(QString("Expected bumpless handover near +3.0 deg/s, got %1").arg(axisStatus(axis).target_ramp)));
@@ -1235,16 +1243,19 @@ private slots:
         advanceMotion(7.0,2.0f,7.0f,5);
         QVERIFY(axisStatus(axis).enabled);
 
-        // Active host rate command (even < 10 deg/s) must still be rejected.
+        // Active host rate command on axis (even < 10 deg/s) must still be rejected.
         receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,axis));
         advanceMotion(0.0,0.0f,0.0f,20);
-        receiveControl(controlFrame(0x64));
+        std::array<tt::AxisCommand,3> cmd{};
+        cmd[axis]={0x64,0.0,0.0};
+        receiveControl(axesControlFrame(cmd));
         advanceMotion(0.0,0.0f,0.0f,5);
-        receiveControl(controlFrame(0x69,2.0f,10.0f));
-        advanceMotion(2.0,1.0f,2.0f,20);
+        cmd[axis]={0x69,2.0,10.0};
+        receiveControl(axesControlFrame(cmd));
+        advanceMotion(2.0,1.0f,-2.0f,20);
         uartTx.clear();
         receiveControl(tt::buildRollHoldTuningStart(2,axis,tt::RollHoldRoll,startTuning,true,true));
-        advanceMotion(2.0,1.0f,2.0f,5);
+        advanceMotion(2.0,1.0f,-2.0f,5);
         bool activeCmdRejected=false;
         for(const auto &packet:parser.feed(uartTx))
             if(packet.kind==tt::Packet::RollHold&&packet.rollHold.axis==axis)
@@ -1252,6 +1263,265 @@ private slots:
         QVERIFY(activeCmdRejected);
 #else
         QSKIP("This build has no stabilization gyro tuning.");
+#endif
+    }
+
+    void stabilizationLimitExceedCagesToEncoderZeroAndRecoversAfterOneMinute_data(){
+        QTest::addColumn<int>("axis");
+        QTest::addColumn<double>("tripAngleDeg");
+        QTest::addColumn<quint8>("expectedAlarmBit");
+        QTest::newRow("CH0-upper-limit")<<0<<25.2<<quint8(TT_CB_STATUS_INNER_UPPER_OK);
+        QTest::newRow("CH2-lower-limit")<<2<<-25.2<<quint8(TT_CB_STATUS_OUTER_LOWER_OK);
+    }
+
+    void stabilizationLimitExceedCagesToEncoderZeroAndRecoversAfterOneMinute(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        QFETCH(int,axis);
+        QFETCH(double,tripAngleDeg);
+        QFETCH(quint8,expectedAlarmBit);
+        const uint8_t ch=uint8_t(axis);
+        const uint8_t other=axis==0?2u:0u;
+        const auto attitude=axis==0?tt::RollHoldRoll:tt::RollHoldPitch;
+        const auto otherAttitude=axis==0?tt::RollHoldPitch:tt::RollHoldRoll;
+        QCOMPARE(VelCtrl_SetPidAxis(ch,0.2f,0.f,0.f),0);
+        uint8_t seq=0u;
+        auto latestControlBoardMask=[&](const QByteArray &buf)->int{
+            // RS422-1 同时发 EB 90 31 记录帧，反向查找最近一帧校验正确的 AA AA DD。
+            for(int start=buf.size()-int(TT_CONTROL_BOARD_STATUS_SIZE);start>=0;--start){
+                if(quint8(buf[start])!=0xAAu||quint8(buf[start+1])!=0xAAu||quint8(buf[start+2])!=0xDDu)continue;
+                quint8 s=0;for(int k=2;k<14;++k)s=quint8(s+quint8(buf[start+k]));
+                if(s==quint8(buf[start+14]))return int(quint8(buf[start+5]));
+            }
+            return -1;
+        };
+        const auto stepIns=[&](float angleDeg,float gyroDps,bool publishIns=true){
+            const float roll=axis==0?angleDeg:0.f;
+            const float pitch=axis==2?angleDeg:0.f;
+            const float gyro[3]={axis==0?gyroDps:0.f,axis==2?gyroDps:0.f,0.f};
+            if(publishIns)Binary_UpdateInsFrame(roll,pitch,gyro,4,++seq,appTick+1u);
+            axesFunctionCycle();
+        };
+
+        // Start dual-axis stabilization cleanly near mechanical zero 0 deg.
+        setAxisAngle(0,0.0);setAxisAngle(2,0.0);
+        for(int i=0;i<110;++i)stepIns(0.f,0.f);
+        receiveControl(tt::buildRollHold(1,2,ch,attitude,150,100));
+        stepIns(0.f,0.f);
+        receiveControl(tt::buildRollHold(1,2,other,otherAttitude,150,100));
+        for(int i=0;i<20;++i)stepIns(0.f,0.f);
+        QVERIFY(axisStatus(ch).enabled);
+        QVERIFY(axisStatus(other).enabled);
+        const int normalMask=latestControlBoardMask(uartInsTx);
+        QVERIFY(normalMask>=0);
+        QVERIFY((normalMask&expectedAlarmBit)!=0);
+
+        // Cross +/-25 deg limit: axis stays enabled, asserts AA AA DD limit alarm, switches to encoder control.
+        double encDeg=tripAngleDeg;
+        setAxisAngle(ch,encDeg);
+        uartInsTx.clear();uartNetTx.clear();
+        for(int i=0;i<40;++i)stepIns(5.f,4.f); // Non-zero INS angle & gyro should NOT drive or fault caged axis.
+        QVERIFY(axisStatus(ch).enabled);
+        QVERIFY(axisStatus(other).enabled);
+        const int alarmMask=latestControlBoardMask(uartInsTx);
+        QVERIFY(alarmMask>=0);
+        QCOMPARE(alarmMask&expectedAlarmBit,0);
+        // Command must drive encoder back toward 0 deg (opposite sign of tripAngleDeg).
+        QVERIFY(tripAngleDeg*axisStatus(ch).target_ramp< -0.1f);
+        // Inner velocity loop must use encoder feedback (0 deg/s here), NOT INS gyro (4 deg/s):
+        // p_term == kp * (command_used - 0).
+        VelCtrl_Diagnostics_t diag{};
+        VelCtrl_GetDiagnosticsAxis(ch,&diag);
+        QVERIFY(std::abs(diag.p_term-0.2f*diag.command_used)<1.e-4f);
+
+        // Simulate gimbal slewing back to mechanical zero under encoder command.
+        for(int i=0;i<6000;++i){
+            encDeg+=double(axisStatus(ch).target_ramp)*0.001;
+            setAxisAngle(ch,encDeg);
+            stepIns(28.f,0.f); // Ship still rolling > 25 deg while gimbal returns to 0 deg.
+            QVERIFY(axisStatus(ch).enabled);
+        }
+        QVERIFY2(std::abs(encDeg)<0.05,qPrintable(QString("Expected encoder return to 0 deg, got %1").arg(encDeg)));
+        QVERIFY(std::abs(axisStatus(ch).target_ramp)<0.2f);
+        // Both 100 Hz INS and 1 Hz network board status frames still report the latched limit alarm while caged.
+        QCOMPARE(latestControlBoardMask(uartInsTx)&expectedAlarmBit,0);
+        QCOMPARE(latestControlBoardMask(uartNetTx)&expectedAlarmBit,0);
+
+        // Momentary INS dropout while caged must NOT disable the gimbal; keep holding encoder 0 deg.
+        for(int i=0;i<50;++i){
+            stepIns(0.f,0.f,false);
+            QVERIFY(axisStatus(ch).enabled);
+        }
+
+        // Hold encoder at 0 deg with INS inside +/-25 deg for 30 s, then spike > 25 deg (must reset 60 s timer).
+        setAxisAngle(ch,0.0);
+        for(int i=0;i<30000;++i)stepIns(8.f,0.f);
+        QCOMPARE(latestControlBoardMask(uartInsTx)&expectedAlarmBit,0);
+        QVERIFY(std::abs(axisStatus(ch).target_ramp)<0.01f);
+        for(int i=0;i<10;++i)stepIns(26.f,0.f); // Exceeds +/-25 deg -> resets 1-minute countdown.
+
+        // 40 s after the spike: still < 60 s, must remain caged at encoder 0 deg.
+        for(int i=0;i<40000;++i)stepIns(8.f,0.f);
+        QCOMPARE(latestControlBoardMask(uartInsTx)&expectedAlarmBit,0);
+        QVERIFY(std::abs(axisStatus(ch).target_ramp)<0.01f);
+
+        // Remaining 20 s (+ a few ms to ramp): reaches continuous 60 s within +/-25 deg -> resumes INS stabilization!
+        uartInsTx.clear();
+        for(int i=0;i<20050;++i)stepIns(8.f,0.f);
+        QVERIFY(axisStatus(ch).enabled);
+        const int recoveredMask=latestControlBoardMask(uartInsTx);
+        QVERIFY(recoveredMask>=0);
+        QVERIFY((recoveredMask&expectedAlarmBit)!=0);
+        // Positive INS roll/pitch (+8 deg) with direction=2 demands positive stabilizing velocity command.
+        QVERIFY2(axisStatus(ch).target_ramp>0.5f,
+                 qPrintable(QString("Expected INS stabilization command > 0.5 deg/s, got %1").arg(axisStatus(ch).target_ramp)));
+        // Confirm inner loop switched back to INS gyro feedback.
+        for(int i=0;i<15;++i)stepIns(0.f,1.5f);
+        VelCtrl_GetDiagnosticsAxis(ch,&diag);
+        // direction=2 maps +1.5 deg/s gyro to -1.5 deg/s inertial velocity -> err = cmd - (-1.5).
+        QVERIFY(std::abs(diag.p_term-0.2f*(diag.command_used+1.5f))<0.05f);
+
+        // Trigger limit again and verify user STOP exits cleanly while caged.
+        setAxisAngle(ch,tripAngleDeg);
+        for(int i=0;i<10;++i)stepIns(0.f,0.f);
+        QVERIFY(axisStatus(ch).enabled);
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,ch));
+        for(int i=0;i<5;++i)stepIns(0.f,0.f);
+        QCOMPARE(axisStatus(ch).enabled,uint8_t(0));
+        QCOMPARE(axisStatus(ch).target_ramp,0.f);
+#else
+        QSKIP("Limit-exceeded encoder caging requires stabilization gyro tuning build.");
+#endif
+    }
+
+    void stabilizationRejectsStartWhenEncoderOutsideWorkingRange(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        const float zeroGyro[3]={0.f,0.f,0.f};
+        uint8_t seq=0u;
+        const auto step=[&](){
+            Binary_UpdateInsFrame(-1.2f,3.3f,zeroGyro,4,++seq,appTick+1u);
+            axesFunctionCycle();
+        };
+        const auto reasons=[&](int axis){
+            tt::Parser p;QList<quint8> out;
+            for(const auto &packet:p.feed(uartTx))
+                if(packet.kind==tt::Packet::RollHold&&packet.rollHold.axis==axis)out.append(packet.rollHold.reason);
+            return out;
+        };
+        // 未修零位：CH0 停在 139.8°，CH2 停在 72.7°（台架实测场景）。
+        setAxisAngle(0,139.8);setAxisAngle(2,72.7);
+        for(int i=0;i<110;++i)step();
+        uartTx.clear();
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll,150,100));
+        for(int i=0;i<20;++i)step();
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+        QCOMPARE(axisStatus(0).target_ramp,0.f);
+        QVERIFY(reasons(0).contains(quint8(TT_ROLL_HOLD_ENCODER_OUT_OF_RANGE)));
+        // -30° (330°) 同样拒绝。
+        setAxisAngle(0,330.0);
+        uartTx.clear();
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll,150,100));
+        for(int i=0;i<20;++i)step();
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+        QVERIFY(reasons(0).contains(quint8(TT_ROLL_HOLD_ENCODER_OUT_OF_RANGE)));
+        // 修零位后在工作区内（-10°）正常投入，且不处于归零保持。
+        setAxisAngle(0,350.0);
+        uartTx.clear();
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll,150,100));
+        for(int i=0;i<20;++i)step();
+        QVERIFY(axisStatus(0).enabled);
+        const auto ok=reasons(0);
+        QVERIFY(!ok.isEmpty());
+        QVERIFY(!ok.contains(quint8(TT_ROLL_HOLD_ENCODER_OUT_OF_RANGE)));
+        QVERIFY(!ok.contains(quint8(TT_ROLL_HOLD_LIMIT_CAGED)));
+        // 运行中晃出 ±25°：仍使能，E1 上报“编码器归零保持中”。
+        setAxisAngle(0,26.0);
+        uartTx.clear();
+        for(int i=0;i<20;++i)step();
+        QVERIFY(axisStatus(0).enabled);
+        QVERIFY(reasons(0).contains(quint8(TT_ROLL_HOLD_LIMIT_CAGED)));
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
+        for(int i=0;i<5;++i)step();
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+#else
+        QSKIP("Encoder working-range start guard requires stabilization gyro tuning build.");
+#endif
+    }
+
+    void rs422OneStreamsTelemetryEveryMillisecond(){
+        const float gyro[3]={12.5f,-3.25f,0.75f};
+        setAxisAngle(0,10.0);setAxisAngle(2,350.0);
+        uartNetTx.clear();
+        uint8_t seq=0u;
+        for(int i=0;i<1100;++i){
+            Binary_UpdateInsFrame(1.5f,-2.25f,gyro,4,++seq,appTick+1u);
+            axesFunctionCycle();
+        }
+        int frames=0,boardFrames=0,gaps=0,last=-1;
+        double ch0=-1,ch2=-1;float gx=0,roll=0,pitch=0;
+        for(int pos=0;pos+int(TT_TELEMETRY_1K_SIZE)<=uartNetTx.size();){
+            const auto b=[&](int k){return quint8(uartNetTx[pos+k]);};
+            if(b(0)==0xEBu&&b(1)==0x90u&&b(2)==TT_TELEMETRY_1K_TYPE&&b(3)==TT_TELEMETRY_1K_SIZE){
+                quint8 s=0;for(int k=2;k<48;++k)s=quint8(s+b(k));
+                QCOMPARE(s,b(48));
+                if(last>=0&&quint8(last+1)!=b(4))++gaps;
+                last=b(4);++frames;
+                const char *d=uartNetTx.constData()+pos;
+                memcpy(&gx,d+12,4);memcpy(&roll,d+24,4);memcpy(&pitch,d+28,4);
+                quint32 e0,e2;memcpy(&e0,d+32,4);memcpy(&e2,d+36,4);
+                ch0=e0*1e-7;ch2=e2*1e-7;
+                pos+=int(TT_TELEMETRY_1K_SIZE);continue;
+            }
+            if(b(0)==0xAAu&&b(1)==0xAAu&&b(2)==0xDDu){++boardFrames;pos+=int(TT_CONTROL_BOARD_STATUS_SIZE);continue;}
+            ++pos;
+        }
+        QVERIFY2(frames>=1090,qPrintable(QString("frames=%1").arg(frames)));
+        QCOMPARE(gaps,0);
+        QVERIFY(boardFrames>=1);
+        QCOMPARE(gx,12.5f);QCOMPARE(roll,1.5f);QCOMPARE(pitch,-2.25f);
+        QVERIFY(std::abs(ch0-10.0)<1e-4);
+        QVERIFY(std::abs(ch2-350.0)<1e-4);
+    }
+
+    void insAttitudeV2ReportsContinuityAndChecksumStats(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        const float zeroGyro[3]={0.f,0.f,0.f};
+        receiveControl(tt::buildRollHoldTuningQuery(true,true));
+        Binary_UpdateInsLinkStats(12345u,2u,3u,1u);
+        for(int i=0;i<80;++i){
+            Binary_UpdateInsFrame(0.25f,-0.5f,zeroGyro,4,uint8_t(i),appTick+1u);
+            axesFunctionCycle();
+        }
+        tt::Parser parser;
+        bool sawValidStats=false;
+        for(const auto &packet:parser.feed(uartTx)){
+            if(packet.kind==tt::Packet::InsAttitude&&packet.insAttitude.hasLinkStats&&packet.insAttitude.valid){
+                QCOMPARE(packet.insAttitude.rxFrames,quint32(12345u));
+                QCOMPARE(packet.insAttitude.checksumErrors,quint32(2u));
+                QCOMPARE(packet.insAttitude.sequenceGaps,quint32(3u));
+                QCOMPARE(packet.insAttitude.duplicates,quint32(1u));
+                sawValidStats=true;
+            }
+        }
+        QVERIFY(sawValidStats);
+
+        // Even after INS stops arriving (valid == false), E4 v2 still reports rising checksum errors.
+        uartTx.clear();
+        Binary_UpdateInsLinkStats(12345u,7u,3u,1u);
+        for(int i=0;i<120;++i)axesFunctionCycle();
+        parser.reset(tt::Profile::Document);
+        bool sawInvalidStats=false;
+        for(const auto &packet:parser.feed(uartTx)){
+            if(packet.kind==tt::Packet::InsAttitude&&packet.insAttitude.hasLinkStats&&!packet.insAttitude.valid){
+                QCOMPARE(packet.insAttitude.rxFrames,quint32(12345u));
+                QCOMPARE(packet.insAttitude.checksumErrors,quint32(7u));
+                QCOMPARE(packet.insAttitude.sequenceGaps,quint32(3u));
+                QCOMPARE(packet.insAttitude.duplicates,quint32(1u));
+                sawInvalidStats=true;
+            }
+        }
+        QVERIFY(sawInvalidStats);
+#else
+        QSKIP("INS E4 v2 stats require v7 stabilization build.");
 #endif
     }
     void realPositionAndSpeedControllersKeepAxisParametersSeparate(){
@@ -1755,10 +2025,10 @@ private slots:
             QCOMPARE(a.unclamped,a.p_term + a.i_candidate + a.d_term);
             QCOMPARE(b.unclamped,b.p_term + b.i_candidate + b.d_term);
             QCOMPARE(axisStatus(0).out_v,a.unclamped);
-            QCOMPARE(dacCodes[0],uint16_t((a.unclamped + 5.0f) * 6553.5f));
+            QCOMPARE(dacCodes[0],uint16_t((a.unclamped + VEL_CTRL_OUT_V_LIMIT) * (65535.0f / (2.0f * VEL_CTRL_OUT_V_LIMIT))));
             QCOMPARE(axisStatus(2).out_v,b.unclamped);
             const float ch2Voltage = FPGA_IO_CH2_REVERSE_DAC ? -b.unclamped : b.unclamped;
-            QCOMPARE(dacCodes[2],uint16_t((ch2Voltage + 5.0f) * 6553.5f));
+            QCOMPARE(dacCodes[2],uint16_t((ch2Voltage + VEL_CTRL_OUT_V_LIMIT) * (65535.0f / (2.0f * VEL_CTRL_OUT_V_LIMIT))));
         }
     }
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u
@@ -2674,6 +2944,68 @@ private slots:
         VelCtrl_InitAxis(1);VelCtrl_1msIsrAxis(1);PosCtrl_InitAxis(1);PosCtrl_SetTargetPosAxis(1,180);PosCtrl_1msIsrAxis(1,1);
         QCOMPARE(axisStatus(1).enabled,uint8_t(0));QCOMPARE(axisStatus(1).target_set,0.f);QCOMPARE(axisPositionStatus(1).target,0.f);
         QCOMPARE(dacWrites[0],writes0);QCOMPARE(dacWrites[2],writes2);QCOMPARE(enablePin0,GPIO_PIN_RESET);QCOMPARE(enablePin,GPIO_PIN_RESET);
+    }
+    // Offline command-path comparison. The simulated velocity follows the shaped
+    // target through a first-order lag. It does NOT identify the motor from DA.
+    // Replay a release from rest, with a separately delayed INS observation.
+    void attitudeReturnFromOneTenthDegree(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK && TT_ROLL_HOLD_SINGLE_RAMP
+        constexpr int duration=1500;
+        for(int axis:{0,2})for(int polarity:{-1,1})for(int lag:{0,5,10,15,20,25}){
+            const int latency=lag==0?0:(lag<=10?2:(lag==25?5:4));
+            for(int trial=0;trial<2;++trial){
+                init();
+                const uint8_t a=uint8_t(axis);
+                const double orientation=axis==2?1.:-1.;
+                const int gain=axis==0?50:(trial?100:150);
+                const int rate=trial?300:150;
+                const int preview=axis==0?12:(trial?4:2);
+                const tt::RollHoldTuning settings{150,gain,rate,rate,rate,rate,preview,50};
+                QCOMPARE(VelCtrl_SetPidAxis(a,axis==2?.301f:.251f,15.02f,0.f),0);
+                const auto feed=[&](double actual,double angle,double gyro){
+                    const float sensed=float(std::round(angle*(8388608./180.))*(180./8388608.));
+                    const float g[3]={axis==0?float(gyro):0.f,axis==2?float(gyro):0.f,0.f};
+                    axisEncoder(a).position=(uint32_t(std::lround(orientation*actual*(262144./360.)))<<7)&0x1ffffffu;
+                    Binary_UpdateInsFrame(axis==0?sensed:0.f,axis==2?sensed:0.f,g,4,uint8_t(appTick+1),appTick+1);
+                    axesFunctionCycle();
+                    uartTx.clear();
+                };
+                for(int i=0;i<160;++i)feed(0,0,0);
+                const auto start=tt::buildRollHoldTuningStart(axis==0?2:1,axis,
+                    axis==0?tt::RollHoldRoll:tt::RollHoldPitch,settings,true,true);
+                QVERIFY(!start.isEmpty());
+                receiveControl(start);
+                for(int i=0;i<200;++i)feed(0,0,0);
+                QVERIFY(axisStatus(a).enabled);
+                const double alpha=lag?1.-std::exp(-1./lag):1.;
+                std::vector<double> angle(duration+1),speed(duration+1);
+                angle[0]=polarity*.1;
+                double overshoot=0,peakRate=0,peakDacCommand=0;
+                int first=-1,settled=0;
+                for(int i=0;i<duration;++i){
+                    const int j=i-latency;
+                    feed(angle[i],j<0?0.:angle[j],j<0?0.:speed[j]);
+                    const auto st=axisStatus(a);
+                    QVERIFY(st.enabled && !invalidHardwareWrite && !axisStatus(2-a).enabled);
+                    const double commanded=orientation*double(st.target_ramp);
+                    peakRate=std::max(peakRate,std::abs(commanded));
+                    peakDacCommand=std::max(peakDacCommand,std::abs(double(st.out_v)));
+                    speed[i+1]=speed[i]+alpha*(commanded-speed[i]);
+                    angle[i+1]=angle[i]+.001*speed[i+1];
+                    overshoot=std::max(overshoot,-polarity*angle[i+1]);
+                    if(first<0&&std::abs(angle[i+1])<=.001)first=i+1;
+                    if(std::abs(angle[i+1])>.0005)settled=i+2;
+                }
+                QVERIFY(first>0 && settled<=duration-200);
+                QVERIFY(peakRate>0 && peakRate<=15.0 && peakDacCommand<=5.);
+                if(trial)QVERIFY(overshoot<=.01);
+                qInfo("RETURN,%d,%d,%d,%d,%d,%d,%d,%.8f,%.6f,%.6f",
+                      axis,polarity,lag,latency,trial,first,settled,overshoot,peakRate,peakDacCommand);
+            }
+        }
+#else
+        QSKIP("Requires the gyro stabilization and tuning build.");
+#endif
     }
     void reinitializationRestoresTen(){
         QCOMPARE(VelCtrl_SetShapeAxis(2,0),0);tick();

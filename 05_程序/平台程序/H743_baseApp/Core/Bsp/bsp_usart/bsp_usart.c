@@ -112,7 +112,11 @@ uint8_t Uart_try_send(UartType uartType, const uint8_t *buf, uint16_t bufLen)
            直接启动DMA流必须先使能USART的发送DMA请求，否则传输不发生 */
         SET_BIT(m_huart[uartType]->Instance->CR3, USART_CR3_DMAT);
 
+#ifdef __HAL_DMA_GET_TC_FLAG_INDEX
+        __HAL_DMA_CLEAR_FLAG(hdma, __HAL_DMA_GET_TC_FLAG_INDEX(hdma));
+#else
         __HAL_DMA_CLEAR_FLAG(hdma, DMA_FLAG_TCIF0_4);
+#endif
         hdma->State = HAL_DMA_STATE_READY;
         started = HAL_DMA_Start(hdma, (uint32_t)m_txData[uartType],
                                 (uint32_t)&m_uart[uartType]->TDR, bufLen) == HAL_OK;

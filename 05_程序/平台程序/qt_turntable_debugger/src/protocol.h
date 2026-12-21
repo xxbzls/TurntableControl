@@ -175,6 +175,8 @@ struct InsAttitudeStatus {
     double rollDeg=0,pitchDeg=0;
     quint8 sequence=0,navStatus=0;
     bool valid=false;
+    bool hasLinkStats=false;
+    quint32 rxFrames=0,checksumErrors=0,sequenceGaps=0,duplicates=0;
 };
 struct DigitalIoStatus {
     quint8 dinFiltered=0,dinActive=0,doutApplied=0;
@@ -274,4 +276,35 @@ QString rejectionCodeText(quint8 code);
 double wrap180(double angle);
 // 仅用于离线演示和测试；不打开串口、不触发硬件。
 QByteArray demoFeedback(Profile profile, const Telemetry &sample);
+
+// RS422-1（921600 bps）1000Hz 记录帧 EB 90 31（49 字节，小端，字节2~47累加和校验）。
+// 同一串口每秒夹带一帧 AA AA DD（15 字节）控制板状态帧。
+constexpr int Telemetry1kSize=49;
+constexpr int ControlBoardStatusSize=15;
+struct Telemetry1kFrame {
+    quint8 counter=0,navStatus=0,insSequence=0,flags=0;
+    quint32 tick=0;
+    std::array<double,3> gyroDps{{0,0,0}};
+    double rollDeg=0,pitchDeg=0;
+    std::array<double,2> encoderDeg{{0,0}}; // [0]=CH0，[1]=CH2，单圈 [0,360)。
+    std::array<double,2> daVolts{{0,0}};
+    bool insValid() const { return flags&1u; }
+    bool ch0Enabled() const { return flags&2u; }
+    bool ch2Enabled() const { return flags&4u; }
+};
+struct Telemetry1kStats {
+    quint64 bytes=0,frames=0,boardFrames=0,badChecksums=0,discarded=0,counterGaps=0,lostFrames=0;
+};
+class Telemetry1kParser {
+public:
+    void reset();
+    QVector<Telemetry1kFrame> feed(const QByteArray &bytes);
+    const Telemetry1kStats &stats() const { return m_stats; }
+private:
+    QByteArray m_buffer;
+    Telemetry1kStats m_stats;
+    bool m_haveCounter=false;
+    quint8 m_lastCounter=0;
+};
+QByteArray encodeTelemetry1k(const Telemetry1kFrame &frame); // 测试与演示用。
 }

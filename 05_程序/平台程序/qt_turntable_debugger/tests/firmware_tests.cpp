@@ -26,7 +26,7 @@ constexpr bool dualAttitudeEnabled=true;
 constexpr bool dualAttitudeEnabled=false;
 #endif
 
-QByteArray rx,tx;
+QByteArray rx,tx,insStatusTx,netStatusTx;
 VelCtrl_Status_t velocity;
 PosCtrl_Status_t position;
 VelCtrl_Status_t velocity0;
@@ -189,9 +189,20 @@ QByteArray zeroReply(quint8 axis,quint8 result){
 }
 }
 extern "C" {
-uint16_t Uart_rxData_get(int,uint8_t *b,uint16_t size){const auto n=qMin(int(size),rx.size());std::memcpy(b,rx.constData(),size_t(n));rx.remove(0,n);return uint16_t(n);}
-int Uart_tx_busy(int){return uartBusy?1:0;}
-uint8_t Uart_try_send(int,const uint8_t *b,uint16_t size){
+uint16_t Uart_rxData_get(int uart,uint8_t *b,uint16_t size){
+    if(uart!=UART_DEBUG_PORT)return 0;
+    const auto n=qMin(int(size),rx.size());std::memcpy(b,rx.constData(),size_t(n));rx.remove(0,n);return uint16_t(n);
+}
+int Uart_tx_busy(int uart){return (uart==UART_DEBUG_PORT&&uartBusy)?1:0;}
+uint8_t Uart_try_send(int uart,const uint8_t *b,uint16_t size){
+    if(uart==UART_INS_STATUS_PORT){
+        insStatusTx+=QByteArray(reinterpret_cast<const char *>(b),size);
+        return 1;
+    }
+    if(uart==UART_NET_STATUS_PORT){
+        netStatusTx+=QByteArray(reinterpret_cast<const char *>(b),size);
+        return 1;
+    }
     if(uartBusy)return 0;
     if(uartStartFailures){--uartStartFailures;return 0;}
     tx+=QByteArray(reinterpret_cast<const char *>(b),size);
@@ -315,7 +326,8 @@ class FirmwareTests:public QObject {
 private slots:
     void displayFrameRoundtripAndChecksums();
     void displayAverageIsWrapSafeAndOutputOnly();
-    void init(){PIDFlashMock_Reset();rx.clear();tx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;fpgaFault=uartBusy=false;uartStartFailures=0;digitalSnapshot={};enablePending.fill(false);deferEnable.fill(false);fpgaZeroCalls.fill(0);velocityRebaseCalls.fill(0);positionRebaseCalls.fill(0);stopFaultCalls.fill(0);daDirection=defaultDaDirection;measurementDirection=defaultMeasurementDirection;directionSafeDac.fill(0);directionDacWrites.fill(0);Binary_Init();}
+    void controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits();
+    void init(){PIDFlashMock_Reset();rx.clear();tx.clear();insStatusTx.clear();netStatusTx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;fpgaFault=uartBusy=false;uartStartFailures=0;digitalSnapshot={};enablePending.fill(false);deferEnable.fill(false);fpgaZeroCalls.fill(0);velocityRebaseCalls.fill(0);positionRebaseCalls.fill(0);stopFaultCalls.fill(0);daDirection=defaultDaDirection;measurementDirection=defaultMeasurementDirection;directionSafeDac.fill(0);directionDacWrites.fill(0);Binary_Init();}
     void pidStorageOnlineSaveAndBootLoad();
     void directionFlashSaveAndBootLoad();
     void mechanicalZeroAndAngleLimitsFlashRestore_data();
@@ -3184,6 +3196,87 @@ void FirmwareTests::displayAverageIsWrapSafeAndOutputOnly(){
     const auto angle=TT_DisplayAverageAngle(&f);
     TT_DisplayAverageUpdate(&f,123,9,100,1);QCOMPARE(TT_DisplayAverageAngle(&f),angle);
     TT_DisplayAverageUpdate(&f,modulo/4,12,2,1);QCOMPARE(f.count,uint8_t(1));QCOMPARE(TT_DisplayAverageAngle(&f),uint32_t(900000000));
+}
+
+void FirmwareTests::controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits(){
+    const auto parse=[](const QByteArray &bytes){
+        QCOMPARE(bytes.size(),int(TT_CONTROL_BOARD_STATUS_SIZE));
+        QCOMPARE(quint8(bytes[0]),quint8(0xaa));
+        QCOMPARE(quint8(bytes[1]),quint8(0xaa));
+        QCOMPARE(quint8(bytes[2]),quint8(0xdd));
+        quint8 checksum=0;
+        for(int i=2;i<14;++i)checksum=quint8(checksum+quint8(bytes[i]));
+        QCOMPARE(quint8(bytes[14]),checksum);
+    };
+    const auto readI32=[](const QByteArray &bytes,int offset){
+        return qint32(qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(bytes.constData()+offset)));
+    };
+
+    // Debug port (RS422_2) busy must never block RS422_3 (100 Hz) or RS422_1 (1 Hz) status output.
+    uartBusy=true;
+    velocity0.enabled=1;
+    velocity.enabled=0;
+    // Inner CH0 = 2.0000 deg (e.g. 365 deg minus 3 deg mechanical zero wrapped to [0, 360)),
+    // Outer CH2 = 358.0000 deg (e.g. 1 deg minus 3 deg wrapped to [0, 360)).
+    setPosition(0,2.0);
+    setPosition(2,358.0);
+    digitalSnapshot={uint8_t((1u<<1)|(1u<<5)),0u,0u,1u}; // DIN1=1 (inner unlocked), DIN5=1 (outer unlocked)
+
+    for(quint32 ms=1;ms<=1000;++ms){
+        tick=ms;
+        Binary_AfterControlAxes();
+    }
+    QCOMPARE(insStatusTx.size(),100*int(TT_CONTROL_BOARD_STATUS_SIZE));
+    // RS422_1: 1000 x EB 90 31 (49 B) per second, one AA AA DD appended to the 1 s packet.
+    QCOMPARE(netStatusTx.size(),1000*int(TT_TELEMETRY_1K_SIZE)+int(TT_CONTROL_BOARD_STATUS_SIZE));
+    QCOMPARE(quint8(netStatusTx[0]),quint8(0xeb));
+    QCOMPARE(quint8(netStatusTx[1]),quint8(0x90));
+    QCOMPARE(quint8(netStatusTx[4]),quint8(0));
+    QCOMPARE(quint8(netStatusTx[int(TT_TELEMETRY_1K_SIZE)+4]),quint8(1));
+    const QByteArray firstIns=insStatusTx.left(int(TT_CONTROL_BOARD_STATUS_SIZE));
+    const QByteArray firstNet=netStatusTx.right(int(TT_CONTROL_BOARD_STATUS_SIZE));
+    parse(firstIns);
+    QCOMPARE(firstNet,firstIns);
+    QCOMPARE(quint8(firstIns[3]),quint8(1));
+    QCOMPARE(quint8(firstIns[4]),quint8(0));
+    // All four +/-25 deg limits OK (bits 0..3 = 1), both locks unlocked (bits 4..5 = 1) -> 0x3F.
+    QCOMPARE(quint8(firstIns[5]),quint8(0x3f));
+    QVERIFY(qAbs(readI32(firstIns,6)-20000)<=1);
+    QVERIFY(qAbs(readI32(firstIns,10)-3580000)<=1);
+
+    // Check near-360 wrap (must emit 0, never 3600000), +/-25 deg limit alarm bits, and lock bits.
+    insStatusTx.clear();
+    velocity0.enabled=0;
+    velocity.enabled=1;
+    encoders[0].position=(1u<<25)-1u; // 359.999989 deg -> wraps to 0.0000 deg, within +/-25 deg.
+    setPosition(2,25.5); // Outer CH2 >= +25 deg -> outer upper limit triggered (bit2 = 0).
+    digitalSnapshot={uint8_t(1u<<1),0u,0u,1u}; // DIN1=1 (inner unlocked), DIN5=0 (outer locked)
+    tick=1010;
+    Binary_AfterControlAxes();
+    QCOMPARE(insStatusTx.size(),int(TT_CONTROL_BOARD_STATUS_SIZE));
+    parse(insStatusTx);
+    QCOMPARE(quint8(insStatusTx[3]),quint8(0));
+    QCOMPARE(quint8(insStatusTx[4]),quint8(1));
+    // bit0=1 (inner upper ok), bit1=1 (inner lower ok), bit2=0 (outer upper alarm),
+    // bit3=1 (outer lower ok), bit4=1 (inner unlocked), bit5=0 (outer locked) -> 0x1b.
+    QCOMPARE(quint8(insStatusTx[5]),quint8(0x1b));
+    QCOMPARE(readI32(insStatusTx,6),qint32(0));
+    QVERIFY(qAbs(readI32(insStatusTx,10)-255000)<=1);
+
+    // Check inner lower limit (334.5 deg == -25.5 deg <= -25 deg -> bit1 = 0) and outer lower limit.
+    insStatusTx.clear();
+    setPosition(0,334.5);
+    setPosition(2,334.0);
+    digitalSnapshot={0u,0u,0u,1u}; // Both locked (bits 4..5 = 0).
+    tick=1020;
+    Binary_AfterControlAxes();
+    QCOMPARE(insStatusTx.size(),int(TT_CONTROL_BOARD_STATUS_SIZE));
+    parse(insStatusTx);
+    // bit0=1 (inner upper ok), bit1=0 (inner lower alarm), bit2=1 (outer upper ok),
+    // bit3=0 (outer lower alarm), bits 4..5=0 (both locked) -> 0x05.
+    QCOMPARE(quint8(insStatusTx[5]),quint8(0x05));
+    QVERIFY(qAbs(readI32(insStatusTx,6)-3345000)<=1);
+    QVERIFY(qAbs(readI32(insStatusTx,10)-3340000)<=1);
 }
 
 QTEST_GUILESS_MAIN(FirmwareTests)

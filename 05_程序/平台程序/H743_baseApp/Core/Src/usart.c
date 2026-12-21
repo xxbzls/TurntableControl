@@ -194,11 +194,8 @@ void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-#if TT_BINARY_PROTOCOL
-  huart1.Init.BaudRate = 115200;
-#else
+  /* RS422-1：921600 bps，1000Hz EB 90 31 记录帧 + 1Hz AA AA DD 控制板状态帧。 */
   huart1.Init.BaudRate = 921600;
-#endif
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;
@@ -330,7 +327,11 @@ void MX_USART6_UART_Init(void)
 
   /* USER CODE END USART6_Init 1 */
   huart6.Instance = USART6;
+#if TT_BINARY_PROTOCOL
+  huart6.Init.BaudRate = 460800; /* RS422-2 调试上位机口。 */
+#else
   huart6.Init.BaudRate = 115200;
+#endif
   huart6.Init.WordLength = UART_WORDLENGTH_8B;
   huart6.Init.StopBits = UART_STOPBITS_1;
   huart6.Init.Parity = UART_PARITY_NONE;

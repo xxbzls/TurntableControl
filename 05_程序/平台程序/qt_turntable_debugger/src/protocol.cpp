@@ -60,17 +60,21 @@ bool scaled(double value, NegativeEncoding encoding, quint32 *out) {
         ? ~quint32(-integer) : quint32(integer);
     return true;
 }
-bool textPrefix(const QByteArray &b) {
-    const QList<QByteArray> prefixes = {"OK", "ERR,", "STA,", "PMOT,", "POSN,", "[ENC]", "["};
-    for (const auto &p : prefixes)
-        if (b.startsWith(p) || (b.size() < p.size() && p.startsWith(b))) return true;
+bool textPrefix(const char *data, int len) {
+    static const char *const prefixes[] = {"OK", "ERR,", "STA,", "PMOT,", "POSN,", "[ENC]", "["};
+    for (const char *p : prefixes) {
+        const int plen = int(std::strlen(p));
+        const int n = len < plen ? len : plen;
+        if (n > 0 && std::memcmp(data, p, size_t(n)) == 0) return true;
+    }
     return false;
 }
-bool legacyFrame(const QByteArray &b, Telemetry *t) {
-    if (b.size() < 44 || b.mid(40,4) != QByteArray::fromHex("0000807f")) return false;
+bool legacyFrame(const char *data, int len, Telemetry *t) {
+    static const uchar tail[4] = {0x00, 0x00, 0x80, 0x7f};
+    if (len < 44 || std::memcmp(data + 40, tail, 4) != 0) return false;
     float f[10];
     for (int i=0;i<10;++i) {
-        const quint32 u=qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(b.constData()+i*4));
+        const quint32 u=qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(data+i*4));
         std::memcpy(&f[i],&u,4);
         if (!std::isfinite(f[i])) return false;
     }
@@ -98,84 +102,92 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
     QVector<Packet> result;
     // 有界接收缓冲。正常串口块远小于此值，异常输入也不能无限占用内存。
     if(m_buffer.size()>1024*1024) discard(m_buffer.size()-65536);
-    while(!m_buffer.isEmpty()) {
+    static const QByteArray headerMagic=QByteArray::fromHex("a5a5");
+    int pos=0;
+    auto avail=[&]{return m_buffer.size()-pos;};
+    auto drop=[&](int n){pos+=n;m_stats.discarded+=quint64(n);};
+    auto byteAt=[&](int offset){return quint8(m_buffer.at(pos+offset));};
+    auto ptrAt=[&](int offset){return reinterpret_cast<const uchar *>(m_buffer.constData()+pos+offset);};
+    while(pos<m_buffer.size()) {
         if(m_profile==Profile::Document) {
-            const int header=m_buffer.indexOf(QByteArray::fromHex("a5a5"));
-            if(header<0) { const int keep=quint8(m_buffer.at(m_buffer.size()-1))==0xa5?1:0; discard(m_buffer.size()-keep); break; }
-            if(header>0) discard(header);
-            if(m_buffer.size()<3) break;
-            const quint8 type=quint8(m_buffer.at(2));
+            const int header=m_buffer.indexOf(headerMagic,pos);
+            if(header<0) { const int keep=quint8(m_buffer.at(m_buffer.size()-1))==0xa5?1:0; drop(avail()-keep); break; }
+            if(header>pos) drop(header-pos);
+            if(avail()<3) break;
+            const quint8 type=byteAt(2);
             const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3||type==0xe4;
             int size=type==0xba?75:((type==0 || type==1)?44:0);
             if(type==0xd0){
-                if(m_buffer.size()<6)break;
-                const quint8 version=quint8(m_buffer.at(3));
-                const quint16 length=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
+                if(avail()<6)break;
+                const quint8 version=byteAt(3);
+                const quint16 length=qFromLittleEndian<quint16>(ptrAt(4));
                 if((version==1&&length==72)||(version==2&&length==88)||(version==3&&length==89))size=int(length);
             }
             if(type==0xd7){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==32)size=32;
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==32)size=32;
             }
             if(type==0xd8){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==11)size=11;
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==11)size=11;
             }
             if(type==0xda){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==angleLimitStatusSize)
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==angleLimitStatusSize)
                     size=angleLimitStatusSize;
             }
             if(type==0xdc){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==protectionStatusSize)
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==protectionStatusSize)
                     size=protectionStatusSize;
             }
             if(type==0xde){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==directionStatusSize)
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==directionStatusSize)
                     size=directionStatusSize;
             }
             if(type==0xdf){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==overshootStatusSize)
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==overshootStatusSize)
                     size=overshootStatusSize;
             }
             if(type==0xe1){
-                if(m_buffer.size()<6)break;
-                const quint8 version=quint8(m_buffer[3]);
-                const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
+                if(avail()<6)break;
+                const quint8 version=byteAt(3);
+                const int n=qFromLittleEndian<quint16>(ptrAt(4));
                 if((version==1&&n==24)||(version==2&&n==25)||(version==3&&n==26)||(version==4&&n==28)||
                    (version==5&&n==rollHoldTuningStatusSize)||
                    (version==6&&n==rollHoldPreviewStatusSize)||
                    (version==7&&n==rollHoldEngageStatusSize))size=n;
             }
             if(type==0xe4){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==22)
-                    size=22;
+                if(avail()<6)break;
+                const quint8 version=byteAt(3);
+                const int n=qFromLittleEndian<quint16>(ptrAt(4));
+                if((version==1&&n==22)||(version==2&&n==38))
+                    size=n;
             }
             if(type==0xe3){
-                if(m_buffer.size()<6)break;
-                if(quint8(m_buffer[3])==1&&qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4))==digitalStatusSize)
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==digitalStatusSize)
                     size=digitalStatusSize;
             }
             if(type==0xd4||type==0xd5||type==0xd6){
-                if(m_buffer.size()<6)break;
-                const int n=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(m_buffer.constData()+4));
-                if(quint8(m_buffer.at(3))==2&&((type==0xd4&&n==88)||(type==0xd5&&n>=85&&n<=297)||(type==0xd6&&n==64)))size=n;
+                if(avail()<6)break;
+                const int n=qFromLittleEndian<quint16>(ptrAt(4));
+                if(byteAt(3)==2&&((type==0xd4&&n==88)||(type==0xd5&&n>=85&&n<=297)||(type==0xd6&&n==64)))size=n;
             }
-            if(size==0) { discard(1); continue; }
-            if(m_buffer.size()<size) break;
-            const QByteArray raw=m_buffer.left(size);
-            if(sum(raw,versioned?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; discard(1); continue; }
+            if(size==0) { drop(1); continue; }
+            if(avail()<size) break;
+            const QByteArray raw=m_buffer.mid(pos,size);
+            if(sum(raw,versioned?2:0,size-1)!=quint8(raw.at(size-1))) { ++m_stats.badChecksums; drop(1); continue; }
             // 数据反馈第4字节为保留0，拒绝碰巧校验相等的未知帧。
-            if(type!=0xba && !versioned && raw.at(3)!=0) { discard(1); continue; }
+            if(type!=0xba && !versioned && raw.at(3)!=0) { drop(1); continue; }
             Packet p; p.raw=raw;
             if(type==0xe3){
                 const auto *data=reinterpret_cast<const uchar *>(raw.constData());
                 if((data[6]|data[7]|data[8])>0x3f||data[9]>1||data[14]!=0){
-                    discard(1);continue;
+                    drop(1);continue;
                 }
                 auto &status=p.digitalStatus;
                 status.dinFiltered=data[6];
@@ -193,11 +205,18 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 std::memcpy(&roll,&rollBits,sizeof(roll));
                 std::memcpy(&pitch,&pitchBits,sizeof(pitch));
                 if(data[20]>1||!std::isfinite(roll)||!std::isfinite(pitch)){
-                    discard(1);continue;
+                    drop(1);continue;
                 }
                 status.tick=qFromLittleEndian<quint32>(data+6);
                 status.rollDeg=roll;status.pitchDeg=pitch;
                 status.sequence=data[18];status.navStatus=data[19];status.valid=data[20]!=0;
+                if(data[3]==2&&size==38){
+                    status.hasLinkStats=true;
+                    status.rxFrames=qFromLittleEndian<quint32>(data+21);
+                    status.checksumErrors=qFromLittleEndian<quint32>(data+25);
+                    status.sequenceGaps=qFromLittleEndian<quint32>(data+29);
+                    status.duplicates=qFromLittleEndian<quint32>(data+33);
+                }
                 p.kind=Packet::InsAttitude;++m_stats.displayFrames;
             }else if(type==0xe1){
                 auto &d=p.rollHold;
@@ -225,15 +244,15 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     const int maxRate=wide?RollHoldMaxRateTenths:
                         (d.extendedRange?RollHoldV3MaxRateTenths:RollHoldLegacyMaxRateTenths);
                     if(rateTenths==0||rateTenths>maxRate){
-                        discard(1);continue;
+                        drop(1);continue;
                     }
                     if(!d.extendedRange)d.direction=data[22]&3u;
                     d.rateLimitDps=rateTenths/10.0;
                     if(tuning)d.tuning.rateTenths=rateTenths;
-                }else if(d.extendedRange){discard(1);continue;}
-                if(d.state>2||d.reason>8||(d.flags&~knownFlags)||d.direction>2||
+                }else if(d.extendedRange){drop(1);continue;}
+                if(d.state>2||d.reason>10||(d.flags&~knownFlags)||d.direction>2||
                    !std::isfinite(d.rollDeg)||!std::isfinite(d.commandDps)){
-                    discard(1);continue;
+                    drop(1);continue;
                 }
                 d.axis=(d.flags&RollHoldAxisCH0)?0:2;
                 d.attitude=(d.flags&RollHoldMeasurePitch)?RollHoldPitch:RollHoldRoll;
@@ -241,7 +260,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     const int kpTenths=wide?qFromLittleEndian<quint16>(data+23):data[23];
                     const int maxKp=wide?RollHoldMaxKpTenths:
                         (d.extendedRange?RollHoldV3MaxKpTenths:RollHoldLegacyMaxKpTenths);
-                    if(kpTenths==0||kpTenths>maxKp){discard(1);continue;}
+                    if(kpTenths==0||kpTenths>maxKp){drop(1);continue;}
                     d.gainSupported=true;
                     d.kpPerSecond=kpTenths/10.0;
                     if(tuning)d.tuning.kpTenths=kpTenths;
@@ -253,7 +272,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     d.tuning.slewTenths=qFromLittleEndian<quint16>(data+33);
                     if(withPreview)d.tuning.previewMs=data[35];
                     if(withEngageLimit)d.tuning.engageSpeedTenths=qFromLittleEndian<quint16>(data+36);
-                    if(!validRollHoldTuning(d.tuning,withPreview,withEngageLimit)){discard(1);continue;}
+                    if(!validRollHoldTuning(d.tuning,withPreview,withEngageLimit)){drop(1);continue;}
                 }
                 p.kind=Packet::RollHold;++m_stats.parameterFrames;
             }else if(type==0xdf){
@@ -264,7 +283,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 const quint32 target=qFromLittleEndian<quint32>(data+12);
                 if((d.axis!=1&&d.axis!=3)||d.state>OvershootState::FeedbackGap||target>=36000000u||
                    data[20]!=0||data[21]!=0||data[22]!=0){
-                    discard(1);continue;
+                    drop(1);continue;
                 }
                 d.moveId=qFromLittleEndian<quint32>(data+8);
                 d.target=target/100000.;
@@ -286,7 +305,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 const bool validOperation=d.operation==DirectionKind::Query||
                     (directionConfigKind(d.operation)&&d.requestId==0);
                 if(!validSigns||!validOperation||d.result>DirectionResult::LimitsActive||quint8(raw[11])>1||raw[14]!=0){
-                    discard(1);continue;
+                    drop(1);continue;
                 }
                 p.kind=Packet::AxisDirection;++m_stats.parameterFrames;
             }else if(type==0xdc){
@@ -306,7 +325,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 }
                 const quint32 trip=qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+24));
                 if(d.alarm==ProtectionType::None||d.alarm==ProtectionType::Feedback)valid=valid&&trip==0;
-                if(!valid){discard(1);continue;}
+                if(!valid){drop(1);continue;}
                 d.requestId=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+22));
                 d.tripValue=trip/100.;
                 p.kind=Packet::Protection;++m_stats.parameterFrames;
@@ -324,7 +343,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                    ((d.axis!=1&&d.axis!=3)&&d.result!=AngleLimitResult::InvalidAxis)||
                    d.lower<=-180.||d.lower>0.||d.upper<0.||d.upper>=180.||
                    (d.flags==both&&d.lower>=d.upper)||raw[20]!=0||raw[21]!=0||raw[22]!=0){
-                    discard(1);continue;
+                    drop(1);continue;
                 }
                 p.kind=Packet::AngleLimit;++m_stats.parameterFrames;
             }else if(type==0xd8){
@@ -333,7 +352,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 d.result=MechanicalZeroResult(quint8(raw[7]));
                 if(d.result>MechanicalZeroResult::LimitsActive||
                    ((d.axis!=1&&d.axis!=3)&&d.result!=MechanicalZeroResult::InvalidAxis)){
-                    discard(1);continue;
+                    drop(1);continue;
                 }
                 d.requestId=qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+8));
                 p.kind=Packet::MechanicalZero;++m_stats.parameterFrames;
@@ -343,7 +362,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 auto &d=p.display;d.tick=u32(8);d.sequence=quint8(raw[30]);
                 d.position[0]=u32(12)*1.e-7;d.position[2]=u32(16)*1.e-7;
                 d.velocity[0]=f32(20);d.velocity[2]=f32(24);d.status[0]=quint8(raw[28]);d.status[2]=quint8(raw[29]);
-                if(quint8(raw[6])!=5||raw[7]!=0||d.position[0]>=360||d.position[2]>=360||!std::isfinite(d.velocity[0])||!std::isfinite(d.velocity[2])){discard(1);continue;}
+                if(quint8(raw[6])!=5||raw[7]!=0||d.position[0]>=360||d.position[2]>=360||!std::isfinite(d.velocity[0])||!std::isfinite(d.velocity[2])){drop(1);continue;}
                 p.kind=Packet::Display;++m_stats.displayFrames;
             }else if(type==0xd4||type==0xd5||type==0xd6){
                 auto u32=[&](int o){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+o));};
@@ -379,21 +398,21 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     int offset=d.hasParameters?88:32;
                     valid=valid&&(raw[7]==3||d.ins)&&d.id!=0&&count>=1&&count<=4&&d.total>=1&&d.total<=2048&&d.first+count<=d.total&&d.period==1&&
                         (d.trigger==65535||d.trigger<d.total)&&d.hasParameters==(d.first==0)&&quint8(raw[15])<=3&&raw[26]==0&&raw[27]==0&&size==offset+52*count+1;
-                    if(!valid){discard(1);continue;}
+                    if(!valid){drop(1);continue;}
                     if(d.hasParameters)for(int i=0;i<14;++i){d.parameters[i]=f32(32+i*4);valid=valid&&std::isfinite(d.parameters[i]);}
                     for(int i=0;i<count;++i){int b=offset+i*52;CaptureSample r;r.tick=u32(b);r.rawPosition=u32(b+4);r.sequence=u16(b+8);r.flags=u16(b+10);
                         valid=valid&&r.tick==quint32(d.oldestTick+d.first+i)&&r.rawPosition<33554432u;
                         for(int j=0;j<10;++j){r.value[j]=f32(b+12+j*4);valid=valid&&std::isfinite(r.value[j]);}d.samples.append(r);}
                     p.kind=Packet::Capture;
                 }
-                if(!valid){discard(1);continue;}
+                if(!valid){drop(1);continue;}
                 ++m_stats.parameterFrames;
             }else if(type==0xd0) {
                 auto read32=[&](int offset){return qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(raw.constData()+offset));};
                 auto read16=[&](int offset){return qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(raw.constData()+offset));};
                 auto readFloat=[&](int offset){quint32 u=read32(offset);float f;std::memcpy(&f,&u,4);return double(f);};
                 auto &d=p.debug;
-                if(size==89){d.axis=quint8(raw.at(87));if(d.axis!=0&&d.axis!=2){discard(1);continue;}}
+                if(size==89){d.axis=quint8(raw.at(87));if(d.axis!=0&&d.axis!=2){drop(1);continue;}}
                 d.tick=read32(6);d.sequence=read32(10);
                 bool finite=true;
                 for(int a=0;a<3;++a){d.rawPosition[a]=read32(14+a*4);d.velocity[a]=readFloat(26+a*4);finite=finite&&std::isfinite(d.velocity[a]);}
@@ -401,7 +420,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 for(double v:{d.target,d.command,d.referencePosition,d.referenceVelocity,d.output})finite=finite&&std::isfinite(v);
                 if(size>=88){d.hasMotionParameters=true;d.vmax=readFloat(71);d.acc=readFloat(75);d.dec=readFloat(79);d.jerk=readFloat(83);
                     for(double v:{d.vmax,d.acc,d.dec,d.jerk})finite=finite&&std::isfinite(v);}
-                if(!finite){discard(1);continue;}
+                if(!finite){drop(1);continue;}
                 d.zone=quint8(raw.at(58));d.busy=quint8(raw.at(59));d.inPosition=quint8(raw.at(60));d.watchdog=quint8(raw.at(61));d.enabled=quint8(raw.at(62));
                 d.encoderStatus=read16(63);d.encoderErrors=read16(65);d.sampleSequence=read16(67);d.lastError=quint8(raw.at(69));d.rejectedLowByte=quint8(raw.at(70));
                 p.kind=Packet::Debug;++m_stats.debugFrames;
@@ -416,37 +435,41 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 }
                 ++m_stats.frames;
             }
-            result.append(p); m_buffer.remove(0,size);
+            result.append(p); pos+=size;
         } else {
             Telemetry t;
-            if(legacyFrame(m_buffer,&t)) {
-                Packet p; p.kind=Packet::Feedback; p.telemetry=t; p.raw=m_buffer.left(44);
+            const char *cur=m_buffer.constData()+pos;
+            const int rem=avail();
+            if(legacyFrame(cur,rem,&t)) {
+                Packet p; p.kind=Packet::Feedback; p.telemetry=t; p.raw=m_buffer.mid(pos,44);
                 if(m_haveCounter) {
                     const quint32 delta=(t.counter-m_lastCounter)&0xffffffu;
                     if(delta>1 && delta<0x800000u) m_stats.counterGaps+=delta-1;
                     else if(delta==0 || delta>=0x800000u) ++m_stats.counterResets;
                 }
                 m_lastCounter=t.counter; m_haveCounter=true;
-                ++m_stats.frames; result.append(p); m_buffer.remove(0,44); continue;
+                ++m_stats.frames; result.append(p); pos+=44; continue;
             }
-            if(textPrefix(m_buffer)) {
-                const int newline=m_buffer.indexOf('\n');
+            if(textPrefix(cur,rem)) {
+                const int newlineAbs=m_buffer.indexOf('\n',pos);
+                const int newline=newlineAbs>=0?newlineAbs-pos:-1;
                 // 二进制里也可能出现ASCII前缀，最长只等待固件单行上限附近。
-                if(newline<0 && m_buffer.size()<512) break;
+                if(newline<0 && rem<512) break;
                 if(newline>=0 && newline<512) {
-                    const QByteArray line=m_buffer.left(newline+1);
+                    const QByteArray line=m_buffer.mid(pos,newline+1);
                     bool printable=true;
                     for(char c:line) if((quint8(c)<32 && c!='\r' && c!='\n' && c!='\t') || quint8(c)>126) printable=false;
                     if(printable) {
                         Packet p; p.kind=Packet::Text; p.raw=line; p.text=QString::fromLatin1(line).trimmed();
-                        ++m_stats.textLines; result.append(p); m_buffer.remove(0,newline+1); continue;
+                        ++m_stats.textLines; result.append(p); pos+=newline+1; continue;
                     }
                 }
             }
-            if(m_buffer.size()<44) break;
-            discard(1);
+            if(rem<44) break;
+            drop(1);
         }
     }
+    if(pos>0) m_buffer.remove(0,pos);
     return result;
 }
 QByteArray buildControl(const std::array<AxisCommand,3> &commands, const ControlContract &c, QString *error) {
@@ -749,5 +772,66 @@ QByteArray demoFeedback(Profile p,const Telemetry &t) {
     QByteArray b(44,0);
     for(int i=0;i<10;++i){quint32 u;std::memcpy(&u,&f[i],4);qToLittleEndian<quint32>(u,reinterpret_cast<uchar *>(b.data()+i*4));}
     b.replace(40,4,QByteArray::fromHex("0000807f"));return b;
+}
+}
+
+namespace tt {
+namespace {
+float readF32(const uchar *p){quint32 u=qFromLittleEndian<quint32>(p);float f;std::memcpy(&f,&u,4);return f;}
+void putF32(QByteArray &b,int offset,float f){quint32 u;std::memcpy(&u,&f,4);qToLittleEndian<quint32>(u,reinterpret_cast<uchar *>(b.data()+offset));}
+}
+void Telemetry1kParser::reset(){m_buffer.clear();m_stats={};m_haveCounter=false;m_lastCounter=0;}
+QVector<Telemetry1kFrame> Telemetry1kParser::feed(const QByteArray &bytes){
+    QVector<Telemetry1kFrame> out;
+    m_stats.bytes+=quint64(bytes.size());
+    m_buffer+=bytes;
+    const uchar *d=reinterpret_cast<const uchar *>(m_buffer.constData());
+    const int size=m_buffer.size();
+    int pos=0;
+    while(size-pos>=3){
+        if(d[pos]==0xebu&&d[pos+1]==0x90u&&d[pos+2]==0x31u){
+            if(size-pos<Telemetry1kSize)break;
+            quint8 s=0;for(int k=2;k<48;++k)s=quint8(s+d[pos+k]);
+            if(d[pos+3]!=Telemetry1kSize||s!=d[pos+48]){++m_stats.badChecksums;++m_stats.discarded;++pos;continue;}
+            const uchar *p=d+pos;
+            Telemetry1kFrame f;
+            f.counter=p[4];f.navStatus=p[5];f.insSequence=p[6];f.flags=p[7];
+            f.tick=qFromLittleEndian<quint32>(p+8);
+            for(int i=0;i<3;++i)f.gyroDps[i]=readF32(p+12+4*i);
+            f.rollDeg=readF32(p+24);f.pitchDeg=readF32(p+28);
+            f.encoderDeg[0]=qFromLittleEndian<quint32>(p+32)*1e-7;
+            f.encoderDeg[1]=qFromLittleEndian<quint32>(p+36)*1e-7;
+            f.daVolts[0]=readF32(p+40);f.daVolts[1]=readF32(p+44);
+            if(m_haveCounter&&quint8(m_lastCounter+1u)!=f.counter){
+                ++m_stats.counterGaps;
+                m_stats.lostFrames+=quint8(f.counter-m_lastCounter-1u);
+            }
+            m_haveCounter=true;m_lastCounter=f.counter;
+            ++m_stats.frames;out.append(f);
+            pos+=Telemetry1kSize;continue;
+        }
+        if(d[pos]==0xaau&&d[pos+1]==0xaau&&d[pos+2]==0xddu){
+            if(size-pos<ControlBoardStatusSize)break;
+            quint8 s=0;for(int k=2;k<14;++k)s=quint8(s+d[pos+k]);
+            if(s==d[pos+14]){++m_stats.boardFrames;pos+=ControlBoardStatusSize;continue;}
+            ++m_stats.badChecksums;
+        }
+        ++m_stats.discarded;++pos;
+    }
+    if(pos>0)m_buffer.remove(0,pos);
+    if(m_buffer.size()>4096){m_stats.discarded+=quint64(m_buffer.size());m_buffer.clear();}
+    return out;
+}
+QByteArray encodeTelemetry1k(const Telemetry1kFrame &f){
+    QByteArray b(Telemetry1kSize,0);
+    b[0]=char(0xeb);b[1]=char(0x90);b[2]=char(0x31);b[3]=char(Telemetry1kSize);
+    b[4]=char(f.counter);b[5]=char(f.navStatus);b[6]=char(f.insSequence);b[7]=char(f.flags);
+    qToLittleEndian<quint32>(f.tick,reinterpret_cast<uchar *>(b.data()+8));
+    for(int i=0;i<3;++i)putF32(b,12+4*i,float(f.gyroDps[i]));
+    putF32(b,24,float(f.rollDeg));putF32(b,28,float(f.pitchDeg));
+    for(int i=0;i<2;++i)qToLittleEndian<quint32>(quint32(std::llround(f.encoderDeg[i]*1e7)),reinterpret_cast<uchar *>(b.data()+32+4*i));
+    putF32(b,40,float(f.daVolts[0]));putF32(b,44,float(f.daVolts[1]));
+    b[48]=char(sum(b,2,48));
+    return b;
 }
 }

@@ -193,9 +193,9 @@ static uint16_t pos_volt_to_code(float v)
 {
     int c;
     if (!isfinite(v) || v == 0.0f) return 0x8000u;
-    if (v > 5.0f)  v = 5.0f;
-    if (v < -5.0f) v = -5.0f;
-    c = (int)((v + 5.0f) * 6553.5f);
+    if (v > VEL_CTRL_OUT_V_LIMIT)  v = VEL_CTRL_OUT_V_LIMIT;
+    if (v < -VEL_CTRL_OUT_V_LIMIT) v = -VEL_CTRL_OUT_V_LIMIT;
+    c = (int)((v + VEL_CTRL_OUT_V_LIMIT) * (65535.0f / (2.0f * VEL_CTRL_OUT_V_LIMIT)));
     if (c < 0) c = 0;
     if (c > 65535) c = 65535;
     return (uint16_t)c;

@@ -60,6 +60,7 @@ private:
         PositionHold positionHold;
         PositionStatistics positionStatistics;
         double lastDebug=-1,lastParameters=-1,lastStatus=-1;
+        double meanVelocity=0,lastMeanVelocityTime=-1;
         double lastOvershoot=-1;
         quint8 status=0;
         bool displayMoving=false;
@@ -89,7 +90,7 @@ private:
     std::array<QLabel *,4> m_values;
     QWidget *m_motionCards,*m_attitudeReadouts,*m_platformAxisReadouts,*m_statisticsPanel;
     std::array<std::array<QLabel *,2>,2> m_platformAxisValues;
-    QLabel *m_insValues;
+    QLabel *m_insValues,*m_insLinkStats;
     QFrame *m_overshootCard;
     QLabel *m_overshootValue,*m_overshootInfo;
     QTableWidget *m_parameters,*m_statistics;

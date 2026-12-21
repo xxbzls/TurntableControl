@@ -128,14 +128,14 @@ static void vel_write_enable(uint8_t axis, uint8_t enable)
     }
 }
 
-/* 电压(V)→DAC码：运放输出-5~+5V线性映射芯片0~2.5V（0x0000~0xFFFF）。 */
+/* 电压(V)→DAC码：运放输出-10~+10V线性映射芯片0~2.5V（0x0000~0xFFFF）。 */
 static uint16_t vel_volt_to_code(float v)
 {
     int c;
     if (!isfinite(v) || v == 0.0f) return 0x8000u;
     if (v > VEL_CTRL_OUT_V_LIMIT)  v = VEL_CTRL_OUT_V_LIMIT;
     if (v < -VEL_CTRL_OUT_V_LIMIT) v = -VEL_CTRL_OUT_V_LIMIT;
-    c = (int)((v + 5.0f) * 6553.5f);
+    c = (int)((v + VEL_CTRL_OUT_V_LIMIT) * (65535.0f / (2.0f * VEL_CTRL_OUT_V_LIMIT)));
     if (c < 0) c = 0;
     if (c > 65535) c = 65535;
     return (uint16_t)c;

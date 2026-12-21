@@ -102,7 +102,7 @@
 /* Correct CH0 I when using its legacy IIR feedback path. */
 #define VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE \
     (VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE && !VEL_CTRL_CH0_AVERAGE_ENABLE && !VEL_CTRL_CH0_PID_CORE)
-#define VEL_CTRL_OUT_V_LIMIT       5.0f       /* 输出电压限幅（V） */
+#define VEL_CTRL_OUT_V_LIMIT       10.0f      /* 输出电压限幅（V，±10V 运放满量程） */
 #define VEL_CTRL_TARGET_LIMIT      2000.0f    /* 目标速度限幅（°/s） */
 #define VEL_CTRL_DEF_ACC_DPS2      10.0f      /* 默认速度模式加速度（°/s²）；1ms指令增量0.01°/s */
 #define VEL_CTRL_WD_FREEZE_MS      100u       /* 编码器seq冻结此时长→看门狗停机 */
@@ -120,7 +120,7 @@
 #define VEL_CTRL_DEF_KP            0.001f
 #define VEL_CTRL_DEF_KI            0.02f
 #define VEL_CTRL_DEF_KD            0.0f
-#define VEL_CTRL_I_LIMIT_DEF       5.0f      /* 默认积分限幅（V，≈不限制） */
+#define VEL_CTRL_I_LIMIT_DEF       10.0f     /* 默认积分限幅（V，≈不限制） */
 #ifndef VEL_CTRL_CH0_BIAS_RECOVERY_VPS
 #define VEL_CTRL_CH0_BIAS_RECOVERY_VPS 0.02f /* Extra unwind only, V/s. */
 #endif

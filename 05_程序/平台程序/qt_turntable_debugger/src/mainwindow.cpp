@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "debugdashboard.h"
+#include "telemetryrecorder.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -36,6 +37,7 @@
 
 namespace {
 const double NaN=std::numeric_limits<double>::quiet_NaN();
+void setStyleIfChanged(QWidget *w,const QString &css){if(w&&w->styleSheet()!=css)w->setStyleSheet(css);}
 QDoubleSpinBox *number(double low,double high,double value,int decimals=6) {
     auto *s=new QDoubleSpinBox; s->setRange(low,high);s->setDecimals(decimals);s->setValue(value);
     s->setSingleStep(.001);s->setKeyboardTracking(false);s->setMinimumWidth(105);return s;
@@ -109,7 +111,9 @@ int rollHoldActionAxis(const QByteArray &frame,RollHoldAction action) {
 const QStringList rollHoldReasons={QString(),QStringLiteral("惯导未就绪"),QStringLiteral("执行轴未就绪"),
     QStringLiteral("限位或联锁未满足"),QStringLiteral("姿态角或回正行程超出范围"),QStringLiteral("惯导反馈失效"),
     QStringLiteral("执行轴反馈失效"),QStringLiteral("主板不支持所请求的稳定控制"),
-    QStringLiteral("另一轴已在使用此惯导姿态分量")};
+    QStringLiteral("另一轴已在使用此惯导姿态分量"),
+    QStringLiteral("编码器角超出 ±25° 工作区，拒绝投入（请先修机械零位，并把框架置于 ±25° 内）"),
+    QStringLiteral("⚠ 超 ±25° 限位 · 编码器归零保持中（回到零位且惯导在 ±25° 内持续 60 s 后自动恢复稳定）")};
 const QStringList rollNavigationStates={QStringLiteral("准备"),QStringLiteral("粗对准"),QStringLiteral("精对准"),
     QStringLiteral("自主"),QStringLiteral("组合")};
 const QStringList flashSections={QString(),QStringLiteral("PID"),QStringLiteral("机械零位"),
@@ -219,7 +223,7 @@ void MainWindow::buildUi() {
     root->setStyleSheet("QGroupBox{border:1px solid #d5dfeb;border-radius:5px;margin-top:11px;padding-top:8px;} QGroupBox::title{subcontrol-origin:margin;left:8px;color:#244b6c;} QTabBar::tab{padding:7px 9px;} QDoubleSpinBox,QComboBox{min-height:24px;} QPushButton{padding:4px 7px;}");
     auto *top=new QHBoxLayout;outer->addLayout(top);
     auto *title=new QLabel(QStringLiteral("稳定平台调试台"));title->setStyleSheet("font-size:22px;font-weight:600;color:#173b61");top->addWidget(title);
-    top->addSpacing(15);m_profileBox=new QComboBox;m_profileBox->addItems({QStringLiteral("文档协议 · A5 A5 / 115200"),QStringLiteral("当前 H743 · ASCII + JustFloat / 921600")});
+    top->addSpacing(15);m_profileBox=new QComboBox;m_profileBox->addItems({QStringLiteral("文档协议 · A5 A5 / 460800"),QStringLiteral("当前 H743 · ASCII + JustFloat / 921600")});
     m_profileBox->setObjectName("protocolProfile");top->addWidget(m_profileBox);m_port=new QComboBox;m_port->setMinimumWidth(145);top->addWidget(m_port);
     auto *refresh=button(QStringLiteral("刷新"),top);m_baud=new QComboBox;m_baud->addItems({"115200","230400","460800","921600","1000000"});top->addWidget(m_baud);
     m_open=button(QStringLiteral("连接串口"),top);top->addStretch();
@@ -322,6 +326,7 @@ void MainWindow::buildUi() {
     diagnosticLayout->addWidget(diagnosticViews,1);views->addTab(diagnostics,QStringLiteral("跟踪诊断"));
     connect(diagnosticMode,QOverload<int>::of(&QComboBox::currentIndexChanged),diagnosticViews,&QStackedWidget::setCurrentIndex);
     auto *support=new QTabWidget;views->addTab(support,QStringLiteral("通信日志"));auto *logPage=new QWidget;auto *logLayout=new QVBoxLayout(logPage);
+    views->addTab(new TelemetryRecorder(this),QStringLiteral("高速记录 (RS422-1)"));
     m_log=new QPlainTextEdit;m_log->setReadOnly(true);m_log->setMaximumBlockCount(2000);logLayout->addWidget(m_log,1);support->addTab(logPage,QStringLiteral("通信日志"));
     auto *issues=new QPlainTextEdit;issues->setReadOnly(true);
     issues->setPlainText(QStringLiteral(
@@ -334,7 +339,7 @@ void MainWindow::buildUi() {
         "6. 文档速度为1秒平均角速度，不是1ms速度；10ms回传无设备时间戳和帧序号。\n"
         "7. C6按0.01发送PID。C7/D8装订机械零位；C3、D9/DA用于角度限位；C4、DB/DC用于防护阈值；C8/C9、DD/DE用于方向装订和回读。C1运行期重配置及C2/C5/C10未实现。\n"
         "8. 75字节参数回读的子标识到字段映射不完整，只校验并显示原始十六进制。\n"
-        "9. 本次已修改H743支持二进制，默认115200；旧ASCII选项用于改造前固件921600。\n"
+        "9. 本次已修改H743支持二进制，RS422-2调试口默认460800（可手动切115200兼容旧固件）；旧ASCII选项用于改造前固件921600。\n"
         "10. 文档无通用ACK、事务号、查询指令和心跳定义。写入串口不代表设备已执行。\n\n"
         "数据说明\n"
         "首页横轴使用D0设备相对时间；普通三轴曲线和CSV接收时间来自主机单调时钟，USB分包会影响主机时间间隔。\n"
@@ -925,7 +930,7 @@ void MainWindow::refreshPorts(){const QString selected=m_port->currentData().toS
     const int i=m_port->findData(selected);if(i>=0)m_port->setCurrentIndex(i);}
 void MainWindow::changeProfile(){
     if(m_serial.isOpen() || m_demo)return;
-    const bool legacy=profile()==tt::Profile::H743;m_baud->setCurrentText(legacy?"921600":"115200");m_axis->setCurrentIndex(legacy?2:0);m_axis->setEnabled(!legacy);m_axisTabs->setEnabled(!legacy);
+    const bool legacy=profile()==tt::Profile::H743;m_baud->setCurrentText(legacy?"921600":"460800");m_axis->setCurrentIndex(legacy?2:0);m_axis->setEnabled(!legacy);m_axisTabs->setEnabled(!legacy);
     auto *stop=findChild<QPushButton *>("stopCommand");stop->setText(legacy?QStringLiteral("CH2 停车"):QStringLiteral("全部停车"));
     stop->setToolTip(legacy?QStringLiteral("向旧协议的 CH2 发送停车指令。"):QStringLiteral("向 CH0 和 CH2 同时发送停车指令。"));
     m_stopCurrent->setVisible(!legacy);
@@ -1065,6 +1070,8 @@ void MainWindow::receive(const QByteArray &bytes){
     if(m_raw.isOpen() && m_raw.write(bytes)!=bytes.size()){log(QStringLiteral("原始接收记录写入失败，停止记录。"));stopRecording();}
     const auto packets=m_parser.feed(bytes);
     static qint64 lastHexMs=0;const qint64 now=m_clock.elapsed();
+    const bool outerBatch=!m_batchReceiving;
+    if(outerBatch)m_batchReceiving=true;
     for(const auto &p:packets){
         if(p.kind==tt::Packet::Feedback)ingest(p.telemetry);
         else if(p.kind==tt::Packet::Debug)ingestDebug(p.debug);
@@ -1083,6 +1090,11 @@ void MainWindow::receive(const QByteArray &bytes){
         else if(p.kind==tt::Packet::Parameters)log(QStringLiteral("RX 参数回读 0x%1（字段映射待确认） %2").arg(p.parameterId,2,16,QChar('0')).arg(QString::fromLatin1(p.raw.toHex(' '))));
         else handleText(p.text);
         if(m_hexLog->isChecked() && (now-lastHexMs>=50 || now<lastHexMs)){log("RX HEX "+QString::fromLatin1(p.raw.toHex(' ').toUpper()));lastHexMs=now;}
+    }
+    if(outerBatch){
+        m_batchReceiving=false;
+        if(m_debugViewDirty){m_debugViewDirty=false;refreshDebugView();}
+        if(m_rollHoldDirty){m_rollHoldDirty=false;refreshRollHold(m_clock.nsecsElapsed()/1e9);}
     }
 }
 void MainWindow::ingest(const tt::Telemetry &t){
@@ -1200,7 +1212,8 @@ void MainWindow::ingestRollHold(const tt::RollHoldStatus &status){
             updateRollHoldAxis(status.axis);
             if(status.state==1&&m_axes[status.axis].rollExitConfirmed<0)m_dashboard->setTask(DebugDashboard::InsAttitudeTask);
         }
-        refreshRollHold(now);
+        if(m_batchReceiving)m_rollHoldDirty=true;
+        else refreshRollHold(now);
         return;
     }
     if(m_rollHoldDual)return;
@@ -1217,7 +1230,8 @@ void MainWindow::ingestRollHold(const tt::RollHoldStatus &status){
         m_dashboard->setTask(DebugDashboard::InsAttitudeTask);
     m_rollHold=status;
     m_lastRollHold=now;
-    refreshRollHold(now);
+    if(m_batchReceiving)m_rollHoldDirty=true;
+    else refreshRollHold(now);
 }
 void MainWindow::invalidateBoardTuning(){
     for(auto &axis:m_axes)axis.lastActual=-1;
@@ -1325,6 +1339,14 @@ QString MainWindow::rollHoldStartBlockReason(double now) const{
     }
     if(m_rollHoldDirection->currentData().toInt()==0)
         return QStringLiteral("请选择已核对的安装方向。");
+    if(status.protocolVersion>=7&&std::isfinite(m_latest.position[axis])){
+        double encoder=std::fmod(m_latest.position[axis],360.0);
+        if(encoder<0)encoder+=360.0;
+        if(encoder>=180.0)encoder-=360.0;
+        if(std::abs(encoder)>=25.0)
+            return QStringLiteral("CH%1 编码器角 %2° 超出 ±25° 工作区：请先把框架摆到水平中位并修机械零位。")
+                .arg(axis).arg(display(encoder,2));
+    }
     if(m_exporting||m_pidStorePending||m_pidStoreUncertain||m_mechanicalZeroAxis==axis||
        (m_angleLimitRequestAxis==axis&&m_angleLimitWriting)||
        (m_protectionRequestAxis==axis&&m_protectionWriting)||
@@ -1692,7 +1714,10 @@ void MainWindow::ingestDebug(const tt::DebugData &d){
     PlotSample p;p.time=state.lastDebug;p.position.fill(NaN);p.velocity={{d.command,d.velocity[d.axis],d.referenceVelocity}};p.auxiliary={{d.output,NaN,NaN}};
     const double angle=double(d.rawPosition[d.axis])*360.0/33554432.0;p.error={{tt::wrap180(d.referencePosition-angle),tt::wrap180(d.target-angle),NaN}};
     state.debugSamples.append(p);if(state.debugSamples.size()>65000)state.debugSamples.remove(0,5000);m_dirty=true;
-    if(d.axis==m_selectedAxis)refreshDebugView();
+    if(d.axis==m_selectedAxis){
+        if(m_batchReceiving)m_debugViewDirty=true;
+        else refreshDebugView();
+    }
     if(m_debugCsv.isOpen()){
         QString line=QString::number(state.lastDebug,'f',9)+","+QString::number(d.tick)+","+QString::number(d.sequence);
         for(auto raw:d.rawPosition)line+=","+QString::number(raw);for(auto v:d.velocity)line+=","+display(v,9);
@@ -1704,7 +1729,7 @@ void MainWindow::ingestDebug(const tt::DebugData &d){
 }
 void MainWindow::refreshDebugView(){
     const auto &s=m_axes[m_selectedAxis];const auto &d=s.debugLatest;const QString axis=axisNames[m_selectedAxis];
-    m_controlAxisLabel->setStyleSheet(m_selectedAxis==0?
+    setStyleIfChanged(m_controlAxisLabel,m_selectedAxis==0?
         "font-weight:bold;color:#145a83;background:#e8f4fb;border:1px solid #72aaca;border-radius:4px;padding:4px 7px;":
         "font-weight:bold;color:#1b6544;background:#eaf6ef;border:1px solid #73aa8b;border-radius:4px;padding:4px 7px;");
     m_extensionAxis->setText(QStringLiteral("当前分区：%1 · 参数单独保存与发送").arg(axis));
@@ -1732,9 +1757,10 @@ void MainWindow::refreshPlanningReadback(){
     else if(!m_demo&&!m_serial.isOpen())text=QStringLiteral("连接已断开 · 显示上次主板回读值");
     else if(m_clock.nsecsElapsed()/1e9-state.lastDebug>.5)text=QStringLiteral("参数回读超时 · 显示上次回读值");
     else{current=true;text=m_demo?QStringLiteral("离线演示 · 模拟回读值"):QStringLiteral("主板实际回读 · 设备时间 %1 ms").arg(d.tick);}
-    m_planningState->setText(text);m_planningState->setStyleSheet(current?"color:#1d7b56":"color:#b64629");
+    m_planningState->setText(text);setStyleIfChanged(m_planningState,current?"color:#1d7b56":"color:#b64629");
 }
 void MainWindow::updateUi(){
+    if(m_serial.isOpen()&&m_serial.bytesAvailable()>0)receive(m_serial.readAll());
     refreshAngleLimits();
     refreshProtection();
     const double now=m_clock.nsecsElapsed()/1e9;const auto &s=m_parser.stats();
@@ -1756,7 +1782,7 @@ void MainWindow::updateUi(){
     const QString state=m_demo?QStringLiteral("离线演示 · 模拟数据"):(m_serial.isOpen()?QStringLiteral("串口已连接"):QStringLiteral("串口未连接"));
     m_connection->setText(state+" | "+(stale?QStringLiteral("反馈超时/无有效反馈"):QStringLiteral("正在接收有效反馈"))+
         (m_lastFeedback>=0?QStringLiteral(" | 距最后反馈 %1 ms").arg((now-m_lastFeedback)*1000,0,'f',0):QString()));
-    m_connection->setStyleSheet(stale?"color:#b64629;font-weight:600":"color:#1d7b56;font-weight:600");
+    setStyleIfChanged(m_connection,stale?"color:#b64629;font-weight:600":"color:#1d7b56;font-weight:600");
     if(stale)m_controlAxisLabel->setText(QStringLiteral("状态待反馈"));
     else if(!m_latest.hasStatus)m_controlAxisLabel->setText(QStringLiteral("状态由旧协议查询"));
     else{
@@ -2567,7 +2593,7 @@ void MainWindow::refreshDirections(){
     const bool blocked=state.haveDirections&&state.directions.rearmBlocked;
     m_directionPairStatus->setText(!state.haveDirections?QString():blocked?
         QStringLiteral("方向未配对，本轴禁止重新使能。")+history:QStringLiteral("方向配对正常。")+history);
-    m_directionPairStatus->setStyleSheet(blocked?QStringLiteral("color:#b0302a;font-weight:700"):QString());
+    setStyleIfChanged(m_directionPairStatus,blocked?QStringLiteral("color:#b0302a;font-weight:700"):QString());
     m_directionFeedback->setText(state.directionMessage.isEmpty()?
         QStringLiteral("所选轴停稳并退出闭环后可装订。相对工程标定，DA 与测角方向需同时保持或同时反转。"):
         state.directionMessage);
@@ -2589,7 +2615,7 @@ void MainWindow::refreshRateTest(){
         .arg(measurement).arg(display(d.value[13])).arg(display(d.value[9])).arg(display(d.value[10])).arg(display(d.value[11])).arg(display(d.value[12])).arg(tt::rejectionCodeText(d.lastError)));
     if(s.lastActual<0)m_pidActual->setText(QStringLiteral("实际PID：等待D4回读（输入框为待发送值）"));
     else {int base=m_pidLoop->currentIndex()==0?0:3;m_pidActual->setText(QStringLiteral("%1 实际PID%2：P=%3，I=%4，D=%5").arg(axisNames[m_selectedAxis],fresh?QString():QStringLiteral("（历史）")).arg(display(d.value[base])).arg(display(d.value[base+1])).arg(display(d.value[base+2])));}
-    m_actualValues->setStyleSheet(fresh?"color:#176b50":"color:#a54d28");
+    setStyleIfChanged(m_actualValues,fresh?"color:#176b50":"color:#a54d28");
     m_i->setEnabled(m_pidLoop->currentIndex()==0||direct);
     m_pidLoop->setItemText(1,direct?QStringLiteral("位置直驱PID（V）"):QStringLiteral("位置环"));
     m_pidInfo->setText(direct?QStringLiteral("CH0直驱试验：P为V/°，I为V/(°·s)，D为V/(°/s)，I参与计算。先读实际参数并复制；退出CH0闭环后用D3选择器3发送。旧位置PID及Flash保存被固件拒绝。DA试验限幅±1V，位置指令速度上限50°/s，上电默认1°/s；上限不代表实测性能。"):
@@ -2598,7 +2624,7 @@ void MainWindow::refreshRateTest(){
     if(direct)m_actualValues->setText(m_actualValues->text().replace(QStringLiteral("（预留）"),QStringLiteral("（直驱有效）")));
     if(!fresh)m_pidPendingStatus->setText(QStringLiteral("等待当前轴新鲜回读；输入框仅为待发送值。"));
     else{const int base=m_pidLoop->currentIndex()==0?0:3;const bool same=std::abs(m_p->value()-d.value[base])<1.e-6&&std::abs(m_i->value()-d.value[base+1])<1.e-6&&std::abs(m_d->value()-d.value[base+2])<1.e-6;
-        m_pidPendingStatus->setText(same?QStringLiteral("输入值与当前主板回读一致（RAM参数）。"):QStringLiteral("输入值与主板回读不同；请发送后再核对，不能据输入框判断生效。"));m_pidPendingStatus->setStyleSheet(same?"color:#176b50":"color:#a45b1b");}
+        m_pidPendingStatus->setText(same?QStringLiteral("输入值与当前主板回读一致（RAM参数）。"):QStringLiteral("输入值与主板回读不同；请发送后再核对，不能据输入框判断生效。"));setStyleIfChanged(m_pidPendingStatus,same?"color:#176b50":"color:#a45b1b");}
     if(m_exporting)m_captureStatus->setText(QStringLiteral("正在导出 CH%1 · 采样ID %2 · %3/%4 点").arg(m_exportAxis).arg(m_exportId).arg(m_exportNext).arg(m_exportTotal));
     else if(s.lastActual<0)m_captureStatus->setText(QStringLiteral("采样状态：等待D4回读"));
     else {const QStringList states={QStringLiteral("空闲"),QStringLiteral("环形采样/等待触发"),QStringLiteral("触发后采样"),QStringLiteral("已冻结")};
@@ -2787,8 +2813,8 @@ void MainWindow::refreshPidStorage(){
     m_pidStoreStatus->setText(flashStorageStatus(m_selectedAxis,false));
     m_calibrationFlashStatus->setText(flashStorageStatus(calibrationAxis,true));
     const char *style=m_pidStoreUncertain?"color:#b54728":"color:#47617a";
-    m_pidStoreStatus->setStyleSheet(style);
-    m_calibrationFlashStatus->setStyleSheet(style);
+    setStyleIfChanged(m_pidStoreStatus,style);
+    setStyleIfChanged(m_calibrationFlashStatus,style);
     const auto &store=m_pidStores[m_selectedAxis];
     const auto &d=store.data;
     const bool saved=d.format>=2?(d.savedSections&1u):(d.savedMask&(1u<<m_selectedAxis));

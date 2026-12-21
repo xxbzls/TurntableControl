@@ -205,7 +205,11 @@ enum {
     TT_ROLL_HOLD_NONE, TT_ROLL_HOLD_INS_NOT_READY, TT_ROLL_HOLD_CH2_NOT_READY,
     TT_ROLL_HOLD_LIMITS_OR_PROTECTION, TT_ROLL_HOLD_EXCESSIVE_ANGLE,
     TT_ROLL_HOLD_INS_LOST, TT_ROLL_HOLD_CH2_LOST, TT_ROLL_HOLD_UNSUPPORTED,
-    TT_ROLL_HOLD_ATTITUDE_IN_USE
+    TT_ROLL_HOLD_ATTITUDE_IN_USE,
+    /* 9：投入时执行轴编码器角（修零位后）已超出 ±25° 工作区，拒绝投入，防止盲目回零甩飞。 */
+    TT_ROLL_HOLD_ENCODER_OUT_OF_RANGE,
+    /* 10：state=ACTIVE 时上报，表示稳台中超 ±25° 限位，正在编码器归零保持（1 分钟后自动恢复）。 */
+    TT_ROLL_HOLD_LIMIT_CAGED
 };
 enum {
     TT_ROLL_HOLD_READY = 1u << 0,
@@ -227,13 +231,64 @@ typedef struct {
 } TT_RollHoldStatus;
 uint8_t TT_EncodeRollHoldStatus(uint8_t *out,const TT_RollHoldStatus *status);
 #define TT_INS_ATTITUDE_STATUS_SIZE 22u
-/* E4 v1: two angles from the same received INS frame, for display only. */
+#define TT_INS_ATTITUDE_STATS_STATUS_SIZE 38u
+/* E4 v1 (22B): two angles from the same received INS frame, for display only.
+ * E4 v2 (38B): appends MCU RS422-3 INS receiver counters (frames/checksum/gaps/duplicates). */
 typedef struct {
     uint32_t tick;
     float roll_deg,pitch_deg;
-    uint8_t sequence,nav_status,valid;
+    uint8_t sequence,nav_status,valid,protocol;
+    uint32_t rx_frames,checksum_errors,sequence_gaps,duplicates;
 } TT_InsAttitudeStatus;
-void TT_EncodeInsAttitudeStatus(uint8_t out[TT_INS_ATTITUDE_STATUS_SIZE],const TT_InsAttitudeStatus *status);
+uint8_t TT_EncodeInsAttitudeStatus(uint8_t *out,const TT_InsAttitudeStatus *status);
+#define TT_CONTROL_BOARD_STATUS_SIZE 15u
+/* 2023.04.01 V2.0 控制板状态信息报文（AA AA DD，15字节）：
+ *   RS422_3（460800 bps）100Hz 发往光纤惯导；RS422_1（115200 bps）1Hz 发往网口板。
+ *   字节3/4：内框(CH0)/外框(CH2)状态（bit0=1使能，0未使能，其余位0）；
+ *   字节5：bit0内上限、bit1内下限、bit2外上限、bit3外下限、bit4内锁紧、bit5外锁紧（1=未触发/未锁紧，0=触发/锁紧）；
+ *   字节6~9/10~13：内/外框修零位后单圈 [0°, 360°) 角度×10000（INT32小端，范围0~3599999）；
+ *   字节14：字节2~13累加和低8位。 */
+enum {
+    TT_CB_STATUS_INNER_UPPER_OK = 1u << 0,
+    TT_CB_STATUS_INNER_LOWER_OK = 1u << 1,
+    TT_CB_STATUS_OUTER_UPPER_OK = 1u << 2,
+    TT_CB_STATUS_OUTER_LOWER_OK = 1u << 3,
+    TT_CB_STATUS_INNER_UNLOCKED = 1u << 4,
+    TT_CB_STATUS_OUTER_UNLOCKED = 1u << 5
+};
+typedef struct {
+    uint8_t inner_enabled, outer_enabled, limit_lock_mask;
+    int32_t inner_angle_1e4, outer_angle_1e4;
+} TT_ControlBoardStatus;
+void TT_EncodeControlBoardStatus(uint8_t out[TT_CONTROL_BOARD_STATUS_SIZE],
+                                 const TT_ControlBoardStatus *status);
+/* RS422_1（921600 bps）1000Hz 记录帧（EB 90 31，49字节，小端）：
+ *   0~1 帧头 EB 90；2 帧类型 0x31；3 帧长 49；
+ *   4 循环计数 0~255；5 惯导导航状态；6 惯导帧序号；
+ *   7 标志：bit0 惯导数据有效，bit1 CH0 使能，bit2 CH2 使能；
+ *   8~11 主板毫秒计数 u32；
+ *   12/16/20 载体X/Y/Z轴角速度 float °/s（-600~600）；
+ *   24/28 横滚/俯仰角 float °（-180~180）；
+ *   32/36 CH0/CH2 修零位后单圈编码器角 u32，单位 1e-7°（0~3599999999）；
+ *   40/44 CH0/CH2 实际 DA 输出 float V；
+ *   48 校验：字节2~47累加和低8位。
+ * 每秒一次在同一 DMA 包尾部追加 15 字节 AA AA DD 控制板状态帧。 */
+#define TT_TELEMETRY_1K_SIZE 49u
+#define TT_TELEMETRY_1K_TYPE 0x31u
+enum {
+    TT_TELEMETRY_INS_VALID = 1u << 0,
+    TT_TELEMETRY_CH0_ENABLED = 1u << 1,
+    TT_TELEMETRY_CH2_ENABLED = 1u << 2
+};
+typedef struct {
+    uint32_t tick;
+    float gyro_dps[3];
+    float roll_deg,pitch_deg;
+    uint32_t encoder_1e7[2]; /* [0]=CH0，[1]=CH2。 */
+    float da_v[2];
+    uint8_t counter,nav_status,ins_sequence,flags;
+} TT_Telemetry1k;
+void TT_EncodeTelemetry1k(uint8_t out[TT_TELEMETRY_1K_SIZE],const TT_Telemetry1k *t);
 #define TT_DIGITAL_QUERY_SIZE 12u
 #define TT_DIGITAL_STATUS_SIZE 16u
 /* E2 requests a diagnostic snapshot. E3 returns FPGA channel masks in bits 0–5. */

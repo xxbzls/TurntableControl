@@ -167,9 +167,9 @@ static void Stream_1msIsr(void)
      * 应答未发完）时本拍流帧同样让行，应答留到下拍，保证应答必达。
      * 流关闭时也应答照发（分支在stream使能检查之前）。 */
     if (s_reply_flag != 0u) {
-        if (!Uart_tx_busy(UART_RS422_1)) {
+        if (!Uart_tx_busy(UART_DEBUG_PORT)) {
             s_reply_flag = 0u;
-            Uart_send(UART_RS422_1, (uint8_t *)s_reply_buf, s_reply_len);
+            Uart_send(UART_DEBUG_PORT, (uint8_t *)s_reply_buf, s_reply_len);
         }
         return;
     }
@@ -207,7 +207,7 @@ static void Stream_1msIsr(void)
     s_stream_frame[STREAM_CH_NUM * 4u + 2u] = 0x80u;
     s_stream_frame[STREAM_CH_NUM * 4u + 3u] = 0x7Fu;
 
-    Uart_send(UART_RS422_1, s_stream_frame, STREAM_FRAME_LEN);
+    Uart_send(UART_DEBUG_PORT, s_stream_frame, STREAM_FRAME_LEN);
 }
 
 /*=============================================================================
@@ -440,7 +440,7 @@ static void Console_Service(void)
     uint16_t len;
     char *p;
 
-    len = Uart_rxData_get(UART_RS422_1, buf, USART_MAX_SEND_LEN);
+    len = Uart_rxData_get(UART_DEBUG_PORT, buf, USART_MAX_SEND_LEN);
     if (len == 0u) {
         return;
     }
@@ -484,8 +484,8 @@ static void Enc_Report_1s(void)
      * 会顶掉连续3个流帧（帧计数可见缺口）。 */
     if (s_stream_en != 0u) return;
 
-    /* 上次发送未完成则丢弃本帧，避免覆盖USART1 DMA发送缓存。 */
-    if (Uart_tx_busy(UART_RS422_1)) return;
+    /* 上次发送未完成则丢弃本帧，避免覆盖调试口 DMA 发送缓存。 */
+    if (Uart_tx_busy(UART_DEBUG_PORT)) return;
 
     len = sprintf(buf, "[ENC] ");
     for (ch = 0u; ch < 3u; ch++) {
@@ -502,8 +502,8 @@ static void Enc_Report_1s(void)
     }
     len += sprintf(buf + len, "\r\n");
 
-    /* DMA发送到 RS422_1（RTT 镜像已移除）。 */
-    Uart_send(UART_RS422_1, (uint8_t *)buf, (uint16_t)len);
+    /* DMA发送到调试口（RS422_2 / USART6）。 */
+    Uart_send(UART_DEBUG_PORT, (uint8_t *)buf, (uint16_t)len);
 }
 
 void Function_Task(void)
@@ -544,6 +544,8 @@ void Function_Task(void)
         const uint32_t previousFrames = g_ins_receiver.frames;
         const uint8_t previousSequence = g_ins_receiver.latest.sequence;
         InsReceiver_Feed(&g_ins_receiver, insBytes, insLength, pollMs);
+        Binary_UpdateInsLinkStats(g_ins_receiver.frames, g_ins_receiver.checksumErrors,
+                                  g_ins_receiver.sequenceGaps, g_ins_receiver.duplicates);
         if (g_ins_receiver.frames != 0u &&
             (previousFrames == 0u || previousSequence != g_ins_receiver.latest.sequence)) {
             Binary_UpdateInsFrame(g_ins_receiver.latest.rollDeg, g_ins_receiver.latest.pitchDeg,

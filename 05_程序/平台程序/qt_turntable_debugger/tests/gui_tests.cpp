@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "debugdashboard.h"
+#include "telemetryrecorder.h"
 #include <QTabWidget>
 #include <QtTest>
 #include <QCheckBox>
@@ -50,6 +51,7 @@ private slots:
     void dashboardInsNumbersRefreshEverySecond();
     void dashboardRejectsSingleCountMotionFlicker();
     void dashboardAttitudeShowsBothShaftReadouts();
+    void dashboardEncoderSpeedUsesFreshBoardMean();
     void dashboardShowsDeviceOvershootPerAxis();
     void workspaceKeepsStopControlsAndOrganizesDiagnostics();
     void digitalIoDiagnosticsShowsReadOnlyGroupedSnapshot();
@@ -109,6 +111,8 @@ private slots:
     void prioritySafetyKeepsOtherAxisWork();
     void allAxisStopCancelsBothAxesWork();
     void prioritySafetyPreservesPendingFrameBoundaries();
+    void dashboardDisplaysInsContinuityAndChecksumStats();
+    void telemetryRecorderWritesTabSeparatedTxt();
 };
 void GuiTests::angleLimitsShowBothAlarmsAndConfirmMatchingAxis(){
     MainWindow w;
@@ -757,22 +761,26 @@ void GuiTests::dashboardAttitudeShowsBothShaftReadouts(){
     data.tick=1200;data.position[0]=1.;data.position[2]=214.;
     data.velocity[0]=-3.;data.velocity[2]=4.;
     dashboard.ingestDisplay(data,.2);
+    tt::Telemetry base;
+    base.hasStatus=true;base.status.fill(0x2a);base.hasVelocity.fill(true);
+    base.velocity[0]=-.00137;base.velocity[2]=.00275;
+    dashboard.ingestTelemetry(base,.25);
     dashboard.refresh(.3,true);
     QCOMPARE(values[0][0]->text(),QStringLiteral("0.000000"));
-    QCOMPARE(values[0][1]->text(),QStringLiteral("-2.000000"));
+    QCOMPARE(values[0][1]->text(),QStringLiteral("-0.001370"));
     QCOMPARE(values[1][0]->text(),QStringLiteral("212.000000"));
-    QCOMPARE(values[1][1]->text(),QStringLiteral("3.000000"));
+    QCOMPARE(values[1][1]->text(),QStringLiteral("0.002750"));
     dashboard.setAxis(2);
     dashboard.refresh(.4,true);
-    QCOMPARE(values[0][1]->text(),QStringLiteral("-2.000000"));
-    QCOMPARE(values[1][1]->text(),QStringLiteral("3.000000"));
+    QCOMPARE(values[0][1]->text(),QStringLiteral("-0.001370"));
+    QCOMPARE(values[1][1]->text(),QStringLiteral("0.002750"));
 
     tt::DebugData debug;
     debug.axis=0;debug.tick=2400;debug.rawPosition[0]=1u<<23;debug.velocity[0]=.75;
     dashboard.ingestDebug(debug,1.4);
     dashboard.refresh(1.45,true);
     QCOMPARE(values[0][0]->text(),QStringLiteral("90.000000"));
-    QCOMPARE(values[0][1]->text(),QStringLiteral("0.750000"));
+    QCOMPARE(values[0][1]->text(),empty);
     QCOMPARE(values[1][0]->text(),empty);
     QCOMPARE(values[1][1]->text(),empty);
     dashboard.refresh(1.45,false);
@@ -782,6 +790,53 @@ void GuiTests::dashboardAttitudeShowsBothShaftReadouts(){
     QVERIFY(!encoderColumn->isVisibleTo(&dashboard));
     QVERIFY(!inertialColumn->isVisibleTo(&dashboard));
     QVERIFY(!dashboard.m_motionCards->isHidden());
+}
+void GuiTests::dashboardEncoderSpeedUsesFreshBoardMean(){
+    DebugDashboard dashboard;
+    dashboard.setAxis(2);
+    const auto *ch0=dashboard.m_platformAxisValues[0][1];
+    const auto *ch2=dashboard.m_platformAxisValues[1][1];
+    const QString empty=QStringLiteral("—");
+    tt::DebugData debug;debug.axis=2;debug.velocity[2]=-.6866455;
+    debug.tick=100;
+    dashboard.ingestDebug(debug,.1);
+    dashboard.refresh(.1,true);
+    QCOMPARE(ch2->text(),empty);
+    tt::Telemetry base;
+    base.hasStatus=true;base.status.fill(0x2a);base.hasVelocity.fill(true);
+    base.velocity[0]=.00137;base.velocity[2]=0;
+    dashboard.ingestTelemetry(base,.11);
+    debug.tick=200;dashboard.ingestDebug(debug,.2);
+    dashboard.refresh(.2,true);
+    QCOMPARE(ch0->text(),QStringLiteral("0.001370"));
+    QCOMPARE(ch2->text(),QStringLiteral("0.000000"));
+    QCOMPARE(dashboard.m_values[1]->text(),ch2->text());
+    QCOMPARE(dashboard.m_axes[2].plots.last().velocity[1],debug.velocity[2]);
+
+    // D7 updates the axis status and plots, without renewing a missing base frame.
+    tt::DisplayData fast;fast.tick=700;fast.status.fill(0x2a);fast.velocity[2]=.152223;
+    dashboard.ingestDisplay(fast,.7);
+    dashboard.refresh(.7,true);
+    QCOMPARE(ch2->text(),empty);
+    QCOMPARE(dashboard.m_values[1]->text(),empty);
+    base.velocity[2]=-.00137;
+    dashboard.ingestTelemetry(base,.71);
+    dashboard.refresh(.72,true);
+    QCOMPARE(ch2->text(),QStringLiteral("-0.001370"));
+    dashboard.clearAxis(2); // Acknowledged mechanical zero change.
+    dashboard.refresh(.73,true);
+    QCOMPARE(ch2->text(),empty);
+    QCOMPARE(ch0->text(),QStringLiteral("0.001370"));
+    base.hasVelocity[0]=false;
+    base.velocity[2]=NAN;
+    dashboard.ingestTelemetry(base,.74);dashboard.refresh(.75,true);
+    QCOMPARE(ch0->text(),empty);
+    QCOMPARE(ch2->text(),empty);
+    base.velocity[2]=.01;
+    dashboard.ingestTelemetry(base,.76);dashboard.refresh(.77,false);
+    QCOMPARE(ch2->text(),empty);
+    dashboard.reset();dashboard.refresh(.78,true);
+    QCOMPARE(ch2->text(),empty);
 }
 void GuiTests::dashboardVelocityStatisticsExcludeRamps(){
     DebugDashboard dashboard;tt::Telemetry t;t.hasStatus=true;t.status[0]=0x31;tt::DebugData d;d.axis=0;d.enabled=1;
@@ -2382,7 +2437,8 @@ void GuiTests::displayOneSecondWindowAnd100HzCurves(){
     QVERIFY(std::abs(d.m_axes[0].plots[1].time-d.m_axes[0].plots[0].time-.010)<1e-9);
     QCOMPARE(d.m_axes[0].rows.size(),0); // smoothed display cannot generate raw precision statistics
     QCOMPARE(d.findChild<QLabel *>("dashboardValue0")->text(),QString("20.049500"));
-    QCOMPARE(d.findChild<QLabel *>("dashboardValue1")->text(),QString("1.000000"));
+    QCOMPARE(d.findChild<QLabel *>("dashboardValue1")->text(),QStringLiteral("—"));
+    QCOMPARE(d.m_axes[0].plots.last().velocity[1],1.);
     d.setAxis(2);d.refresh(1,true);QCOMPARE(d.findChild<QLabel *>("dashboardValue0")->text(),QString("50.000000"));
 }
 void GuiTests::displayDoesNotSatisfyMotionFeedbackGate(){
@@ -2463,6 +2519,65 @@ void GuiTests::positionPlotFollowsAfterClickOrExpiredHistory(){
     QTest::mouseRelease(&plot,Qt::LeftButton,Qt::NoModifier,QPoint(500,150));
     for(auto &sample:samples)sample.time+=20;
     QVERIFY(hasCurve());
+}
+
+void GuiTests::dashboardDisplaysInsContinuityAndChecksumStats(){
+    DebugDashboard dashboard;
+    dashboard.setTask(DebugDashboard::InsAttitudeTask);
+    auto *label=dashboard.findChild<QLabel *>("dashboardInsLinkStats");
+    QVERIFY(label!=nullptr);
+
+    tt::InsAttitudeStatus ok{100u,0.01,-0.02,1u,4u,true,true,500u,0u,0u,0u};
+    dashboard.ingestInsAttitude(ok,1.0);
+    dashboard.refresh(1.0,true);
+    QVERIFY(label->text().contains(QStringLiteral("连续正常")));
+    QVERIFY(label->text().contains(QStringLiteral("有效帧 500")));
+    QVERIFY(label->text().contains(QStringLiteral("序号跳变 0")));
+    QVERIFY(label->text().contains(QStringLiteral("校验错 0")));
+
+    // Even when INS becomes invalid (e.g. checksum failures), counters stay visible and highlight anomaly.
+    tt::InsAttitudeStatus bad{200u,0.0,0.0,1u,4u,false,true,500u,3u,2u,1u};
+    dashboard.ingestInsAttitude(bad,1.1);
+    dashboard.refresh(1.1,true);
+    QVERIFY(label->text().contains(QStringLiteral("异常")));
+    QVERIFY(label->text().contains(QStringLiteral("序号跳变 2")));
+    QVERIFY(label->text().contains(QStringLiteral("重复 1")));
+    QVERIFY(label->text().contains(QStringLiteral("校验错 3")));
+}
+
+void GuiTests::telemetryRecorderWritesTabSeparatedTxt(){
+    QTemporaryDir dir;QVERIFY(dir.isValid());
+    const QString path=dir.filePath("rs422_1_test.txt");
+    TelemetryRecorder rec;
+    QString err;
+    QVERIFY2(rec.startRecording(path,&err),qPrintable(err));
+    tt::Telemetry1kFrame f;
+    f.counter=30;f.navStatus=4;f.insSequence=99;f.flags=7;f.tick=5000;
+    f.gyroDps={{-12.5,34.25,-0.125}};f.rollDeg=1.25;f.pitchDeg=-2.5;
+    f.encoderDeg={{12.3456789,345.6789012}};f.daVolts={{0.5,-1.25}};
+    rec.processBytes(tt::encodeTelemetry1k(f));
+    f.counter=31;f.tick=5001;
+    rec.processBytes(tt::encodeTelemetry1k(f));
+    rec.stopRecording();
+    QCOMPARE(rec.recordedLines(),quint64(2));
+    QFile file(path);QVERIFY(file.open(QIODevice::ReadOnly));
+    const QString text=QString::fromUtf8(file.readAll()).remove(QChar(0xFEFF));
+    const QStringList lines=text.split("\r\n",QString::SkipEmptyParts);
+    QCOMPARE(lines.size(),3);
+    const QStringList cols=lines[0].split('\t');
+    QCOMPARE(cols.size(),17);
+    QVERIFY(cols.contains(QStringLiteral("载体X轴角速度(°/s)")));
+    QVERIFY(cols.contains(QStringLiteral("横滚角(°)")));
+    QVERIFY(cols.contains(QStringLiteral("循环计数")));
+    QVERIFY(cols.contains(QStringLiteral("CH0编码器角(°)")));
+    QVERIFY(cols.contains(QStringLiteral("CH0_DA指令(V)")));
+    const QStringList row1=lines[1].split('\t');
+    QCOMPARE(row1.size(),17);
+    QCOMPARE(row1[1],QStringLiteral("5000"));
+    QCOMPARE(row1[2],QStringLiteral("30"));
+    QCOMPARE(row1[8],QStringLiteral("-12.500000"));
+    QCOMPARE(row1[11],QStringLiteral("1.250000"));
+    QCOMPARE(row1[12],QStringLiteral("-2.500000"));
 }
 
 QTEST_MAIN(GuiTests)
