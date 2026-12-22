@@ -90,6 +90,7 @@ static int valid_roll_hold_tuning(const PIDStore_RollHoldTuning *tuning){
            tuning->brake_slew_tenths>0u&&tuning->brake_slew_tenths<=TT_ROLL_HOLD_TUNING_MAX_TENTHS&&
            tuning->brake_tenths<=2u*tuning->brake_slew_tenths&&
            (tuning->preview_ms<=TT_ROLL_HOLD_PREVIEW_MAX_MS||tuning->preview_ms==PID_STORE_PREVIEW_DEFAULT)&&
+           tuning->saved_direction<=2u&&
            (tuning->engage_speed_tenths<=TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS||
             tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT)&&
            isfinite(tuning->stab_vel_kp)&&tuning->stab_vel_kp>=0.0f&&tuning->stab_vel_kp<=10000.0f&&
@@ -259,6 +260,7 @@ static int encode_payload(uint8_t section,const float pid[6],
         payload[1]=tuning->near_boost_tenths|((uint32_t)tuning->accel_tenths<<16);
         payload[2]=tuning->brake_tenths|((uint32_t)tuning->brake_slew_tenths<<16);
         payload[3]=(uint32_t)tuning->preview_ms|
+            ((uint32_t)(tuning->saved_direction&3u)<<8)|
             (tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT?0u:
              ((uint32_t)(tuning->engage_speed_tenths+1u)<<16));
         const float skp=tuning->stab_vel_kp==0.0f?0.0f:tuning->stab_vel_kp;
@@ -339,6 +341,7 @@ static int load_section(PIDStore_Config *config,unsigned index,uint8_t section,c
             .near_boost_tenths=(uint16_t)payload[1],.accel_tenths=(uint16_t)(payload[1]>>16),
             .brake_tenths=(uint16_t)payload[2],.brake_slew_tenths=(uint16_t)(payload[2]>>16),
             .preview_ms=(uint8_t)payload[3],
+            .saved_direction=(uint8_t)((payload[3]>>8)&0xffu),
             .engage_speed_tenths=engage_encoded==0u?PID_STORE_ENGAGE_SPEED_DEFAULT:(uint16_t)(engage_encoded-1u),
             .stab_vel_kp=skp,.stab_vel_ki=ski
         };

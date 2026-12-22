@@ -115,7 +115,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             if(header>pos) drop(header-pos);
             if(avail()<3) break;
             const quint8 type=byteAt(2);
-            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3||type==0xe4||type==0xe5;
+            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3||type==0xe4||type==0xe5||type==0xe6;
             int size=type==0xba?75:((type==0 || type==1)?44:0);
             if(type==0xd0){
                 if(avail()<6)break;
@@ -177,6 +177,11 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==24)
                     size=24;
             }
+            if(type==0xe6){
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==24)
+                    size=24;
+            }
             if(type==0xd4||type==0xd5||type==0xd6){
                 if(avail()<6)break;
                 const int n=qFromLittleEndian<quint16>(ptrAt(4));
@@ -216,6 +221,24 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 p.stabPid.kp=kp;p.stabPid.ki=ki;p.stabPid.kd=kd;
                 p.stabPid.revision=qFromLittleEndian<quint16>(data+20);
                 p.kind=Packet::StabPid;++m_stats.parameterFrames;
+            }else if(type==0xe6){
+                const auto *data=reinterpret_cast<const uchar *>(raw.constData());
+                const auto readFloat=[data](int offset){
+                    const quint32 bits=qFromLittleEndian<quint32>(data+offset);
+                    float value;std::memcpy(&value,&bits,sizeof(value));return double(value);
+                };
+                const double deltaDeg=readFloat(8),peakV=readFloat(12);
+                if((data[6]!=0&&data[6]!=2)||data[7]>6||data[22]>2||
+                   !std::isfinite(deltaDeg)||!std::isfinite(peakV)){
+                    drop(1);continue;
+                }
+                p.dirProbe.axis=data[6];p.dirProbe.state=data[7];
+                p.dirProbe.deltaDeg=deltaDeg;p.dirProbe.peakV=peakV;
+                p.dirProbe.elapsedMs=qFromLittleEndian<quint16>(data+16);
+                p.dirProbe.daDir=data[18];p.dirProbe.measDir=data[19];
+                p.dirProbe.insDir=data[22];
+                p.dirProbe.requestId=qFromLittleEndian<quint16>(data+20);
+                p.kind=Packet::DirProbe;++m_stats.parameterFrames;
             }else if(type==0xe4){
                 const auto *data=reinterpret_cast<const uchar *>(raw.constData());
                 auto &status=p.insAttitude;
@@ -646,6 +669,15 @@ QByteArray buildDirectionQuery(int axis,quint16 requestId){
     b[11]=char(sum(b,2,11));
     return b;
 }
+QByteArray buildDirectionProbe(int axis,int action,quint16 requestId){
+    if((axis!=1&&axis!=3)||action<0||action>2)return {};
+    QByteArray b(12,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xe6);b[3]=1;b[4]=12;
+    b[6]=char(axis);b[7]=char(action);
+    qToLittleEndian<quint16>(requestId,reinterpret_cast<uchar *>(b.data()+8));
+    b[11]=char(sum(b,2,11));
+    return b;
+}
 QByteArray buildRollHold(int action,int direction,int axis,int attitude,int rateTenths,int kpTenths){
     if((axis!=0&&axis!=2)||action<0||action>2||(action==1?(direction!=1&&direction!=2):direction!=0)||
        (attitude!=RollHoldRoll&&(action!=1||attitude!=RollHoldPitch))||
@@ -731,6 +763,7 @@ QString rejectionCodeText(quint8 code) {
     if(code==20)return QStringLiteral("20 · 限位位置反馈中断");
     if(code==21)return QStringLiteral("21 · 本轴防护已触发，请查看防护报警");
     if(code==22)return QStringLiteral("22 · DA 与测角方向不匹配，已禁止重新使能");
+    if(code==24)return QStringLiteral("24 · 正反馈/方向反了急停保护（80ms已撤使能）");
     if(code==23)return QStringLiteral("23 · 横滚稳定联锁禁止本轴指令");
     if(code==24)return QStringLiteral("24 · 横滚稳定保护停车");
     return QString::number(code);

@@ -55,6 +55,7 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
             else length=p->data[3]==4u?TT_ROLL_HOLD_WIDE_REQUEST_SIZE:TT_ROLL_HOLD_REQUEST_SIZE;
         }
         if(id==0xe2)length=TT_DIGITAL_QUERY_SIZE;
+        if(id==0xe6)length=TT_DIR_PROBE_REQUEST_SIZE;
         if(!length){drop(p);continue;}
         if(p->size<length)return 0;
         if(id==0xc1){uint8_t x=0;for(i=2;i<=16;++i)x^=p->data[i];
@@ -181,6 +182,13 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
                 if(p->data[6]||p->data[7]||p->data[8]||p->data[9]||p->data[10]){
                     drop(p);continue;
                 }
+            }
+            else if(id==0xe6){
+                if(p->data[7]>2u||p->data[10]){
+                    drop(p);continue;
+                }
+                e->axis=p->data[6];e->selector=p->data[7];
+                e->direction_request_id=(uint16_t)(p->data[8]|((uint16_t)p->data[9]<<8));
             }
             else if(id==0xd4){e->axis=p->data[6];e->selector=p->data[7];}
             else if(id==0xd6){e->axis=p->data[6];e->selector=p->data[7];
@@ -416,6 +424,20 @@ void TT_EncodeStabPidStatus(uint8_t out[TT_STAB_PID_STATUS_SIZE],const TT_StabPi
     put_float(out+8,s->kp);put_float(out+12,s->ki);put_float(out+16,s->kd);
     put_le16(out+20,(uint16_t)s->revision);
     out[22]=0u;
+    out[23]=sum(out,2u,23u);
+}
+
+void TT_EncodeDirProbeStatus(uint8_t out[TT_DIR_PROBE_STATUS_SIZE],const TT_DirProbeStatus *s)
+{
+    memset(out,0,TT_DIR_PROBE_STATUS_SIZE);
+    out[0]=out[1]=0xa5u;out[2]=0xe6u;out[3]=1u;
+    put_le16(out+4,TT_DIR_PROBE_STATUS_SIZE);
+    out[6]=s->axis;out[7]=s->state;
+    put_float(out+8,s->delta_deg);put_float(out+12,s->peak_v);
+    put_le16(out+16,s->elapsed_ms);
+    out[18]=s->da_dir;out[19]=s->meas_dir;
+    put_le16(out+20,s->request_id);
+    out[22]=s->ins_dir;
     out[23]=sum(out,2u,23u);
 }
 

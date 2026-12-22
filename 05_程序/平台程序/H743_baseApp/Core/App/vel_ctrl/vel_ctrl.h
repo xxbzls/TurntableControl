@@ -103,6 +103,12 @@
 #define VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE \
     (VEL_CTRL_CH0_I_DISPLACEMENT_ENABLE && !VEL_CTRL_CH0_AVERAGE_ENABLE && !VEL_CTRL_CH0_PID_CORE)
 #define VEL_CTRL_OUT_V_LIMIT       10.0f      /* 输出电压限幅（V，±10V 运放满量程） */
+#define VEL_CTRL_REVERSE_MIN_V     0.40f      /* 正反馈保护最小驱动电压门限（V） */
+#define VEL_CTRL_REVERSE_MIN_DPS   0.50f      /* 正反馈保护最小反向速度门限（°/s） */
+#define VEL_CTRL_REVERSE_TRIP_MS   80u        /* 持续反向加速此时长→正反馈急停（ms） */
+#define VEL_CTRL_DIR_PROBE_MAX_V   0.80f      /* 方向自检最大开环电压（V） */
+#define VEL_CTRL_DIR_PROBE_MAX_MS  350u       /* 方向自检最大时长（ms） */
+#define VEL_CTRL_DIR_PROBE_DEG     0.35f      /* 方向自检判定所需位移（°） */
 #define VEL_CTRL_TARGET_LIMIT      2000.0f    /* 目标速度限幅（°/s） */
 #define VEL_CTRL_DEF_ACC_DPS2      10.0f      /* 默认速度模式加速度（°/s²）；1ms指令增量0.01°/s */
 #define VEL_CTRL_WD_FREEZE_MS      100u       /* 编码器seq冻结此时长→看门狗停机 */
@@ -131,11 +137,31 @@
 typedef struct {
     uint8_t enabled;                /* 对应轴驱动器使能状态 */
     uint8_t watchdog;               /* 1=编码器反馈故障停机 */
+    uint8_t reverse_fault;          /* 1=80ms 正反馈/反推急停保护触发 */
     float   target_set;             /* 用户设定目标（°/s） */
     float   target_ramp;            /* 斜坡后的当前目标（°/s） */
     float   vel_dps;                /* 控制使用的测速值（°/s） */
     float   out_v;                  /* 当前输出电压（V） */
 } VelCtrl_Status_t;
+
+enum {
+    VEL_DIR_PROBE_IDLE = 0u,
+    VEL_DIR_PROBE_RUNNING = 1u,
+    VEL_DIR_PROBE_MATCHED = 2u,
+    VEL_DIR_PROBE_REVERSED = 3u,
+    VEL_DIR_PROBE_NO_MOTION = 4u,
+    VEL_DIR_PROBE_REJECTED = 5u,
+    VEL_DIR_PROBE_ABORTED = 6u
+};
+
+typedef struct {
+    uint8_t  state;
+    uint8_t  completed_flag;
+    uint16_t elapsed_ms;
+    uint16_t request_id;
+    float    delta_deg;
+    float    peak_v;
+} VelCtrl_DirProbe_t;
 
 void VelCtrl_Init(void);            /* 主循环初始化（FPGA_IO_Init之后） */
 void VelCtrl_1msIsr(void);          /* 仅1ms中断上下文，FPGA服务之后调用 */
@@ -198,6 +224,10 @@ int VelCtrl_SetStabilizationPidAxis(uint8_t axis, float kp, float ki, float kd);
 void VelCtrl_GetStabilizationPidAxis(uint8_t axis, float *kp, float *ki, float *kd, uint8_t *custom);
 int VelCtrl_EnableAxis(uint8_t axis, uint8_t en);
 void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st);
+int VelCtrl_StartDirectionProbeAxis(uint8_t axis, uint16_t request_id);
+void VelCtrl_AbortDirectionProbeAxis(uint8_t axis);
+void VelCtrl_GetDirectionProbeAxis(uint8_t axis, VelCtrl_DirProbe_t *out);
+void VelCtrl_ClearDirectionProbeCompletedAxis(uint8_t axis);
 
 #define VEL_CTRL_DEF_JERK_DPS3 10.0f
 /* Shape=0 linear; shape=1 jerk limited. Cascaded axes default to shape=1. */

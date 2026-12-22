@@ -189,6 +189,13 @@ struct StabPidStatus {
     double kp=0,ki=0,kd=0;
     quint16 revision=0;
 };
+struct DirProbeStatus {
+    quint8 axis=0; // 0=CH0, 2=CH2
+    quint8 state=0; // 0=idle,1=running,2=matched,3=reversed,4=no_motion,5=rejected,6=aborted
+    quint8 daDir=0,measDir=0,insDir=0; // insDir: 0=未知,1=正向使姿态角增大,2=正向使姿态角减小
+    quint16 elapsedMs=0,requestId=0;
+    double deltaDeg=0,peakV=0;
+};
 struct CaptureSample {
     quint32 tick=0,rawPosition=0;
     quint16 sequence=0,flags=0;
@@ -204,7 +211,7 @@ struct CaptureChunk {
     QVector<CaptureSample> samples;
 };
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot, RollHold, DigitalStatus, InsAttitude, StabPid } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot, RollHold, DigitalStatus, InsAttitude, StabPid, DirProbe } kind = Text;
     ActualParameters actual;
     PidStorageStatus storage;
     CaptureChunk capture;
@@ -220,6 +227,7 @@ struct Packet {
     InsAttitudeStatus insAttitude;
     DigitalIoStatus digitalStatus;
     StabPidStatus stabPid;
+    DirProbeStatus dirProbe;
     QByteArray raw;
     QString text;
     quint8 parameterId = 0;
@@ -267,6 +275,7 @@ QByteArray buildProtectionThreshold(int axis,bool enabled,ProtectionType type,do
 QByteArray buildProtectionQuery(int axis,quint16 requestId);
 QByteArray buildDirectionConfig(int axis,DirectionKind kind,Direction direction);
 QByteArray buildDirectionQuery(int axis,quint16 requestId);
+QByteArray buildDirectionProbe(int axis,int action,quint16 requestId);
 QByteArray buildRollHold(int action,int direction=0,int axis=2,int attitude=RollHoldRoll,
                          int rateTenths=0,int kpTenths=0);
 QByteArray buildRollHoldGainQuery(bool extendedRange=false);

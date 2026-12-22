@@ -318,6 +318,10 @@ void VelCtrl_GetStabilizationPidAxis(uint8_t a,float *p,float *i,float *d,uint8_
     if(d)*d=custom?stabVelocityPid[a][2]:velocityPid[a][2];
     if(c)*c=custom;
 }
+int VelCtrl_StartDirectionProbeAxis(uint8_t,uint16_t){return 0;}
+void VelCtrl_AbortDirectionProbeAxis(uint8_t){}
+void VelCtrl_GetDirectionProbeAxis(uint8_t,VelCtrl_DirProbe_t *out){if(out)std::memset(out,0,sizeof(*out));}
+void VelCtrl_ClearDirectionProbeCompletedAxis(uint8_t){}
 void VelCtrl_GetStatus(VelCtrl_Status_t *s){VelCtrl_GetStatusAxis(2,s);}
 void PosCtrl_GetStatus(PosCtrl_Status_t *s){PosCtrl_GetStatusAxis(2,s);}
 int VelCtrl_SetTarget(float v){return VelCtrl_SetTargetAxis(2,v);}

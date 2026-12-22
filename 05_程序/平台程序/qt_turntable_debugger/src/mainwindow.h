@@ -76,6 +76,9 @@ private:
     void loadProtectionInput();
     void requestDirection(bool write);
     void ingestDirection(const tt::DirectionStatus &data);
+    void requestDirectionProbe();
+    void requestDirectionProbeForAxis(int axis);
+    void ingestDirectionProbe(const tt::DirProbeStatus &data);
     void refreshDirections();
     void loadDirectionInput();
     void captureAction(int operation);
@@ -169,8 +172,10 @@ private:
     tt::Direction m_requestedDirection=tt::Direction::Unknown;
     tt::DirectionResult m_directionWriteResult=tt::DirectionResult::Success;
     QComboBox *m_directionType,*m_directionPolarity;
-    QPushButton *m_applyDirection,*m_queryDirection;
-    QLabel *m_directionFeedback,*m_directionPairStatus;
+    QPushButton *m_applyDirection,*m_queryDirection,*m_probeDirection;
+    QLabel *m_directionFeedback,*m_directionPairStatus,*m_directionProbeStatus;
+    std::array<QString,3> m_directionProbeText;
+    std::array<int,3> m_directionProbeState{};
     std::array<QLabel *,2> m_directionReadbacks;
     struct PidStoreState { tt::PidStorageStatus data; double received=-1; };
     std::array<PidStoreState,3> m_pidStores,m_rollHoldFlashStores;
@@ -293,7 +298,7 @@ private:
     std::array<QComboBox *,3> m_rollHoldAttitudeChoices{};
     std::array<QDoubleSpinBox *,8> m_rollHoldInputs{};
     QDoubleSpinBox *m_rollHoldRate,*m_rollHoldKp;
-    QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold,*m_applyRollHoldTuning;
+    QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold,*m_applyRollHoldTuning,*m_autoDetectRollDirection;
     QLabel *m_rollHoldStatus,*m_rollHoldHint,*m_rollHoldTuningStatus,*m_rollHoldInnerPidStatus=nullptr;
     std::array<QDoubleSpinBox *,3> m_stabVelPid{};
     QPushButton *m_applyStabVelPid=nullptr;

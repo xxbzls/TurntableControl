@@ -48,7 +48,11 @@ typedef struct {
     uint8_t derivative_ready;
 #endif
     TT_PIDMemory pid_memory;
-    uint8_t enabled, en_pending, watchdog;
+    uint8_t enabled, en_pending, watchdog, reverse_fault;
+    uint16_t reverse_runaway_ms;
+    float reverse_start_speed;
+    VelCtrl_DirProbe_t probe;
+    uint32_t probe_start_pos;
     float i_limit;
     uint8_t output_hold;
     uint8_t integrator_hold; /* Keep learned load bias; P/D and DAC remain active. */
@@ -177,6 +181,12 @@ static void vel_stop_internal(uint8_t axis, VelCtrl_State_t *s)
     s->ramp_velocity = s->ramp_acceleration = 0.0;
     s->terminal_brake_command = 0u;
     s->feedback_held = 0u;
+    s->reverse_runaway_ms = 0u;
+    s->reverse_start_speed = 0.0f;
+    if (s->probe.state == VEL_DIR_PROBE_RUNNING) {
+        s->probe.state = VEL_DIR_PROBE_ABORTED;
+        s->probe.completed_flag = 1u;
+    }
     memset(&s->diag,0,sizeof(s->diag));
     s->out_v = 0.0f;
     vel_write_enable(axis, 0u);
@@ -200,6 +210,7 @@ void VelCtrl_RebaseFeedbackAxis(uint8_t axis)
 
     const float raw_velocity = s->diag.raw_velocity;
     vel_stop_internal(axis, s);
+    s->reverse_fault = 0u;
     s->target_set = 0.0f;
     s->output_hold = 0u;
     s->feedback_reversed = FPGA_IO_ENC_Data(axis)->direction_reversed;
@@ -828,8 +839,91 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             s->i = i_new;
             if(reset_feedback)TT_IntegralFeedbackReset(&s->integral_feedback);
             u = sat;
+            /* 80ms 正反馈/反推急停保护（仅作用于普通编码器闭环，不干扰稳台陀螺环） */
+            if (!inertial_feedback &&
+                fabsf(u) >= VEL_CTRL_REVERSE_MIN_V &&
+                (u * measured_velocity) < 0.0f &&
+                fabsf(measured_velocity) >= VEL_CTRL_REVERSE_MIN_DPS) {
+                const float abs_v = fabsf(measured_velocity);
+                if (s->reverse_runaway_ms == 0u) {
+                    s->reverse_start_speed = abs_v;
+                    s->reverse_runaway_ms = 1u;
+                } else if (abs_v >= s->reverse_start_speed - 0.05f) {
+                    if (s->reverse_runaway_ms < 0xFFFFu) s->reverse_runaway_ms++;
+                    if (s->reverse_runaway_ms >= VEL_CTRL_REVERSE_TRIP_MS) {
+                        vel_stop_internal(axis, s);
+                        s->target_set = 0.0f;
+                        s->reverse_fault = 1u;
+                        FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
+                        return;
+                    }
+                } else {
+                    s->reverse_runaway_ms = 0u;
+                }
+            } else {
+                s->reverse_runaway_ms = 0u;
+            }
         }
     } else {
+        /* 安全低电压开环方向自检（未闭环时运行，位移达 0.35° 或满 350ms 立即归零退使能） */
+        if (s->probe.state == VEL_DIR_PROBE_RUNNING && s->en_pending == 0u) {
+            if (e->online == 0u || (e->status & ((1u << 4) | (1u << 9)))) {
+                s->probe.state = VEL_DIR_PROBE_ABORTED;
+                s->probe.completed_flag = 1u;
+                s->out_v = 0.0f;
+                vel_write_enable(axis, 0u);
+                FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
+                return;
+            }
+            if (s->probe.elapsed_ms < VEL_CTRL_EN_PENDING_MS) {
+                if (s->probe.elapsed_ms == (uint16_t)(VEL_CTRL_EN_PENDING_MS - 1u)) {
+                    s->probe_start_pos = FPGA_IO_ENC_Position(axis);
+                    vel_write_enable(axis, 1u);
+                }
+                s->probe.elapsed_ms++;
+                s->out_v = 0.0f;
+                FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
+                return;
+            }
+            const uint16_t run_ms = (uint16_t)(s->probe.elapsed_ms - VEL_CTRL_EN_PENDING_MS);
+            float u_probe = 0.05f + 0.0025f * (float)run_ms;
+            if (u_probe > VEL_CTRL_DIR_PROBE_MAX_V) u_probe = VEL_CTRL_DIR_PROBE_MAX_V;
+            s->probe.peak_v = u_probe;
+            const uint32_t cur_pos = FPGA_IO_ENC_Position(axis);
+            uint32_t umod = (cur_pos - s->probe_start_pos) & (VEL_CTRL_ENC_MODULO - 1u);
+            int32_t d = (int32_t)umod;
+            if (d >= (int32_t)(VEL_CTRL_ENC_MODULO >> 1)) d -= (int32_t)VEL_CTRL_ENC_MODULO;
+            const float delta_deg = (float)((double)d * (360.0 / (double)VEL_CTRL_ENC_MODULO));
+            s->probe.delta_deg = delta_deg;
+            s->probe.elapsed_ms++;
+            if (delta_deg >= VEL_CTRL_DIR_PROBE_DEG) {
+                s->probe.state = VEL_DIR_PROBE_MATCHED;
+                s->probe.completed_flag = 1u;
+                s->out_v = 0.0f;
+                vel_write_enable(axis, 0u);
+                FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
+                return;
+            }
+            if (delta_deg <= -VEL_CTRL_DIR_PROBE_DEG) {
+                s->probe.state = VEL_DIR_PROBE_REVERSED;
+                s->probe.completed_flag = 1u;
+                s->out_v = 0.0f;
+                vel_write_enable(axis, 0u);
+                FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
+                return;
+            }
+            if (run_ms >= VEL_CTRL_DIR_PROBE_MAX_MS) {
+                s->probe.state = VEL_DIR_PROBE_NO_MOTION;
+                s->probe.completed_flag = 1u;
+                s->out_v = 0.0f;
+                vel_write_enable(axis, 0u);
+                FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
+                return;
+            }
+            s->out_v = u_probe;
+            FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(FPGA_IO_DAC_Voltage(axis, u_probe)));
+            return;
+        }
         /* 未使能：输出0V，控制器保持清零（斜坡从0软起） */
         s->target_ramp = 0.0f;
         s->shaped_target = 0u;
@@ -1084,6 +1178,12 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en)
         }
         /* 先归零再使能：输出0V等2拍（≥2个FPGA刷新边界）再置轴使能。 */
         s->watchdog = 0u;
+        s->reverse_fault = 0u;
+        s->reverse_runaway_ms = 0u;
+        if (s->probe.state == VEL_DIR_PROBE_RUNNING) {
+            s->probe.state = VEL_DIR_PROBE_ABORTED;
+            s->probe.completed_flag = 1u;
+        }
         s->en_pending = VEL_CTRL_EN_PENDING_MS;
     } else {
         vel_stop_internal(axis, s);
@@ -1103,10 +1203,71 @@ void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st)
 
     st->enabled = s->enabled;
     st->watchdog = s->watchdog;
+    st->reverse_fault = s->reverse_fault;
     st->target_set = s->target_set;
     st->target_ramp = s->target_ramp;
     st->vel_dps = vel_orient(s,s->vel_filt);
     st->out_v = s->out_v;
+}
+
+int VelCtrl_StartDirectionProbeAxis(uint8_t axis, uint16_t request_id)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0) return -1;
+#if FPGA_IO_CH0_SYNC_DIAG_ONLY
+    (void)request_id;
+    return -1;
+#else
+#if !VEL_CTRL_CH0_OUTPUT_CONFIRMED
+    if (axis == 0u) return -1;
+#endif
+    if (FPGA_IO_Ready() == 0u || FPGA_IO_Fault() != 0u ||
+        s->enabled != 0u || s->en_pending != 0u || s->probe.state == VEL_DIR_PROBE_RUNNING)
+        return -1;
+    const FPGA_IO_Enc_t *e = FPGA_IO_ENC_Data(axis);
+    if (e->online == 0u || (e->status & ((1u << 4) | (1u << 9)))) return -1;
+    if (fabsf(vel_orient(s, s->vel_filt)) > 0.5f) return -1;
+#if !defined(TT_HOST_TEST)
+    const uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+#endif
+    memset(&s->probe, 0, sizeof(s->probe));
+    s->probe.request_id = request_id;
+    s->probe.state = VEL_DIR_PROBE_RUNNING;
+    s->probe_start_pos = FPGA_IO_ENC_Position(axis);
+#if !defined(TT_HOST_TEST)
+    __DMB();
+    __set_PRIMASK(mask);
+#endif
+    return 0;
+#endif
+}
+
+void VelCtrl_AbortDirectionProbeAxis(uint8_t axis)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0) return;
+    if (s->probe.state == VEL_DIR_PROBE_RUNNING) {
+        vel_stop_internal(axis, s);
+        FPGA_IO_DAC_WriteIsr(axis, vel_volt_to_code(0.0f));
+    }
+}
+
+void VelCtrl_GetDirectionProbeAxis(uint8_t axis, VelCtrl_DirProbe_t *out)
+{
+    const VelCtrl_State_t * const s = vel_state(axis);
+    if (out == 0) return;
+    if (s == 0) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    *out = s->probe;
+}
+
+void VelCtrl_ClearDirectionProbeCompletedAxis(uint8_t axis)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s != 0) s->probe.completed_flag = 0u;
 }
 
 /* Legacy entrypoints address CH2. */

@@ -31,6 +31,7 @@
 #define ANGLE_LIMIT_STATUS_MS 1000u
 #define PROTECTION_TRIPPED 21u
 #define DIRECTION_UNMATCHED 22u
+#define REVERSE_RUNAWAY_FAULT 24u
 #define ROLL_HOLD_OWNS_AXIS 23u
 #define ROLL_HOLD_STOPPED_ON_FAULT 24u
 #ifndef TT_ROLL_HOLD_AXIS
@@ -143,9 +144,13 @@ static volatile uint8_t roll_stop_mask;
 static volatile uint8_t digital_status_pending;
 static uint32_t last_digital_status_tick;
 static uint8_t digital_status_frame[TT_DIGITAL_STATUS_SIZE];
-static uint8_t roll_status_mask,roll_report_protocol,stab_pid_status_mask;
+static uint8_t roll_status_mask,roll_report_protocol,stab_pid_status_mask,dir_probe_status_mask;
 static uint8_t roll_status_frame[TT_ROLL_HOLD_ENGAGE_STATUS_SIZE];
 static uint8_t stab_pid_status_frame[TT_STAB_PID_STATUS_SIZE];
+static uint8_t dir_probe_status_frame[TT_DIR_PROBE_STATUS_SIZE];
+static TT_DirProbeStatus dir_probe_reply[3];
+static float dir_probe_start_ins[3];
+static uint8_t dir_probe_start_ins_valid[3];
 static uint8_t ins_attitude_frame[TT_INS_ATTITUDE_STATS_STATUS_SIZE];
 static uint32_t last_ins_attitude_tick;
 static uint8_t control_board_status_frame[TT_CONTROL_BOARD_STATUS_SIZE];
@@ -169,7 +174,7 @@ typedef struct {
     uint8_t attitude,state,reason,direction,arming;
     uint16_t rate_limit_tenths,kp_tenths;
     TT_RollHoldTuning tuning;
-    uint8_t tuning_rejected;
+    uint8_t tuning_rejected,saved_direction;
 #if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
     float rate_feedback;
     uint32_t rate_tick;
@@ -511,6 +516,10 @@ static uint8_t reported_error(unsigned axis){
     if(protection[axis].alarm!=TT_PROTECTION_NO_ALARM)return PROTECTION_TRIPPED;
     if((axis==0u||axis==2u)&&!FPGA_IO_DirectionsMatchedAxis((uint8_t)axis))
         return DIRECTION_UNMATCHED;
+    if(axis==0u||axis==2u){
+        VelCtrl_Status_t vc_err;VelCtrl_GetStatusAxis((uint8_t)axis,&vc_err);
+        if(vc_err.reverse_fault)return REVERSE_RUNAWAY_FAULT;
+    }
     return axis_state[axis].last_error;
 }
 static void storage_status(uint8_t result){
@@ -606,8 +615,10 @@ static void storage_request(const TT_Event *e){
             .brake_slew_tenths=tuning.slew_tenths,
 #if ROLL_HOLD_PREVIEW_SUPPORTED
             .preview_ms=tuning.preview_ms,
+            .saved_direction=roll_holds[a].direction?roll_holds[a].direction:roll_holds[a].saved_direction,
 #else
             .preview_ms=PID_STORE_PREVIEW_DEFAULT,
+            .saved_direction=roll_holds[a].direction?roll_holds[a].direction:roll_holds[a].saved_direction,
 #endif
 #if ROLL_HOLD_ENGAGE_SUPPORTED
             .engage_speed_tenths=tuning.engage_speed_tenths,
@@ -863,6 +874,8 @@ static void load_boot_axis_settings(uint8_t axis){
             .preview_ms=saved->preview_ms,
             .engage_speed_tenths=saved->engage_speed_tenths,
         };
+        if(saved->saved_direction==1u||saved->saved_direction==2u)
+            roll_holds[axis].saved_direction=saved->saved_direction;
         if(saved->stab_vel_kp>0.0f||saved->stab_vel_ki>0.0f)
             (void)VelCtrl_SetStabilizationPidAxis(axis,saved->stab_vel_kp,saved->stab_vel_ki,0.0f);
         *applied|=STORAGE_SECTION_BIT(PID_STORE_SECTION_ROLL_HOLD);
@@ -958,6 +971,10 @@ void Binary_Init(void){
     if(TT_ROLL_HOLD_SELECTABLE)roll_holds[2].attitude=TT_ROLL_HOLD_PITCH;
     roll_stop_mask=roll_status_mask=0u;
     stab_pid_status_mask=0u;
+    dir_probe_status_mask=0u;
+    memset(dir_probe_reply,0,sizeof(dir_probe_reply));
+    memset(dir_probe_start_ins,0,sizeof(dir_probe_start_ins));
+    memset(dir_probe_start_ins_valid,0,sizeof(dir_probe_start_ins_valid));
     roll_report_protocol=1u;
     last_ins_attitude_tick=0u;
     last_ins_status_tx_tick=0u;
@@ -2215,6 +2232,7 @@ static void roll_hold_request(const TT_Event *event)
 #endif
 #endif
     hold->direction=event->enabled;
+    if(event->enabled==1u||event->enabled==2u)hold->saved_direction=event->enabled;
     hold->rate_limit_tenths=event->roll_hold_rate_tenths?event->roll_hold_rate_tenths:TT_ROLL_HOLD_RATE_DEFAULT_TENTHS;
     hold->kp_tenths=event->roll_hold_kp_tenths?event->roll_hold_kp_tenths:TT_ROLL_HOLD_KP_DEFAULT_TENTHS;
 #if TT_ROLL_HOLD_SINGLE_RAMP
@@ -2681,6 +2699,40 @@ void Binary_BeforeControlAxes(void){
         }
         return;
     }
+    if(e.kind==0xe6){
+        if(e.axis!=1u&&e.axis!=3u)return;
+        const uint8_t axis=(uint8_t)(e.axis-1u);
+        TT_DirProbeStatus *const r=&dir_probe_reply[axis];
+        memset(r,0,sizeof(*r));
+        r->axis=axis;
+        r->request_id=e.direction_request_id;
+        r->da_dir=FPGA_IO_DirectionAxis(axis,0u);
+        r->meas_dir=FPGA_IO_DirectionAxis(axis,1u);
+        if(e.selector==1u){
+            if(!storage_busy&&!roll_hold_owns_axis(axis)&&
+               VelCtrl_StartDirectionProbeAxis(axis,e.direction_request_id)==0){
+                r->state=VEL_DIR_PROBE_RUNNING;
+                const uint8_t att=roll_holds[axis].attitude;
+                const uint32_t now_tick=App_Timer1_GetTick();
+                const float ins_ang=roll_input.angle[att];
+                if(roll_input.have_frame&&now_tick-roll_input.tick<ROLL_TIMEOUT_MS&&isfinite(ins_ang)){
+                    dir_probe_start_ins[axis]=ins_ang;
+                    dir_probe_start_ins_valid[axis]=1u;
+                }else{
+                    dir_probe_start_ins_valid[axis]=0u;
+                }
+            }else{
+                r->state=VEL_DIR_PROBE_REJECTED;
+            }
+        }else{
+            if(e.selector==2u)VelCtrl_AbortDirectionProbeAxis(axis);
+            VelCtrl_DirProbe_t dp;
+            VelCtrl_GetDirectionProbeAxis(axis,&dp);
+            r->state=dp.state;r->delta_deg=dp.delta_deg;r->peak_v=dp.peak_v;r->elapsed_ms=dp.elapsed_ms;
+        }
+        dir_probe_status_mask|=(uint8_t)(1u<<axis);
+        return;
+    }
     if(e.kind==0xc7){
         TT_ZeroReply *const reply=reserve_zero_reply(&e);
         if(reply!=NULL)reply->result=apply_mechanical_zero(e.axis);
@@ -2892,7 +2944,31 @@ static void after_control(int legacy_debug){
         if(moving)feedback.status[a]|=16;
         if(controlled(a)){
             AxisState *s=&axis_state[a];if(vc[a].enabled)feedback.status[a]|=32;
-            if(pc[a].direct_fault||!FPGA_IO_DirectionsMatchedAxis((uint8_t)a))feedback.status[a]|=128;
+            if(pc[a].direct_fault||vc[a].reverse_fault||!FPGA_IO_DirectionsMatchedAxis((uint8_t)a))feedback.status[a]|=128;
+            VelCtrl_DirProbe_t dp;VelCtrl_GetDirectionProbeAxis((uint8_t)a,&dp);
+            if(dp.completed_flag){
+                VelCtrl_ClearDirectionProbeCompletedAxis((uint8_t)a);
+                TT_DirProbeStatus *const r=&dir_probe_reply[a];
+                r->axis=(uint8_t)a;r->state=dp.state;r->delta_deg=dp.delta_deg;r->peak_v=dp.peak_v;
+                r->elapsed_ms=dp.elapsed_ms;r->request_id=dp.request_id;
+                r->da_dir=FPGA_IO_DirectionAxis((uint8_t)a,0u);
+                r->meas_dir=FPGA_IO_DirectionAxis((uint8_t)a,1u);
+                r->ins_dir=0u;
+                const uint8_t att=roll_holds[a].attitude;
+                const float ins_ang=roll_input.angle[att];
+                if(dir_probe_start_ins_valid[a]&&roll_input.have_frame&&
+                   now-roll_input.tick<ROLL_TIMEOUT_MS&&isfinite(ins_ang)){
+                    const float d_ins=ins_ang-dir_probe_start_ins[a];
+                    if(d_ins>=0.15f)r->ins_dir=1u;
+                    else if(d_ins<=-0.15f)r->ins_dir=2u;
+                    if(r->ins_dir!=0u){
+                        roll_holds[a].saved_direction=r->ins_dir;
+                        roll_status_mask|=(uint8_t)(1u<<a);
+                    }
+                }
+                dir_probe_start_ins_valid[a]=0u;
+                dir_probe_status_mask|=(uint8_t)(1u<<a);
+            }
             if(vc[a].enabled&&((s->velocity_mode&&s->speed_stable_ms>=STEADY_TIME_MS)||(!s->velocity_mode&&pc[a].in_position)))feedback.status[a]|=64;
             if(!vc[a].enabled&&!moving&&isfinite(vc[a].vel_dps)){s->motion_mode=9;feedback.status[a]=(feedback.status[a]&0xf0u)|9u;}
         }
@@ -2945,7 +3021,7 @@ static void after_control(int legacy_debug){
                             (TT_ROLL_HOLD_SELECTABLE?(TT_ROLL_HOLD_SELECTABLE_AXIS|TT_ROLL_HOLD_DUAL_AXIS):0u)|
                             (hold->attitude==TT_ROLL_HOLD_PITCH?TT_ROLL_HOLD_MEASURE_PITCH:0u)|
                             (ROLL_HOLD_SUPPORTED?TT_ROLL_HOLD_RATE_CONFIG:0u)),
-            .direction=hold->direction,.rate_limit_tenths=hold->rate_limit_tenths,
+            .direction=hold->direction?hold->direction:hold->saved_direction,.rate_limit_tenths=hold->rate_limit_tenths,
             .kp_tenths=hold->kp_tenths,.protocol=roll_report_protocol
         };
 #if ROLL_HOLD_TUNING_SUPPORTED
@@ -3048,6 +3124,14 @@ static void after_control(int legacy_debug){
     }
     if(!legacy_debug){
         send_overshoot_report(now);
+        if(dir_probe_status_mask&&!Uart_tx_busy(UART_DEBUG_PORT)){
+            const unsigned axis=(dir_probe_status_mask&1u)?0u:2u;
+            TT_EncodeDirProbeStatus(dir_probe_status_frame,&dir_probe_reply[axis]);
+            if(Uart_try_send(UART_DEBUG_PORT,dir_probe_status_frame,TT_DIR_PROBE_STATUS_SIZE)){
+                dir_probe_status_mask&=(uint8_t)~(1u<<axis);
+                return;
+            }
+        }
         if(stab_pid_status_mask&&!Uart_tx_busy(UART_DEBUG_PORT)){
             const unsigned axis=(stab_pid_status_mask&1u)?0u:2u;
             TT_StabPidStatus s={.axis=(uint8_t)axis,.revision=axis_state[axis].revision};

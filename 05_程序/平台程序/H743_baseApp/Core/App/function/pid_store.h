@@ -35,6 +35,7 @@ typedef struct {
     uint8_t preview_ms; /* PID_STORE_PREVIEW_DEFAULT follows the firmware default. */
     uint16_t engage_speed_tenths; /* PID_STORE_ENGAGE_SPEED_DEFAULT follows the firmware default (+/-5.0 deg/s). */
     float stab_vel_kp,stab_vel_ki; /* 稳台陀螺内环独立速度 PID；均为 0 表示沿用运动控制速度 PID。 */
+    uint8_t saved_direction; /* 稳台安装方向：0=未保存，1=正向使姿态角增大，2=正向使姿态角减小。 */
 } PIDStore_RollHoldTuning;
 typedef struct {
     PIDStore_Directions directions;

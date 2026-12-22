@@ -297,6 +297,15 @@ typedef struct {
     uint32_t revision;
 } TT_StabPidStatus;
 void TT_EncodeStabPidStatus(uint8_t out[TT_STAB_PID_STATUS_SIZE],const TT_StabPidStatus *s);
+/* E6 v1：安全低电压方向自检请求（12B）与结果回读（24B）。 */
+#define TT_DIR_PROBE_REQUEST_SIZE 12u
+#define TT_DIR_PROBE_STATUS_SIZE 24u
+typedef struct {
+    uint8_t axis,state,da_dir,meas_dir,ins_dir;
+    uint16_t elapsed_ms,request_id;
+    float delta_deg,peak_v;
+} TT_DirProbeStatus;
+void TT_EncodeDirProbeStatus(uint8_t out[TT_DIR_PROBE_STATUS_SIZE],const TT_DirProbeStatus *s);
 #define TT_DIGITAL_QUERY_SIZE 12u
 #define TT_DIGITAL_STATUS_SIZE 16u
 /* E2 requests a diagnostic snapshot. E3 returns FPGA channel masks in bits 0–5. */

@@ -546,7 +546,13 @@ QWidget *MainWindow::buildRollHoldPanel(){
     m_rollHoldDirection->addItem(QStringLiteral("正向使横滚角增大"),1);
     m_rollHoldDirection->addItem(QStringLiteral("正向使横滚角减小"),2);
     auto *directionForm=new QFormLayout;
-    directionForm->addRow(QStringLiteral("安装方向"),m_rollHoldDirection);
+    auto *directionRow=new QHBoxLayout;directionRow->setContentsMargins(0,0,0,0);
+    directionRow->addWidget(m_rollHoldDirection,1);
+    m_autoDetectRollDirection=button(QStringLiteral("自动识别"),directionRow);
+    m_autoDetectRollDirection->setObjectName("autoDetectRollHoldDirection");
+    m_autoDetectRollDirection->setToolTip(QStringLiteral("未闭环状态下输出 ≤0.8V 轻推 0.35°，自动识别本轴编码器极性与惯导安装方向并填入上方下拉框。"));
+    connect(m_autoDetectRollDirection,&QPushButton::clicked,this,[this]{requestDirectionProbeForAxis(rollHoldAxis());});
+    directionForm->addRow(QStringLiteral("安装方向"),directionRow);
     layout->addLayout(directionForm);
 
     auto *actions=new QHBoxLayout;
@@ -848,6 +854,13 @@ QWidget *MainWindow::buildDirectionPanel(){
     m_queryDirection=button(QStringLiteral("读取方向"),actions);m_queryDirection->setObjectName("queryDirection");
     connect(m_applyDirection,&QPushButton::clicked,this,[this]{requestDirection(true);});
     connect(m_queryDirection,&QPushButton::clicked,this,[this]{requestDirection(false);});
+    m_probeDirection=button(QStringLiteral("安全低电压方向自检"));
+    m_probeDirection->setObjectName("probeDirection");
+    m_probeDirection->setToolTip(QStringLiteral("未闭环状态下输出 ≤0.8V 渐增试探脉冲，位移达 0.35° 或满 350ms 立即归零断使能，事前核对 DA 与编码器负反馈极性。"));
+    form->addRow(m_probeDirection);
+    connect(m_probeDirection,&QPushButton::clicked,this,[this]{requestDirectionProbe();});
+    m_directionProbeStatus=new QLabel;m_directionProbeStatus->setObjectName("directionProbeStatus");m_directionProbeStatus->setWordWrap(true);
+    form->addRow(m_directionProbeStatus);
 
     auto *readback=new QGroupBox(QStringLiteral("所选轴主板回读"));auto *actual=new QFormLayout(readback);layout->addWidget(readback);
     m_directionReadbacks={{new QLabel,new QLabel}};
@@ -995,6 +1008,7 @@ void MainWindow::resetSession(){finishCaptureExport(QStringLiteral("会话重置
     m_angleLimitTimer.stop();m_angleLimitRequestAxis=-1;
     m_protectionTimer.stop();m_protectionRequestAxis=-1;
     m_directionTimer.stop();m_directionRequestAxis=-1;
+    m_directionProbeText.fill(QString());m_directionProbeState.fill(0);
     for(auto &axis:m_axes){
         axis.debugSamples.clear();axis.lastDebug=-1;axis.debugLatest={};axis.requiredFeedbackGeneration=0;
         axis.lastMovingFeedback=-1;
@@ -1122,6 +1136,7 @@ void MainWindow::receive(const QByteArray &bytes){
         else if(p.kind==tt::Packet::AngleLimit)ingestAngleLimit(p.angleLimit);
         else if(p.kind==tt::Packet::Protection)ingestProtection(p.protection);
         else if(p.kind==tt::Packet::AxisDirection)ingestDirection(p.direction);
+        else if(p.kind==tt::Packet::DirProbe)ingestDirectionProbe(p.dirProbe);
         else if(p.kind==tt::Packet::Overshoot)m_dashboard->ingestOvershoot(p.overshoot,now*.001);
         else if(p.kind==tt::Packet::RollHold)ingestRollHold(p.rollHold);
         else if(p.kind==tt::Packet::InsAttitude)m_dashboard->ingestInsAttitude(p.insAttitude,now*.001);
@@ -1260,6 +1275,8 @@ void MainWindow::ingestRollHold(const tt::RollHoldStatus &status){
         m_rollHoldDual=true;
         axis.status=status;
         axis.received=now;
+        if(axis.direction==0&&(status.direction==1||status.direction==2))
+            axis.direction=status.direction;
         if(status.state!=0||status.reason!=0)axis.startRequested=-1;
         if(updateControls){
             updateRollHoldAxis(status.axis);
@@ -1495,6 +1512,7 @@ void MainWindow::refreshRollHold(double now){
     m_stopRollHold->setEnabled(connected&&(selected||axis<0));
     const bool canConfigure=connected&&fresh&&selected&&!rollHoldOwnsAxis(axis);
     m_rollHoldDirection->setEnabled(canConfigure);
+    m_autoDetectRollDirection->setEnabled(canConfigure&&axis>=0&&m_directionProbeState[axis]!=1);
     const bool wideRange=status.protocolVersion>=4;
     const double rateMax=(wideRange?tt::RollHoldMaxRateTenths:
         status.extendedRange?tt::RollHoldV3MaxRateTenths:tt::RollHoldLegacyMaxRateTenths)/10.0;
@@ -2628,6 +2646,7 @@ void MainWindow::ingestDirection(const tt::DirectionStatus &data){
         m_directionWriteResult=data.result;
     if(confirms){
         m_directionTimer.stop();m_directionRequestAxis=-1;
+    m_directionProbeText.fill(QString());m_directionProbeState.fill(0);
         const auto result=data.result==Result::Success&&m_directionKind!=Kind::Query?m_directionWriteResult:data.result;
         switch(result){
         case Result::Success:
@@ -2652,12 +2671,80 @@ void MainWindow::ingestDirection(const tt::DirectionStatus &data){
     if(axis==m_limitAxis->currentData().toInt())loadDirectionInput();
     refreshDirections();
 }
+void MainWindow::requestDirectionProbe(){
+    requestDirectionProbeForAxis(m_limitAxis->currentData().toInt());
+}
+void MainWindow::requestDirectionProbeForAxis(int axis){
+    if(profile()!=tt::Profile::Document||!m_serial.isOpen()||(axis!=0&&axis!=2))return;
+    const double now=m_clock.nsecsElapsed()/1e9;
+    const bool fresh=m_haveFeedback&&m_latest.hasStatus&&now-m_lastFeedback<=.5&&
+        m_feedbackGeneration>=m_axes[axis].requiredFeedbackGeneration;
+    if(!fresh||(m_latest.status[axis]&0x30)){
+        m_directionProbeState[axis]=5;
+        m_directionProbeText[axis]=QStringLiteral("请先退出所选轴闭环并停稳后再执行安全方向自检。");
+        log(axisNames[axis]+QStringLiteral(" · ")+m_directionProbeText[axis]);
+        refreshDirections();return;
+    }
+    if(++m_directionRequestId==0)++m_directionRequestId;
+    const auto frame=tt::buildDirectionProbe(axis+1,1,m_directionRequestId);
+    if(send(frame,axisNames[axis]+QStringLiteral(" 安全低电压方向自检"))){
+        m_directionProbeState[axis]=1;
+        m_directionProbeText[axis]=QStringLiteral("正在执行安全低电压方向自检（≤0.8V，位移达 0.35° 立即归零停机）…");
+    }
+    refreshDirections();
+}
+void MainWindow::ingestDirectionProbe(const tt::DirProbeStatus &data){
+    const int axis=data.axis;
+    if(axis!=0&&axis!=2)return;
+    m_directionProbeState[axis]=data.state;
+    QString insNote;
+    if(data.insDir==1||data.insDir==2){
+        m_dualRollHold[axis].direction=data.insDir;
+        const QString attName=m_dualRollHold[axis].attitude==tt::RollHoldPitch?QStringLiteral("俯仰"):QStringLiteral("横滚");
+        insNote=QStringLiteral("；惯导安装方向已自动识别为「CH%1 正向使%2角%3」（保存稳台参数到 Flash 后上电自动记忆）")
+            .arg(axis).arg(attName,data.insDir==1?QStringLiteral("增大"):QStringLiteral("减小"));
+        if(axis==rollHoldAxis()){
+            updateRollHoldAxis(axis);
+            refreshRollHold(m_clock.nsecsElapsed()/1e9);
+        }
+    }
+    switch(data.state){
+    case 1:
+        m_directionProbeText[axis]=QStringLiteral("正在执行安全低电压方向自检…");
+        break;
+    case 2:
+        m_directionProbeText[axis]=QStringLiteral("自检通过（负反馈正常）：输出 +%1 V，编码器同向位移 %2°（%3 ms），可安全投入闭环%4。")
+            .arg(data.peakV,0,'f',2).arg(data.deltaDeg,0,'f',2).arg(data.elapsedMs).arg(insNote);
+        break;
+    case 3:
+        m_directionProbeText[axis]=QStringLiteral("方向相反！输出 +%1 V，编码器反向位移 %2°（%3 ms）。禁止直接投入闭环！请将「测角输出 (C9)」或「DA 输出 (C8)」翻转为相反方向，复测通过后再保存 Flash%4。")
+            .arg(data.peakV,0,'f',2).arg(data.deltaDeg,0,'f',2).arg(data.elapsedMs).arg(insNote);
+        break;
+    case 4:
+        m_directionProbeText[axis]=QStringLiteral("自检超时未检测到足够位移（峰值 +%1 V，位移 %2°），请确认电机驱动已上电且未锁死。")
+            .arg(data.peakV,0,'f',2).arg(data.deltaDeg,0,'f',2);
+        break;
+    case 5:
+        m_directionProbeText[axis]=QStringLiteral("主板拒绝自检：请先退出闭环并确保所选轴停稳。");
+        break;
+    case 6:
+        m_directionProbeText[axis]=QStringLiteral("安全方向自检已中止（输出已归零）。");
+        break;
+    default:
+        m_directionProbeText[axis].clear();
+        break;
+    }
+    if(data.state>=2)log(axisNames[axis]+QStringLiteral(" · ")+m_directionProbeText[axis]);
+    refreshDirections();
+}
 void MainWindow::refreshDirections(){
     const bool connected=profile()==tt::Profile::Document&&m_serial.isOpen();
     const bool available=connected&&m_directionRequestAxis<0;
+    const int axis=m_limitAxis->currentData().toInt();
     m_queryDirection->setEnabled(available);
     m_applyDirection->setEnabled(available&&m_directionPolarity->currentIndex()>=0);
-    const auto &state=m_axes[m_limitAxis->currentData().toInt()];
+    m_probeDirection->setEnabled(available&&m_directionProbeState[axis]!=1);
+    const auto &state=m_axes[axis];
     const auto history=connected||!state.haveDirections?QString():QStringLiteral("（历史）");
     m_directionReadbacks[0]->setText(directionName(state.directions.da)+history);
     m_directionReadbacks[1]->setText(directionName(state.directions.measurement)+history);
@@ -2665,6 +2752,11 @@ void MainWindow::refreshDirections(){
     m_directionPairStatus->setText(!state.haveDirections?QString():blocked?
         QStringLiteral("方向未配对，本轴禁止重新使能。")+history:QStringLiteral("方向配对正常。")+history);
     setStyleIfChanged(m_directionPairStatus,blocked?QStringLiteral("color:#b0302a;font-weight:700"):QString());
+    m_directionProbeStatus->setText(m_directionProbeText[axis]);
+    m_directionProbeStatus->setVisible(!m_directionProbeText[axis].isEmpty());
+    const int ps=m_directionProbeState[axis];
+    setStyleIfChanged(m_directionProbeStatus,ps==2?QStringLiteral("color:#176b50;font-weight:700"):
+        (ps==3?QStringLiteral("color:#b0302a;font-weight:700"):QStringLiteral("color:#a54d28")));
     m_directionFeedback->setText(state.directionMessage.isEmpty()?
         QStringLiteral("所选轴停稳并退出闭环后可装订。DA 输出与测角输出可独立装订正向/反向并保存到 Flash，投入闭环前请确认物理负反馈方向一致。"):
         state.directionMessage);
