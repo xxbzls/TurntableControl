@@ -23,6 +23,9 @@ public:
     void stopRecording();
     bool recording() const { return m_file.isOpen(); }
     quint64 recordedLines() const { return m_lines; }
+    int filePart() const { return m_part; }
+    void setMaxFileBytes(qint64 bytes) { m_maxFileBytes=bytes>0?bytes:DefaultMaxFileBytes; }
+    static constexpr qint64 DefaultMaxFileBytes=200LL*1024*1024;
     const tt::Telemetry1kStats &stats() const { return m_parser.stats(); }
     static QByteArray headerLine();
     static QByteArray formatLine(const tt::Telemetry1kFrame &f,const QString &pcTime);
@@ -34,10 +37,16 @@ private:
     void readSerial();
     void refreshView();
     QString defaultPath() const;
+    QString partPath(int part) const;
+    bool openPart(int part,QString *error=nullptr);
 
     QSerialPort m_serial;
     tt::Telemetry1kParser m_parser;
     QFile m_file;
+    QString m_basePath;
+    int m_part=1;
+    qint64 m_maxFileBytes=DefaultMaxFileBytes;
+    qint64 m_partBytes=0;
     QByteArray m_pending;
     quint64 m_lines=0;
     tt::Telemetry1kFrame m_latest;

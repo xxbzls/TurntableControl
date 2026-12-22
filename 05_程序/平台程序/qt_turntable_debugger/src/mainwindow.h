@@ -144,6 +144,8 @@ private:
     QLabel *m_angleLimitFeedback,*m_angleLimitAlarm;
     std::array<QLabel *,2> m_limitReadbacks;
     QTabWidget *m_controlTabs;
+    QWidget *m_controlPage;
+    QTabWidget *m_motionTabs;
     QWidget *m_rollHoldControlPage;
     QScrollArea *m_tuningScroll;
     int m_angleLimitTabIndex=-1;
@@ -245,6 +247,10 @@ private:
         tt::RollHoldStatus status;
         double received=-1,startRequested=-1;
         int direction=0,attitude=tt::RollHoldRoll;
+        tt::StabPidStatus stabPid;
+        double stabPidReceived=-1;
+        bool stabPidDraftInit=false;
+        std::array<double,3> stabPidDraft{{0.25,15.0,0.0}};
     };
     std::array<DualRollHoldAxis,3> m_dualRollHold;
     std::array<double,3> m_rollHoldRateDps{{1.0,1.0,1.0}};
@@ -288,7 +294,10 @@ private:
     std::array<QDoubleSpinBox *,8> m_rollHoldInputs{};
     QDoubleSpinBox *m_rollHoldRate,*m_rollHoldKp;
     QPushButton *m_queryRollHold,*m_startRollHold,*m_stopRollHold,*m_applyRollHoldTuning;
-    QLabel *m_rollHoldStatus,*m_rollHoldHint,*m_rollHoldTuningStatus;
+    QLabel *m_rollHoldStatus,*m_rollHoldHint,*m_rollHoldTuningStatus,*m_rollHoldInnerPidStatus=nullptr;
+    std::array<QDoubleSpinBox *,3> m_stabVelPid{};
+    QPushButton *m_applyStabVelPid=nullptr;
+    int m_stabPidInputsAxis=-1;
     QPushButton *m_queryRollHoldFlash,*m_saveRollHoldFlash;
     QLabel *m_rollHoldFlashStatus;
     QWidget *m_digitalIoView;

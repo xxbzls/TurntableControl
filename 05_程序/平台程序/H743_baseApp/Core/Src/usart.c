@@ -328,7 +328,7 @@ void MX_USART6_UART_Init(void)
   /* USER CODE END USART6_Init 1 */
   huart6.Instance = USART6;
 #if TT_BINARY_PROTOCOL
-  huart6.Init.BaudRate = 460800; /* RS422-2 调试上位机口。 */
+  huart6.Init.BaudRate = 230400; /* RS422-2 调试上位机口（兼顾 100Hz 带宽与 CH340/EMI 抗干扰）。 */
 #else
   huart6.Init.BaudRate = 115200;
 #endif

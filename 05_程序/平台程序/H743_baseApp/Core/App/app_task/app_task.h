@@ -14,7 +14,7 @@
  * 应用代码一律使用RS422/RS232宏选择串口，避免混淆。
  *============================================================================*/
 #define UART_RS422_1   Uart1      /* RS422_1 -> 自身串口1（USART1，921600，1kHz EB 90 31 记录帧 + 1Hz AA AA DD） */
-#define UART_RS422_2   Uart6      /* RS422_2 -> 自身串口6（USART6，460800，调试上位机） */
+#define UART_RS422_2   Uart6      /* RS422_2 -> 自身串口6（USART6，230400，调试上位机） */
 #define UART_RS422_3   Uart4      /* RS422_3 -> 自身串口4（UART4，460800，惯导 RX 1kHz / TX 100Hz AA AA DD） */
 #define UART_RS232_1   Uart3      /* RS232_1 -> 自身串口3（USART3） */
 #define UART_RS232_2   Uart5      /* RS232_2 -> 自身串口5（UART5） */

@@ -91,7 +91,9 @@ static int valid_roll_hold_tuning(const PIDStore_RollHoldTuning *tuning){
            tuning->brake_tenths<=2u*tuning->brake_slew_tenths&&
            (tuning->preview_ms<=TT_ROLL_HOLD_PREVIEW_MAX_MS||tuning->preview_ms==PID_STORE_PREVIEW_DEFAULT)&&
            (tuning->engage_speed_tenths<=TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS||
-            tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT);
+            tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT)&&
+           isfinite(tuning->stab_vel_kp)&&tuning->stab_vel_kp>=0.0f&&tuning->stab_vel_kp<=10000.0f&&
+           isfinite(tuning->stab_vel_ki)&&tuning->stab_vel_ki>=0.0f&&tuning->stab_vel_ki<=10000.0f;
 }
 static void encode_axis_words(uint32_t *words,const PIDStore_AxisSettings *settings,int have_coordinates){
     if(!settings->directions.da)return;
@@ -259,6 +261,10 @@ static int encode_payload(uint8_t section,const float pid[6],
         payload[3]=(uint32_t)tuning->preview_ms|
             (tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT?0u:
              ((uint32_t)(tuning->engage_speed_tenths+1u)<<16));
+        const float skp=tuning->stab_vel_kp==0.0f?0.0f:tuning->stab_vel_kp;
+        const float ski=tuning->stab_vel_ki==0.0f?0.0f:tuning->stab_vel_ki;
+        memcpy(&payload[4],&skp,sizeof(skp));
+        memcpy(&payload[5],&ski,sizeof(ski));
         return 1;
     }
     default:
@@ -325,12 +331,16 @@ static int load_section(PIDStore_Config *config,unsigned index,uint8_t section,c
         break;
     case PID_STORE_SECTION_ROLL_HOLD: {
         const uint16_t engage_encoded=(uint16_t)(payload[3]>>16);
+        float skp=0.0f,ski=0.0f;
+        memcpy(&skp,&payload[4],sizeof(skp));
+        memcpy(&ski,&payload[5],sizeof(ski));
         settings.roll_hold_tuning=(PIDStore_RollHoldTuning){
             .rate_limit_tenths=(uint16_t)payload[0],.kp_tenths=(uint16_t)(payload[0]>>16),
             .near_boost_tenths=(uint16_t)payload[1],.accel_tenths=(uint16_t)(payload[1]>>16),
             .brake_tenths=(uint16_t)payload[2],.brake_slew_tenths=(uint16_t)(payload[2]>>16),
             .preview_ms=(uint8_t)payload[3],
-            .engage_speed_tenths=engage_encoded==0u?PID_STORE_ENGAGE_SPEED_DEFAULT:(uint16_t)(engage_encoded-1u)
+            .engage_speed_tenths=engage_encoded==0u?PID_STORE_ENGAGE_SPEED_DEFAULT:(uint16_t)(engage_encoded-1u),
+            .stab_vel_kp=skp,.stab_vel_ki=ski
         };
         break;
     }

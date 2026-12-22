@@ -289,6 +289,14 @@ typedef struct {
     uint8_t counter,nav_status,ins_sequence,flags;
 } TT_Telemetry1k;
 void TT_EncodeTelemetry1k(uint8_t out[TT_TELEMETRY_1K_SIZE],const TT_Telemetry1k *t);
+/* E5 v1（24字节）：稳台陀螺内环独立速度 PID 回读（A5 A5 E5 01 18 00 axis custom kp ki kd rev sum）。 */
+#define TT_STAB_PID_STATUS_SIZE 24u
+typedef struct {
+    uint8_t axis,custom; /* axis: 0=CH0, 2=CH2; custom: 1=独立稳台PID, 0=沿用运动控制PID。 */
+    float kp,ki,kd;
+    uint32_t revision;
+} TT_StabPidStatus;
+void TT_EncodeStabPidStatus(uint8_t out[TT_STAB_PID_STATUS_SIZE],const TT_StabPidStatus *s);
 #define TT_DIGITAL_QUERY_SIZE 12u
 #define TT_DIGITAL_STATUS_SIZE 16u
 /* E2 requests a diagnostic snapshot. E3 returns FPGA channel masks in bits 0–5. */

@@ -116,7 +116,14 @@ void HAL_GPIO_WritePin(void *port,uint16_t pin,GPIO_PinState state){
 }
 const FPGA_IO_Enc_t *FPGA_IO_ENC_Data(uint8_t channel){return channel==2u?&encoder:&auxiliaryEncoders[channel];}
 uint32_t FPGA_IO_ENC_Position(uint8_t channel){return FPGA_IO_ENC_Data(channel)->position;}
-uint8_t FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t){return 0u;}
+uint8_t FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t axis){
+    if((axis!=0u&&axis!=2u)||!fpgaReady)return 0u;
+    auto &sample=axisEncoder(axis);
+    if(!FPGA_IO_ENC_FeedbackValid(&sample))return 0u;
+    sample.mechanical_zero=(sample.position+sample.mechanical_zero)&FPGA_IO_ENC_CONTROL_POSITION_MASK;
+    sample.position=0u;
+    return 1u;
+}
 uint8_t FPGA_IO_ENC_RestoreMechanicalZero(uint8_t axis,uint32_t offset){
     if((axis!=0u&&axis!=2u)||offset>FPGA_IO_ENC_CONTROL_POSITION_MASK||!fpgaReady)return 0u;
     auto &sample=axisEncoder(axis);
@@ -1444,6 +1451,87 @@ private slots:
         QCOMPARE(axisStatus(0).enabled,uint8_t(0));
 #else
         QSKIP("Encoder working-range start guard requires stabilization gyro tuning build.");
+#endif
+    }
+
+    void stabilizationInnerPidIsIndependentFromMotionPid(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        const float zeroGyro[3]={0.f,0.f,0.f};
+        uint8_t seq=0u;
+        const auto step=[&](float gyroY){
+            const float g[3]={0.f,gyroY,0.f};
+            Binary_UpdateInsFrame(0.f,0.f,g,4,++seq,appTick+1u);
+            axesFunctionCycle();
+        };
+        setAxisAngle(0,0.0);setAxisAngle(2,0.0);
+        QCOMPARE(VelCtrl_SetPidAxis(2u,0.25f,8.0f,0.0f),0);
+        for(int i=0;i<110;++i)step(0.f);
+        receiveControl(tt::buildRollHold(1,2,2,tt::RollHoldPitch,150,100));
+        for(int i=0;i<20;++i)step(0.f);
+        QVERIFY(axisStatus(2u).enabled);
+        // 在线设置 CH2 独立稳台速度环 PID（P=1.0, I=30.0），不得影响运动控制速度环 PID（仍为 P=0.25, I=8.0）。
+        QString err;
+        uartTx.clear();
+        receiveControl(tt::buildStabilizationVelocityPid(3,1.0,30.0,0.0,&err));
+        QVERIFY(err.isEmpty());
+        for(int i=0;i<15;++i)step(1.0f);
+        VelCtrl_Config_t cfg{};
+        VelCtrl_GetConfigAxis(2u,&cfg);
+        QCOMPARE(cfg.kp,0.25f);QCOMPARE(cfg.ki,8.0f);
+        VelCtrl_Diagnostics_t diag{};
+        VelCtrl_GetDiagnosticsAxis(2u,&diag);
+        QVERIFY(std::abs(diag.p_term-1.0f*(diag.command_used+1.0f))<0.05f);
+        // E5 帧必须回读出独立稳台 PID。
+        tt::Parser p;bool gotE5=false;
+        for(const auto &pkt:p.feed(uartTx))
+            if(pkt.kind==tt::Packet::StabPid&&pkt.stabPid.axis==2&&pkt.stabPid.custom&&
+               std::abs(pkt.stabPid.kp-1.0)<1e-4&&std::abs(pkt.stabPid.ki-30.0)<1e-4)
+                gotE5=true;
+        QVERIFY(gotE5);
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,2));
+        for(int i=0;i<5;++i)step(0.f);
+#else
+        QSKIP("Independent stabilization PID test requires stabilization gyro build.");
+#endif
+    }
+
+    void mechanicalZeroAllowedBumplesslyWhileStabilizing(){
+#if TT_ROLL_HOLD_FAST_SETTLE && TT_ROLL_HOLD_NEAR_LEVEL_BOOST && VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
+        const float zeroGyro[3]={0.f,0.f,0.f};
+        uint8_t seq=0u;
+        const auto step=[&](){
+            Binary_UpdateInsFrame(0.f,0.f,zeroGyro,4,++seq,appTick+1u);
+            axesFunctionCycle();
+        };
+        setAxisAngle(0,12.5);setAxisAngle(2,352.0);
+        for(int i=0;i<110;++i)step();
+        receiveControl(tt::buildRollHold(1,2,0,tt::RollHoldRoll,150,100));
+        for(int i=0;i<25;++i)step();
+        QVERIFY(axisStatus(0).enabled);
+        const float outBefore=axisStatus(0).out_v;
+
+        // 投入稳定状态下执行 C7 置零：必须返回 TT_ZERO_OK，保持使能、编码器归 0、测速与 DA 无跳变。
+        uartTx.clear();
+        receiveControl(tt::buildMechanicalZero(1,77));
+        for(int i=0;i<15;++i)step();
+        QVERIFY(axisStatus(0).enabled);
+        QCOMPARE(FPGA_IO_ENC_Position(0),uint32_t(0));
+        QVERIFY(std::abs(axisStatus(0).vel_dps)<0.05f);
+        QVERIFY(std::abs(axisStatus(0).out_v-outBefore)<0.05f);
+        tt::Parser p;
+        bool gotOk=false;
+        for(const auto &pkt:p.feed(uartTx))
+            if(pkt.kind==tt::Packet::MechanicalZero&&pkt.mechanicalZero.axis==1&&
+               pkt.mechanicalZero.requestId==77&&pkt.mechanicalZero.result==tt::MechanicalZeroResult::Success)
+                gotOk=true;
+        QVERIFY(gotOk);
+
+        // 退出稳定干净停机。
+        receiveControl(tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
+        for(int i=0;i<5;++i)step();
+        QCOMPARE(axisStatus(0).enabled,uint8_t(0));
+#else
+        QSKIP("Stabilization mechanical zero test requires stabilization gyro build.");
 #endif
     }
 

@@ -308,6 +308,16 @@ int PosCtrl_SetDecAxis(uint8_t a,float v){if(v<.001f||v>100000)return -1;positio
 int PosCtrl_SetJerkAxis(uint8_t a,float v){if(v<.001f||v>10000000)return -1;positionFor(a).jerk=v;return 0;}
 int PosCtrl_SetPidPAxis(uint8_t a,float p,float i,float d){positionPid[a][0]=p;positionPid[a][1]=i;positionPid[a][2]=d;return 0;}
 int VelCtrl_SetPidAxis(uint8_t a,float p,float i,float d){velocityPid[a][0]=p;velocityPid[a][1]=i;velocityPid[a][2]=d;return 0;}
+static float stabVelocityPid[3][3]={};
+static uint8_t stabVelocityPidCustom[3]={};
+int VelCtrl_SetStabilizationPidAxis(uint8_t a,float p,float i,float d){stabVelocityPid[a][0]=p;stabVelocityPid[a][1]=i;stabVelocityPid[a][2]=d;stabVelocityPidCustom[a]=1;return 0;}
+void VelCtrl_GetStabilizationPidAxis(uint8_t a,float *p,float *i,float *d,uint8_t *c){
+    const uint8_t custom=stabVelocityPidCustom[a];
+    if(p)*p=custom?stabVelocityPid[a][0]:velocityPid[a][0];
+    if(i)*i=custom?stabVelocityPid[a][1]:velocityPid[a][1];
+    if(d)*d=custom?stabVelocityPid[a][2]:velocityPid[a][2];
+    if(c)*c=custom;
+}
 void VelCtrl_GetStatus(VelCtrl_Status_t *s){VelCtrl_GetStatusAxis(2,s);}
 void PosCtrl_GetStatus(PosCtrl_Status_t *s){PosCtrl_GetStatusAxis(2,s);}
 int VelCtrl_SetTarget(float v){return VelCtrl_SetTargetAxis(2,v);}

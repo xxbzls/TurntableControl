@@ -407,6 +407,18 @@ void TT_EncodeTelemetry1k(uint8_t out[TT_TELEMETRY_1K_SIZE],const TT_Telemetry1k
     out[48]=sum(out,2u,48u);
 }
 
+void TT_EncodeStabPidStatus(uint8_t out[TT_STAB_PID_STATUS_SIZE],const TT_StabPidStatus *s)
+{
+    memset(out,0,TT_STAB_PID_STATUS_SIZE);
+    out[0]=out[1]=0xa5u;out[2]=0xe5u;out[3]=1u;
+    put_le16(out+4,TT_STAB_PID_STATUS_SIZE);
+    out[6]=s->axis;out[7]=s->custom;
+    put_float(out+8,s->kp);put_float(out+12,s->ki);put_float(out+16,s->kd);
+    put_le16(out+20,(uint16_t)s->revision);
+    out[22]=0u;
+    out[23]=sum(out,2u,23u);
+}
+
 void TT_EncodeDigitalStatus(uint8_t out[TT_DIGITAL_STATUS_SIZE],const TT_DigitalStatus *status)
 {
     out[0]=out[1]=0xa5;out[2]=0xe3;out[3]=1;

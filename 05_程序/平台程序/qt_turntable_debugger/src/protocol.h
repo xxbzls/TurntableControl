@@ -183,6 +183,12 @@ struct DigitalIoStatus {
     bool valid=false;
     quint32 tick=0;
 };
+struct StabPidStatus {
+    quint8 axis=0; // 0=CH0, 2=CH2
+    bool custom=false; // true=已独立设置稳台速度环 PID，false=沿用运动控制速度环 PID
+    double kp=0,ki=0,kd=0;
+    quint16 revision=0;
+};
 struct CaptureSample {
     quint32 tick=0,rawPosition=0;
     quint16 sequence=0,flags=0;
@@ -198,7 +204,7 @@ struct CaptureChunk {
     QVector<CaptureSample> samples;
 };
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot, RollHold, DigitalStatus, InsAttitude } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot, RollHold, DigitalStatus, InsAttitude, StabPid } kind = Text;
     ActualParameters actual;
     PidStorageStatus storage;
     CaptureChunk capture;
@@ -213,6 +219,7 @@ struct Packet {
     RollHoldStatus rollHold;
     InsAttitudeStatus insAttitude;
     DigitalIoStatus digitalStatus;
+    StabPidStatus stabPid;
     QByteArray raw;
     QString text;
     quint8 parameterId = 0;
@@ -246,6 +253,7 @@ QByteArray legacyPid(bool positionLoop, double p, double i, double d, QString *e
 QByteArray buildPid(int axis,bool positionLoop,double p,double i,double d,QString *error);
 QByteArray buildFinePid(int axis,bool positionLoop,double p,double i,double d,QString *error);
 QByteArray buildDirectPositionPid(double p,double i,double d,QString *error);
+QByteArray buildStabilizationVelocityPid(int axis,double p,double i,double d,QString *error);
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error);
 QByteArray buildDebugSwitch(bool enabled,int rate);
 QByteArray buildParameterQuery(int axis);

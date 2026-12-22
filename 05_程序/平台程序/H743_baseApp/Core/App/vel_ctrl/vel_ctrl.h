@@ -193,6 +193,9 @@ int VelCtrl_SetAccelerationAxis(uint8_t axis, float dps2);
 void VelCtrl_ResetIntegratorAxis(uint8_t axis);
 void VelCtrl_SetILimitAxis(uint8_t axis, float lim_v);
 int VelCtrl_SetPidAxis(uint8_t axis, float kp, float ki, float kd);
+/* 稳台陀螺内环独立速度 PID（仅在稳台陀螺反馈生效时使用，与运动控制编码器 PID 隔离）。 */
+int VelCtrl_SetStabilizationPidAxis(uint8_t axis, float kp, float ki, float kd);
+void VelCtrl_GetStabilizationPidAxis(uint8_t axis, float *kp, float *ki, float *kd, uint8_t *custom);
 int VelCtrl_EnableAxis(uint8_t axis, uint8_t en);
 void VelCtrl_GetStatusAxis(uint8_t axis, VelCtrl_Status_t *st);
 

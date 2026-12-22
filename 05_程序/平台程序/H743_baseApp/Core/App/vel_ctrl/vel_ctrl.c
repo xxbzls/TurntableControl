@@ -28,6 +28,8 @@
  * No shared current-axis selector: main-loop calls cannot redirect an ISR. */
 typedef struct {
     float kp, ki, kd;
+    float stab_kp, stab_ki, stab_kd;
+    uint8_t stab_pid_custom;
     float target_set, target_ramp;
     float target_acceleration,jerk;
     double ramp_velocity,ramp_acceleration;
@@ -692,8 +694,15 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                 }
             }
 #endif
-            float p = s->kp * err;
-            float d = update_derivative ? s->kd * (err - s->err_last) * derivative_hz : 0.0f;
+            const float gyro_weight = inertial_feedback ? s->inertial_weight : 0.0f;
+            const float target_kp = s->stab_pid_custom ? s->stab_kp : s->kp;
+            const float target_ki = s->stab_pid_custom ? s->stab_ki : s->ki;
+            const float target_kd = s->stab_pid_custom ? s->stab_kd : s->kd;
+            const float kp_eff = s->kp + gyro_weight * (target_kp - s->kp);
+            const float ki_eff = s->ki + gyro_weight * (target_ki - s->ki);
+            const float kd_eff = s->kd + gyro_weight * (target_kd - s->kd);
+            float p = kp_eff * err;
+            float d = update_derivative ? kd_eff * (err - s->err_last) * derivative_hz : 0.0f;
 #if VEL_CTRL_CH0_D_FILTER_MS > 0u || VEL_CTRL_CH2_D_FILTER_MS > 0u
             const uint32_t d_filter_ms = axis == 0u ? VEL_CTRL_CH0_D_FILTER_MS : VEL_CTRL_CH2_D_FILTER_MS;
             if (d_filter_ms > 0u && vel_cascaded_axis(axis)) {
@@ -707,7 +716,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
                     }
                     s->derivative_ready = 1u;
                 }
-                d = s->kd * s->filtered_error_rate;
+                d = kd_eff * s->filtered_error_rate;
             }
 #endif
             const float i_command = (terminal_command &&
@@ -722,7 +731,7 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             if (axis == 0u) integral_velocity = vel_orient(s,s->vel_iir);
 #endif
             float i_new = s->integrator_hold ? s->i :
-                s->i + s->ki * (i_command - integral_velocity) * 0.001f;
+                s->i + ki_eff * (i_command - integral_velocity) * 0.001f;
             float sat;
             uint8_t reset_feedback=0u;
 #if VEL_CTRL_CH0_I_DISPLACEMENT_ACTIVE || VEL_CTRL_CH2_I_DISPLACEMENT_ACTIVE
@@ -1144,6 +1153,44 @@ void VelCtrl_SetILimit(float lim_v)
 int VelCtrl_SetPid(float kp, float ki, float kd)
 {
     return VelCtrl_SetPidAxis(2u, kp, ki, kd);
+}
+
+int VelCtrl_SetStabilizationPidAxis(uint8_t axis, float kp, float ki, float kd)
+{
+    VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0) return -1;
+    if (!isfinite(kp) || !isfinite(ki) || !isfinite(kd) || kp < 0.0f || ki < 0.0f || kd < 0.0f)
+        return -1;
+#if !defined(TT_HOST_TEST)
+    const uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+#endif
+    s->stab_kp = kp;
+    s->stab_ki = ki;
+    s->stab_kd = kd;
+    s->stab_pid_custom = 1u;
+#if !defined(TT_HOST_TEST)
+    __DMB();
+    __set_PRIMASK(mask);
+#endif
+    return 0;
+}
+
+void VelCtrl_GetStabilizationPidAxis(uint8_t axis, float *kp, float *ki, float *kd, uint8_t *custom)
+{
+    const VelCtrl_State_t * const s = vel_state(axis);
+    if (s == 0) {
+        if (kp) *kp = 0.0f;
+        if (ki) *ki = 0.0f;
+        if (kd) *kd = 0.0f;
+        if (custom) *custom = 0u;
+        return;
+    }
+    const uint8_t is_custom = s->stab_pid_custom;
+    if (kp) *kp = is_custom ? s->stab_kp : s->kp;
+    if (ki) *ki = is_custom ? s->stab_ki : s->ki;
+    if (kd) *kd = is_custom ? s->stab_kd : s->kd;
+    if (custom) *custom = is_custom;
 }
 
 int VelCtrl_Enable(uint8_t en)

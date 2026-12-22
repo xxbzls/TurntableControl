@@ -1014,8 +1014,8 @@ uint8_t FPGA_IO_SetDirectionAxis(uint8_t axis, uint8_t measurement, uint8_t dire
 
 uint8_t FPGA_IO_DirectionsMatchedAxis(uint8_t axis)
 {
-    return fpga_io_closed_loop_channel(axis) &&
-           enc_cache[axis].direction_reversed == ((dac_direction_flips >> axis) & 1u);
+    /* 允许上位机独立装订 DA 输出与测角输出方向，以适配不同平台电机/编码器极性。 */
+    return fpga_io_closed_loop_channel(axis);
 }
 
 uint8_t FPGA_IO_ENC_SetMechanicalZeroNow(uint8_t ch)

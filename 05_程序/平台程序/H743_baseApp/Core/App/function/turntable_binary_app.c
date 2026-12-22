@@ -143,8 +143,9 @@ static volatile uint8_t roll_stop_mask;
 static volatile uint8_t digital_status_pending;
 static uint32_t last_digital_status_tick;
 static uint8_t digital_status_frame[TT_DIGITAL_STATUS_SIZE];
-static uint8_t roll_status_mask,roll_report_protocol;
+static uint8_t roll_status_mask,roll_report_protocol,stab_pid_status_mask;
 static uint8_t roll_status_frame[TT_ROLL_HOLD_ENGAGE_STATUS_SIZE];
+static uint8_t stab_pid_status_frame[TT_STAB_PID_STATUS_SIZE];
 static uint8_t ins_attitude_frame[TT_INS_ATTITUDE_STATS_STATUS_SIZE];
 static uint32_t last_ins_attitude_tick;
 static uint8_t control_board_status_frame[TT_CONTROL_BOARD_STATUS_SIZE];
@@ -594,6 +595,8 @@ static void storage_request(const TT_Event *e){
     }else if(e->selector==PID_STORE_SECTION_ROLL_HOLD){
 #if ROLL_HOLD_TUNING_SUPPORTED
         const TT_RollHoldTuning tuning=roll_hold_tuning_readback((uint8_t)a);
+        float skp=0.0f,ski=0.0f,skd=0.0f;uint8_t scustom=0u;
+        VelCtrl_GetStabilizationPidAxis((uint8_t)a,&skp,&ski,&skd,&scustom);
         storage_settings.roll_hold_tuning=(PIDStore_RollHoldTuning){
             .rate_limit_tenths=roll_holds[a].rate_limit_tenths,
             .kp_tenths=roll_holds[a].kp_tenths,
@@ -611,6 +614,8 @@ static void storage_request(const TT_Event *e){
 #else
             .engage_speed_tenths=PID_STORE_ENGAGE_SPEED_DEFAULT,
 #endif
+            .stab_vel_kp=scustom?skp:0.0f,
+            .stab_vel_ki=scustom?ski:0.0f,
         };
 #else
         storage_status(3u);storage_reply_pending=1;return;
@@ -858,6 +863,8 @@ static void load_boot_axis_settings(uint8_t axis){
             .preview_ms=saved->preview_ms,
             .engage_speed_tenths=saved->engage_speed_tenths,
         };
+        if(saved->stab_vel_kp>0.0f||saved->stab_vel_ki>0.0f)
+            (void)VelCtrl_SetStabilizationPidAxis(axis,saved->stab_vel_kp,saved->stab_vel_ki,0.0f);
         *applied|=STORAGE_SECTION_BIT(PID_STORE_SECTION_ROLL_HOLD);
     }
 #endif
@@ -950,6 +957,7 @@ void Binary_Init(void){
     parameter_pending=5;last_parameter_tick=0;next_parameter_axis=0;
     if(TT_ROLL_HOLD_SELECTABLE)roll_holds[2].attitude=TT_ROLL_HOLD_PITCH;
     roll_stop_mask=roll_status_mask=0u;
+    stab_pid_status_mask=0u;
     roll_report_protocol=1u;
     last_ins_attitude_tick=0u;
     last_ins_status_tx_tick=0u;
@@ -1639,19 +1647,31 @@ static uint8_t apply_mechanical_zero(uint8_t wire_axis)
     VelCtrl_Config_t config;
     VelCtrl_GetStatusAxis(axis,&status);
     VelCtrl_GetConfigAxis(axis,&config);
-    if(status.enabled||config.enable_pending)return TT_ZERO_NOT_STOPPED;
+    const RollHold *const hold=&roll_holds[axis];
+    const int stabilizing=roll_hold_owns_axis(axis)&&
+        hold->state==TT_ROLL_HOLD_ACTIVE&&!hold->arming
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+        &&!hold->cage_active
+#endif
+        ;
+    if(!stabilizing&&(status.enabled||config.enable_pending))return TT_ZERO_NOT_STOPPED;
     if(!FPGA_IO_Ready()||FPGA_IO_Fault()||!VelCtrl_FeedbackFreshAxis(axis))
         return TT_ZERO_INVALID_FEEDBACK;
-    if(!(fabsf(status.vel_dps)<=STOP_SPEED_DPS&&fabsf(status.out_v)<=.0001f))
+    if(!stabilizing&&!(fabsf(status.vel_dps)<=STOP_SPEED_DPS&&fabsf(status.out_v)<=.0001f))
         return TT_ZERO_NOT_STOPPED;
+    if(stabilizing&&(status.watchdog||!status.enabled))return TT_ZERO_NOT_STOPPED;
 
     const uint32_t old_position=FPGA_IO_ENC_Position(axis);
     if(!FPGA_IO_ENC_SetMechanicalZeroNow(axis))return TT_ZERO_INVALID_FEEDBACK;
     angle_limit[axis].coordinate_error=0u;
 
     invalidate_overshoot(axis);
-    VelCtrl_RebaseFeedbackAxis(axis);
-    PosCtrl_RebaseFeedbackAxis(axis);
+    /* 稳台运行中 VelCtrl/Protection 使用与机械零位无关的 BasePosition，
+     * 不重置速度环状态即可实现无扰置零。 */
+    if(!stabilizing){
+        VelCtrl_RebaseFeedbackAxis(axis);
+        PosCtrl_RebaseFeedbackAxis(axis);
+    }
     /* The speed ring contains displacements. Shift only its position origin
      * so the first delta after rebasing measures physical motion as usual. */
     previous_pos[axis]=(previous_pos[axis]-old_position)&((1u<<bits[axis])-1u);
@@ -2073,6 +2093,7 @@ static void roll_hold_request(const TT_Event *event)
         else if(preview_protocol&&!ROLL_HOLD_PREVIEW_SUPPORTED)roll_report_protocol=5u;
         else if(engage_protocol&&!ROLL_HOLD_ENGAGE_SUPPORTED)roll_report_protocol=6u;
         roll_status_mask|=roll_axis_mask();
+        stab_pid_status_mask|=roll_axis_mask();
         if(!ROLL_HOLD_SUPPORTED)roll_holds[TT_ROLL_HOLD_AXIS].reason=TT_ROLL_HOLD_UNSUPPORTED;
         return;
     }
@@ -2677,7 +2698,8 @@ void Binary_BeforeControlAxes(void){
         axis_state[0].last_error=axis_state[2].last_error=0;return;}
     if(e.kind==0xd1||e.kind==0xc6||e.kind==0xd3){
         int rc=-1;if(e.axis!=1&&e.axis!=3){reject_all(1u);return;}a=e.axis-1u;
-        if(roll_hold_owns_axis(a)){reject_axis(a,ROLL_HOLD_OWNS_AXIS);return;}
+        const int is_stab_pid=(e.kind==0xd3&&e.selector==4u);
+        if(roll_hold_owns_axis(a)&&!is_stab_pid){reject_axis(a,ROLL_HOLD_OWNS_AXIS);return;}
         if((capture.state==1||capture.state==2)&&capture.axis==a){reject_axis(a,12u);parameter_pending|=(uint8_t)(1u<<a);return;}
         if(e.kind==0xd1&&(e.selector==6||e.selector==7)){VelCtrl_Status_t v;VelCtrl_GetStatusAxis((uint8_t)a,&v);if(v.enabled){reject_axis(a,11u);return;}}
         if(e.kind==0xd1){
@@ -2687,6 +2709,10 @@ void Binary_BeforeControlAxes(void){
             if(PosCtrl_DirectAxis((uint8_t)a)&&e.selector==1u){reject_axis(a,16u);return;}
             if(e.selector==1)rc=PosCtrl_SetPidPAxis((uint8_t)a,e.pid[0],e.pid[1],e.pid[2]);
             else if(e.selector==2)rc=VelCtrl_SetPidAxis((uint8_t)a,e.pid[0],e.pid[1],e.pid[2]);
+            else if(is_stab_pid){
+                rc=VelCtrl_SetStabilizationPidAxis((uint8_t)a,e.pid[0],e.pid[1],e.pid[2]);
+                if(!rc)stab_pid_status_mask|=(uint8_t)(1u<<a);
+            }
             else if(e.kind==0xd3&&e.selector==3&&PosCtrl_DirectAxis((uint8_t)a)) {
                 VelCtrl_Status_t v;VelCtrl_Config_t c;
                 VelCtrl_GetStatusAxis((uint8_t)a,&v);VelCtrl_GetConfigAxis((uint8_t)a,&c);
@@ -3022,6 +3048,16 @@ static void after_control(int legacy_debug){
     }
     if(!legacy_debug){
         send_overshoot_report(now);
+        if(stab_pid_status_mask&&!Uart_tx_busy(UART_DEBUG_PORT)){
+            const unsigned axis=(stab_pid_status_mask&1u)?0u:2u;
+            TT_StabPidStatus s={.axis=(uint8_t)axis,.revision=axis_state[axis].revision};
+            VelCtrl_GetStabilizationPidAxis((uint8_t)axis,&s.kp,&s.ki,&s.kd,&s.custom);
+            TT_EncodeStabPidStatus(stab_pid_status_frame,&s);
+            if(Uart_try_send(UART_DEBUG_PORT,stab_pid_status_frame,TT_STAB_PID_STATUS_SIZE)){
+                stab_pid_status_mask&=(uint8_t)~(1u<<axis);
+                return;
+            }
+        }
         if(roll_report_protocol>=4u&&now-last_ins_attitude_tick>=INS_ATTITUDE_PERIOD_MS&&
            !Uart_tx_busy(UART_DEBUG_PORT)){
             const float roll=roll_input.angle[TT_ROLL_HOLD_ROLL];

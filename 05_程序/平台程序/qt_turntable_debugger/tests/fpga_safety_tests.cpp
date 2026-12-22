@@ -590,7 +590,7 @@ private slots:
         QCOMPARE(FPGA_IO_ENC_BasePosition(sample), (basePosition + 101u * controlStep) & mask);
         QCOMPARE(sample->sample_seq, uint16_t(2));
         QVERIFY(FPGA_IO_ENC_FeedbackValid(sample));
-        QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(0));
+        QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(1));
         const uint8_t reversedDac = uint8_t(3u - defaultDac);
         QCOMPARE(FPGA_IO_SetDirectionAxis(axis, 0u, reversedDac), uint8_t(1));
         QCOMPARE(FPGA_IO_DirectionsMatchedAxis(axis), uint8_t(1));

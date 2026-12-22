@@ -74,9 +74,12 @@ static uint8_t m_txData[Uart_Number][USART_MAX_SEND_LEN];
 uint8_t Uart_tx_busy(UartType uartType)
 {
     if (uartType >= Uart_Number) return 1;
-    /* 直接查DMA流使能位：HAL_DMA_Start(非IT版)无TC中断，传输完成后
-       hdma->State停留在BUSY不会回写，不能作为忙判定依据 */
-    return (((DMA_Stream_TypeDef *)m_txDma[uartType]->Instance)->CR & DMA_SxCR_EN) ? 1u : 0u;
+    /* 同时检查 DMA 流使能位与 USART TC（传输完成）位：
+       确保上一帧最后 1 字节停止位完全移出后再启动下一帧 DMA，
+       避免连续无间隙发送导致 USB 转 422 接收端帧滑移。 */
+    if (((DMA_Stream_TypeDef *)m_txDma[uartType]->Instance)->CR & DMA_SxCR_EN) return 1u;
+    if ((m_uart[uartType]->ISR & USART_ISR_TC) == 0u) return 1u;
+    return 0u;
 }
 
 //================================================================

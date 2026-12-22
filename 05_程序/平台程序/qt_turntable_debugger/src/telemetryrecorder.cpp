@@ -36,7 +36,7 @@ TelemetryRecorder::TelemetryRecorder(QWidget *parent):QWidget(parent){
     linkRow->addWidget(new QLabel(QStringLiteral("波特率")));linkRow->addWidget(m_baud);linkRow->addWidget(m_connect);
     layout->addWidget(link);
 
-    auto *store=new QGroupBox(QStringLiteral("txt 存储（每个数据字段一列，制表符分隔，首行为列名）"));
+    auto *store=new QGroupBox(QStringLiteral("txt 存储（每字段一列，制表符分隔，首行为列名，满 200 MB 自动分卷）"));
     auto *storeRow=new QHBoxLayout(store);
     m_path=new QLineEdit;m_path->setObjectName("recorderPath");
     m_path->setPlaceholderText(QStringLiteral("留空则自动保存到程序目录 records\\RS422-1_日期_时间.txt"));
@@ -149,23 +149,46 @@ QByteArray TelemetryRecorder::formatLine(const tt::Telemetry1kFrame &f,const QSt
     return QByteArray(buf,n>0?qMin(n,int(sizeof(buf))-1):0);
 }
 
-bool TelemetryRecorder::startRecording(const QString &path,QString *error){
-    stopRecording();
+QString TelemetryRecorder::partPath(int part) const{
+    if(part<=1)return m_basePath;
+    const QFileInfo info(m_basePath);
+    const QString suffix=info.suffix().isEmpty()?QStringLiteral("txt"):info.suffix();
+    return QDir(info.absolutePath()).filePath(QStringLiteral("%1_%2.%3")
+        .arg(info.completeBaseName()).arg(part,3,10,QChar('0')).arg(suffix));
+}
+
+bool TelemetryRecorder::openPart(int part,QString *error){
+    if(m_file.isOpen()){
+        if(!m_pending.isEmpty()){m_file.write(m_pending);m_pending.clear();}
+        m_file.flush();m_file.close();
+    }
+    const QString path=partPath(part);
     QDir().mkpath(QFileInfo(path).absolutePath());
     m_file.setFileName(path);
     if(!m_file.open(QIODevice::WriteOnly|QIODevice::Truncate)){
         if(error)*error=QStringLiteral("无法创建记录文件 %1：%2").arg(path,m_file.errorString());
         return false;
     }
-    m_file.write("\xEF\xBB\xBF"); // UTF-8 BOM，Excel 打开中文列名不乱码。
-    m_file.write(headerLine());
-    m_lines=0;m_pending.clear();
+    const QByteArray bom("\xEF\xBB\xBF",3);
+    const QByteArray hdr=headerLine();
+    m_file.write(bom); // UTF-8 BOM，Excel 打开中文列名不乱码。
+    m_file.write(hdr);
+    m_part=part;
+    m_partBytes=bom.size()+hdr.size();
+    m_pending.clear();
     return true;
+}
+
+bool TelemetryRecorder::startRecording(const QString &path,QString *error){
+    stopRecording();
+    m_basePath=path;
+    m_lines=0;
+    return openPart(1,error);
 }
 
 void TelemetryRecorder::stopRecording(){
     if(!m_file.isOpen())return;
-    if(!m_pending.isEmpty()){m_file.write(m_pending);m_pending.clear();}
+    if(!m_pending.isEmpty()){m_file.write(m_pending);m_partBytes+=m_pending.size();m_pending.clear();}
     m_file.flush();m_file.close();
 }
 
@@ -178,22 +201,40 @@ void TelemetryRecorder::processBytes(const QByteArray &bytes){
     m_latest=frames.last();m_haveLatest=true;
     if(!m_file.isOpen())return;
     const QString pcTime=QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz"));
-    for(const auto &f:frames)m_pending+=formatLine(f,pcTime);
-    m_lines+=quint64(frames.size());
-    if(m_pending.size()>=64*1024){m_file.write(m_pending);m_pending.clear();}
+    for(const auto &f:frames){
+        const QByteArray line=formatLine(f,pcTime);
+        if(m_partBytes+m_pending.size()+line.size()>m_maxFileBytes&&m_partBytes+m_pending.size()>headerLine().size()+3){
+            QString err;
+            if(!openPart(m_part+1,&err)){
+                m_state->setText(err);
+                return;
+            }
+        }
+        m_pending+=line;
+        ++m_lines;
+        if(m_pending.size()>=64*1024){
+            m_file.write(m_pending);
+            m_partBytes+=m_pending.size();
+            m_pending.clear();
+        }
+    }
 }
 
 void TelemetryRecorder::refreshView(){
     const qint64 ms=m_rateClock.elapsed();
     if(ms>=1000){m_rateHz=m_rateFrames*1000.0/ms;m_rateFrames=0;m_rateClock.restart();}
-    if(m_file.isOpen()&&!m_pending.isEmpty()){m_file.write(m_pending);m_pending.clear();m_file.flush();}
+    if(m_file.isOpen()&&!m_pending.isEmpty()){
+        m_file.write(m_pending);m_partBytes+=m_pending.size();m_pending.clear();m_file.flush();
+    }
     m_record->setText(recording()?QStringLiteral("停止记录"):QStringLiteral("开始记录"));
     m_path->setEnabled(!recording());m_browse->setEnabled(!recording());
     m_port->setEnabled(!m_serial.isOpen());m_baud->setEnabled(!m_serial.isOpen());
     const auto &s=m_parser.stats();
     QString recordText=recording()?
-        QStringLiteral("● 记录中：%1 · %2 行 · %3 MB").arg(QDir::toNativeSeparators(m_file.fileName()))
-            .arg(m_lines).arg(QString::number(m_file.size()/1048576.0,'f',2)):
+        QStringLiteral("● 记录中（第 %1 卷）：%2 · 累计 %3 行 · 本卷 %4 / %5 MB")
+            .arg(m_part).arg(QDir::toNativeSeparators(m_file.fileName()))
+            .arg(m_lines).arg(QString::number(m_partBytes/1048576.0,'f',2))
+            .arg(QString::number(m_maxFileBytes/1048576.0,'f',0)):
         QStringLiteral("未记录");
     m_stats->setText(QStringLiteral("帧率 %1 Hz · 有效帧 %2 · 丢帧 %3（计数跳变 %4 次） · 校验错 %5 · 丢弃字节 %6 · AA AA DD %7 帧\n%8")
         .arg(QString::number(m_rateHz,'f',1)).arg(s.frames).arg(s.lostFrames).arg(s.counterGaps)

@@ -115,7 +115,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             if(header>pos) drop(header-pos);
             if(avail()<3) break;
             const quint8 type=byteAt(2);
-            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3||type==0xe4;
+            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3||type==0xe4||type==0xe5;
             int size=type==0xba?75:((type==0 || type==1)?44:0);
             if(type==0xd0){
                 if(avail()<6)break;
@@ -172,6 +172,11 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==digitalStatusSize)
                     size=digitalStatusSize;
             }
+            if(type==0xe5){
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==24)
+                    size=24;
+            }
             if(type==0xd4||type==0xd5||type==0xd6){
                 if(avail()<6)break;
                 const int n=qFromLittleEndian<quint16>(ptrAt(4));
@@ -196,6 +201,21 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 status.valid=data[9]!=0;
                 status.tick=qFromLittleEndian<quint32>(data+10);
                 p.kind=Packet::DigitalStatus;++m_stats.parameterFrames;
+            }else if(type==0xe5){
+                const auto *data=reinterpret_cast<const uchar *>(raw.constData());
+                const auto readFloat=[data](int offset){
+                    const quint32 bits=qFromLittleEndian<quint32>(data+offset);
+                    float value;std::memcpy(&value,&bits,sizeof(value));return double(value);
+                };
+                const double kp=readFloat(8),ki=readFloat(12),kd=readFloat(16);
+                if((data[6]!=0&&data[6]!=2)||data[7]>1||data[22]!=0||
+                   !std::isfinite(kp)||!std::isfinite(ki)||!std::isfinite(kd)){
+                    drop(1);continue;
+                }
+                p.stabPid.axis=data[6];p.stabPid.custom=data[7]!=0;
+                p.stabPid.kp=kp;p.stabPid.ki=ki;p.stabPid.kd=kd;
+                p.stabPid.revision=qFromLittleEndian<quint16>(data+20);
+                p.kind=Packet::StabPid;++m_stats.parameterFrames;
             }else if(type==0xe4){
                 const auto *data=reinterpret_cast<const uchar *>(raw.constData());
                 auto &status=p.insAttitude;
@@ -748,6 +768,10 @@ QByteArray buildDirectPositionPid(double p,double i,double d,QString *error){
     if(p<=0){if(error)*error=QStringLiteral("位置直驱P必须大于0，单位V/°");return {};}
     QByteArray b=buildFinePid(1,true,p,i,d,error);
     if(!b.isEmpty()){b[7]=3;b[23]=char(sum(b,2,23));}return b;
+}
+QByteArray buildStabilizationVelocityPid(int axis,double p,double i,double d,QString *error){
+    QByteArray b=buildFinePid(axis,false,p,i,d,error);
+    if(!b.isEmpty()){b[7]=4;b[23]=char(sum(b,2,23));}return b;
 }
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error){
     if(error)error->clear();double high=parameter==1?2000:((parameter==4||parameter==6)?10000000:100000);

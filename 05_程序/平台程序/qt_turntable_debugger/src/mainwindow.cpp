@@ -223,7 +223,7 @@ void MainWindow::buildUi() {
     root->setStyleSheet("QGroupBox{border:1px solid #d5dfeb;border-radius:5px;margin-top:11px;padding-top:8px;} QGroupBox::title{subcontrol-origin:margin;left:8px;color:#244b6c;} QTabBar::tab{padding:7px 9px;} QDoubleSpinBox,QComboBox{min-height:24px;} QPushButton{padding:4px 7px;}");
     auto *top=new QHBoxLayout;outer->addLayout(top);
     auto *title=new QLabel(QStringLiteral("稳定平台调试台"));title->setStyleSheet("font-size:22px;font-weight:600;color:#173b61");top->addWidget(title);
-    top->addSpacing(15);m_profileBox=new QComboBox;m_profileBox->addItems({QStringLiteral("文档协议 · A5 A5 / 460800"),QStringLiteral("当前 H743 · ASCII + JustFloat / 921600")});
+    top->addSpacing(15);m_profileBox=new QComboBox;m_profileBox->addItems({QStringLiteral("文档协议 · A5 A5 / 230400"),QStringLiteral("当前 H743 · ASCII + JustFloat / 921600")});
     m_profileBox->setObjectName("protocolProfile");top->addWidget(m_profileBox);m_port=new QComboBox;m_port->setMinimumWidth(145);top->addWidget(m_port);
     auto *refresh=button(QStringLiteral("刷新"),top);m_baud=new QComboBox;m_baud->addItems({"115200","230400","460800","921600","1000000"});top->addWidget(m_baud);
     m_open=button(QStringLiteral("连接串口"),top);top->addStretch();
@@ -255,12 +255,12 @@ void MainWindow::buildUi() {
         auto *scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setWidget(content);
         m_controlTabs->addTab(scroll,name);return scroll;
     };
-    addScroll(buildControlTab(),QStringLiteral("运动控制"));
+    m_controlPage=buildControlTab();
+    m_controlTabs->addTab(m_controlPage,QStringLiteral("运动控制"));
     m_rollHoldControlPage=new QWidget;
     auto *rollHoldPageLayout=new QVBoxLayout(m_rollHoldControlPage);
     rollHoldPageLayout->addWidget(buildRollHoldPanel());
     m_controlTabs->addTab(m_rollHoldControlPage,QStringLiteral("稳台"));
-    m_tuningScroll=addScroll(buildTuningTab(),QStringLiteral("参数整定"));
     m_angleLimitTabIndex=m_controlTabs->count();
     addScroll(buildAngleLimitTab(),QStringLiteral("零位与防护"));
     addScroll(buildRateTestTab(),QStringLiteral("采样记录"));
@@ -296,7 +296,7 @@ void MainWindow::buildUi() {
     auto *views=new QTabWidget;views->setObjectName("dataViews");views->setCornerWidget(chartTools);rightLayout->addWidget(views,1);
     m_dashboard=new DebugDashboard;auto *dashboardScroll=new QScrollArea;dashboardScroll->setWidgetResizable(true);dashboardScroll->setWidget(m_dashboard);views->addTab(dashboardScroll,QStringLiteral("实时监控"));
     connect(m_dashboard,&DebugDashboard::requestParameters,this,[this]{if(profile()==tt::Profile::Document)send(tt::buildParameterQuery(m_selectedAxis+1),axisNames[m_selectedAxis]+QStringLiteral(" 实际参数查询"));else log(QStringLiteral("当前参数回读需要配套二进制固件。"));});
-    connect(m_dashboard,&DebugDashboard::requestTuning,this,[this]{m_controlTabs->setCurrentWidget(m_tuningScroll);});
+    connect(m_dashboard,&DebugDashboard::requestTuning,this,[this]{m_controlTabs->setCurrentWidget(m_controlPage);m_motionTabs->setCurrentWidget(m_tuningScroll);});
     auto *traces=new QWidget;auto *traceLayout=new QVBoxLayout(traces);traceLayout->setContentsMargins(0,0,0,0);traceLayout->setSpacing(3);
     for(int i=0;i<4;++i){m_plots[i]=new PlotWidget(PlotWidget::Field(i));m_plots[i]->setSamples(&m_samples);if(i<3)traceLayout->addWidget(m_plots[i],1);}
     auto *feedbackTraces=new QTabWidget;feedbackTraces->addTab(traces,QStringLiteral("位置 · 速度 · 目标残差"));feedbackTraces->addTab(m_plots[3],QStringLiteral("辅助输出"));feedbackLayout->addWidget(feedbackTraces,1);
@@ -339,7 +339,7 @@ void MainWindow::buildUi() {
         "6. 文档速度为1秒平均角速度，不是1ms速度；10ms回传无设备时间戳和帧序号。\n"
         "7. C6按0.01发送PID。C7/D8装订机械零位；C3、D9/DA用于角度限位；C4、DB/DC用于防护阈值；C8/C9、DD/DE用于方向装订和回读。C1运行期重配置及C2/C5/C10未实现。\n"
         "8. 75字节参数回读的子标识到字段映射不完整，只校验并显示原始十六进制。\n"
-        "9. 本次已修改H743支持二进制，RS422-2调试口默认460800（可手动切115200兼容旧固件）；旧ASCII选项用于改造前固件921600。\n"
+        "9. 本次已修改H743支持二进制，RS422-2调试口默认230400（可手动切460800/115200兼容旧固件）；旧ASCII选项用于改造前固件921600。\n"
         "10. 文档无通用ACK、事务号、查询指令和心跳定义。写入串口不代表设备已执行。\n\n"
         "数据说明\n"
         "首页横轴使用D0设备相对时间；普通三轴曲线和CSV接收时间来自主机单调时钟，USB分包会影响主机时间间隔。\n"
@@ -490,14 +490,20 @@ QWidget *MainWindow::buildControlTab() {
     w->setObjectName("standardControlPage");
     m_axis=new QComboBox(w);m_axis->setObjectName("controlAxis");m_axis->addItems(axisNames);m_axis->setCurrentIndex(0);m_axis->hide();
     if(auto *model=qobject_cast<QStandardItemModel *>(m_axis->model()))model->item(1)->setEnabled(false);
-    auto *motionTabs=new QTabWidget;motionTabs->setObjectName("motionTaskTabs");motionTabs->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Maximum);
-    auto *positionGroup=new QWidget;auto *positionForm=new QFormLayout(positionGroup);motionTabs->addTab(positionGroup,QStringLiteral("位置"));
+    m_motionTabs=new QTabWidget;m_motionTabs->setObjectName("motionTaskTabs");
+    auto *positionPage=new QWidget;auto *positionPageLayout=new QVBoxLayout(positionPage);positionPageLayout->setContentsMargins(0,0,0,0);
+    auto *positionGroup=new QWidget;auto *positionForm=new QFormLayout(positionGroup);positionPageLayout->addWidget(positionGroup);positionPageLayout->addStretch();
+    m_motionTabs->addTab(positionPage,QStringLiteral("位置"));
     m_pos=number(0,360,0);m_pos->setObjectName("targetPosition");positionForm->addRow(QStringLiteral("目标角度 °"),m_pos);
     m_vmax=number(.001,2000,10);positionForm->addRow(QStringLiteral("最大运行速度 °/s"),m_vmax);
     auto *sendPosition=button(QStringLiteral("发送位置指令"));sendPosition->setObjectName("sendPositionCommand");positionForm->addRow(sendPosition);
     connect(sendPosition,&QPushButton::clicked,this,[this]{m_dashboard->setTask(0);sendNumber("PSEL",m_pos);});
-    auto *velocityGroup=new QWidget;auto *velocityForm=new QFormLayout(velocityGroup);motionTabs->addTab(velocityGroup,QStringLiteral("速度"));
-    connect(motionTabs,&QTabWidget::currentChanged,this,[this](int task){if(m_dashboard)m_dashboard->setTask(task);});
+    auto *velocityPage=new QWidget;auto *velocityPageLayout=new QVBoxLayout(velocityPage);velocityPageLayout->setContentsMargins(0,0,0,0);
+    auto *velocityGroup=new QWidget;auto *velocityForm=new QFormLayout(velocityGroup);velocityPageLayout->addWidget(velocityGroup);velocityPageLayout->addStretch();
+    m_motionTabs->addTab(velocityPage,QStringLiteral("速度"));
+    m_tuningScroll=new QScrollArea;m_tuningScroll->setWidgetResizable(true);m_tuningScroll->setWidget(buildTuningTab());
+    m_motionTabs->addTab(m_tuningScroll,QStringLiteral("参数整定"));
+    connect(m_motionTabs,&QTabWidget::currentChanged,this,[this](int task){if(m_dashboard&&(task==0||task==1))m_dashboard->setTask(task);});
     m_vel=number(-2000,2000,10);velocityForm->addRow(QStringLiteral("目标速度 °/s"),m_vel);
     m_velAcc=number(.001,21474.83647,10);velocityForm->addRow(QStringLiteral("加速度 °/s²"),m_velAcc);
     auto *sendVelocity=button(QStringLiteral("发送速率指令"));sendVelocity->setObjectName("sendVelocityCommand");velocityForm->addRow(sendVelocity);
@@ -518,8 +524,8 @@ QWidget *MainWindow::buildControlTab() {
     auto *queries=new QHBoxLayout(m_legacyQueryPanel);queries->setContentsMargins(0,0,0,0);
     const QList<QPair<QString,QByteArray>> commands={{QStringLiteral("流开"),"$set,STREAM,1\n"},{QStringLiteral("流关"),"$set,STREAM,0\n"},{QStringLiteral("状态"),"$get,STATUS\n"},{QStringLiteral("规划"),"$get,PMOTION\n"},{QStringLiteral("残差统计"),"$get,POSSTAT\n"}};
     for(const auto &c:commands){auto *b=button(c.first,queries);m_legacyOnlyButtons<<b;connect(b,&QPushButton::clicked,this,[this,c]{sendSimple(c.second,c.first);});}
-    layout->addWidget(motionTabs);
-    layout->addStretch();return w;
+    layout->addWidget(m_motionTabs,1);
+    return w;
 }
 QWidget *MainWindow::buildRollHoldPanel(){
     m_rollHoldPanel=new QGroupBox(QStringLiteral("横滚稳定（惯导）"));
@@ -579,7 +585,7 @@ QWidget *MainWindow::buildRollHoldPanel(){
         settings->addTab(scroll,name);
         return new QVBoxLayout(page);
     };
-    auto *tuningLayout=addSettingsPage(QStringLiteral("轴映射与在线参数"));
+    auto *tuningLayout=addSettingsPage(QStringLiteral("稳台参数整定"));
     auto *flashLayout=addSettingsPage(QStringLiteral("Flash 保存"));
 
     m_rollHoldMapping=new QGroupBox(QStringLiteral("惯导轴映射"));
@@ -645,6 +651,40 @@ QWidget *MainWindow::buildRollHoldPanel(){
     m_rollHoldTuningStatus->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
     m_rollHoldTuningStatus->setFixedHeight(m_rollHoldTuningStatus->fontMetrics().lineSpacing()*5);
     tuningLayout->addWidget(m_rollHoldTuningStatus);
+    auto *stabPidBox=new QGroupBox(QStringLiteral("稳台速度环 PID（陀螺内环，独立于运动控制）"));
+    auto *stabPidForm=new QFormLayout(stabPidBox);
+    const char *stabPidNames[3]={"stabVelP","stabVelI","stabVelD"};
+    const QString stabPidLabels[3]={QStringLiteral("稳台速度 P"),QStringLiteral("稳台速度 I"),QStringLiteral("稳台速度 D")};
+    for(int k=0;k<3;++k){
+        auto *sp=number(0.0,10000.0,k==0?0.25:(k==1?15.0:0.0),4);
+        sp->setObjectName(stabPidNames[k]);
+        sp->setSingleStep(k==0?0.05:(k==1?1.0:0.001));
+        stabPidForm->addRow(stabPidLabels[k],sp);
+        m_stabVelPid[k]=sp;
+        connect(sp,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this,k](double v){
+            const int ax=rollHoldAxis();
+            if(ax==0||ax==2){m_dualRollHold[ax].stabPidDraft[k]=v;m_dualRollHold[ax].stabPidDraftInit=true;}
+        });
+    }
+    m_applyStabVelPid=button(QStringLiteral("应用稳台速度 PID（支持在线生效）"));
+    m_applyStabVelPid->setObjectName("applyStabVelPid");
+    stabPidForm->addRow(m_applyStabVelPid);
+    m_rollHoldInnerPidStatus=new QLabel;
+    m_rollHoldInnerPidStatus->setObjectName("rollHoldInnerPidStatus");
+    m_rollHoldInnerPidStatus->setWordWrap(true);
+    m_rollHoldInnerPidStatus->setStyleSheet("color:#35506b;font-size:11px;padding-top:2px;");
+    stabPidForm->addRow(m_rollHoldInnerPidStatus);
+    connect(m_applyStabVelPid,&QPushButton::clicked,this,[this]{
+        const int ax=rollHoldAxis();
+        if(ax!=0&&ax!=2)return;
+        for(auto *sp:m_stabVelPid)sp->interpretText();
+        QString err;
+        const auto frame=tt::buildStabilizationVelocityPid(ax+1,m_stabVelPid[0]->value(),
+            m_stabVelPid[1]->value(),m_stabVelPid[2]->value(),&err);
+        if(frame.isEmpty()){log(err);return;}
+        send(frame,QStringLiteral("CH%1 稳台速度环 PID").arg(ax));
+    });
+    tuningLayout->addWidget(stabPidBox);
     tuningLayout->addStretch();
     auto *flashRow=new QHBoxLayout;
     flashLayout->addLayout(flashRow);
@@ -930,7 +970,7 @@ void MainWindow::refreshPorts(){const QString selected=m_port->currentData().toS
     const int i=m_port->findData(selected);if(i>=0)m_port->setCurrentIndex(i);}
 void MainWindow::changeProfile(){
     if(m_serial.isOpen() || m_demo)return;
-    const bool legacy=profile()==tt::Profile::H743;m_baud->setCurrentText(legacy?"921600":"460800");m_axis->setCurrentIndex(legacy?2:0);m_axis->setEnabled(!legacy);m_axisTabs->setEnabled(!legacy);
+    const bool legacy=profile()==tt::Profile::H743;m_baud->setCurrentText(legacy?"921600":"230400");m_axis->setCurrentIndex(legacy?2:0);m_axis->setEnabled(!legacy);m_axisTabs->setEnabled(!legacy);
     auto *stop=findChild<QPushButton *>("stopCommand");stop->setText(legacy?QStringLiteral("CH2 停车"):QStringLiteral("全部停车"));
     stop->setToolTip(legacy?QStringLiteral("向旧协议的 CH2 发送停车指令。"):QStringLiteral("向 CH0 和 CH2 同时发送停车指令。"));
     m_stopCurrent->setVisible(!legacy);
@@ -1086,6 +1126,19 @@ void MainWindow::receive(const QByteArray &bytes){
         else if(p.kind==tt::Packet::RollHold)ingestRollHold(p.rollHold);
         else if(p.kind==tt::Packet::InsAttitude)m_dashboard->ingestInsAttitude(p.insAttitude,now*.001);
         else if(p.kind==tt::Packet::DigitalStatus)ingestDigitalIoStatus(p.digitalStatus);
+        else if(p.kind==tt::Packet::StabPid){
+            if(p.stabPid.axis==0||p.stabPid.axis==2){
+                auto &d=m_dualRollHold[p.stabPid.axis];
+                d.stabPid=p.stabPid;d.stabPidReceived=now*.001;
+                if(!d.stabPidDraftInit){
+                    d.stabPidDraft={{p.stabPid.kp,p.stabPid.ki,p.stabPid.kd}};
+                    d.stabPidDraftInit=true;
+                    if(rollHoldAxis()==p.stabPid.axis)m_stabPidInputsAxis=-1;
+                }
+                if(m_batchReceiving)m_rollHoldDirty=true;
+                else refreshRollHold(m_clock.nsecsElapsed()/1e9);
+            }
+        }
         else if(p.kind==tt::Packet::Capture)ingestCapture(p.capture);
         else if(p.kind==tt::Packet::Parameters)log(QStringLiteral("RX 参数回读 0x%1（字段映射待确认） %2").arg(p.parameterId,2,16,QChar('0')).arg(QString::fromLatin1(p.raw.toHex(' '))));
         else handleText(p.text);
@@ -1504,6 +1557,22 @@ void MainWindow::refreshRollHold(double now){
     }
     m_rollHoldTuningStatus->setText(tuningDetails);
     m_rollHoldTuningStatus->setToolTip(tuningDetails);
+    if(m_rollHoldInnerPidStatus&&axis>=0){
+        const auto &d=m_dualRollHold[axis];
+        if(m_applyStabVelPid)m_applyStabVelPid->setEnabled(connected&&fresh&&selected);
+        for(auto *sp:m_stabVelPid)if(sp)sp->setEnabled(connected&&fresh&&selected);
+        if(axis!=m_stabPidInputsAxis&&d.stabPidDraftInit){
+            m_stabPidInputsAxis=axis;
+            for(int k=0;k<3;++k){const QSignalBlocker blk(m_stabVelPid[k]);m_stabVelPid[k]->setValue(d.stabPidDraft[k]);}
+        }
+        if(d.stabPidReceived>=0){
+            m_rollHoldInnerPidStatus->setText(QStringLiteral("主板回读（CH%1 · %2）：P=%3  I=%4  D=%5\n（点击上方「Flash 保存」会与稳台外环参数一并掉电保存）")
+                .arg(axis).arg(d.stabPid.custom?QStringLiteral("独立稳台PID"):QStringLiteral("当前沿用运动控制PID"))
+                .arg(display(d.stabPid.kp,4),display(d.stabPid.ki,4),display(d.stabPid.kd,4)));
+        }else{
+            m_rollHoldInnerPidStatus->setText(QStringLiteral("等待主板回读 CH%1 稳台速度环 PID…").arg(axis));
+        }
+    }
     refreshRollHoldFlash();
     QString hint=(!active||!selected)?block:QString{};
     if(axis==2&&!active){
@@ -1562,7 +1631,8 @@ void MainWindow::refreshRollHold(double now){
 void MainWindow::sendRollHoldStatusQuery(double now,const QString &description){
     m_lastRollHoldPoll=now;
     const auto fresh=[now](double received){return received>=0&&now-received<=RollHoldStatusMaxAge;};
-    const int confirmed=fresh(m_lastRollHoldEngageStatus)?7:fresh(m_lastRollHoldPreviewStatus)?6:
+    const bool keepEngage=m_lastRollHoldEngageStatus>=0&&now-m_lastRollHoldEngageStatus<=3.0;
+    const int confirmed=keepEngage?7:fresh(m_lastRollHoldPreviewStatus)?6:
         fresh(m_lastRollHoldTuningStatus)?5:fresh(m_lastRollHoldWideStatus)?4:
         fresh(m_lastRollHoldExtendedStatus)?3:fresh(m_lastRollHoldGainStatus)?2:0;
     const auto probeDue=[now](double last){return last<0||now-last>=RollHoldTuningProbeInterval;};
@@ -2074,7 +2144,7 @@ void MainWindow::saveSmokeScreenshot(const QString &path){
         auto *views=findChild<QTabWidget *>("dataViews");auto *controls=findChild<QTabWidget *>("controlTabs");
         auto *motion=findChild<QTabWidget *>("motionTaskTabs");motion->setCurrentIndex(1);views->setCurrentIndex(0);controls->setCurrentIndex(0);
         updateUi();QApplication::processEvents();bool ok=grab().save(path);
-        controls->setCurrentWidget(m_tuningScroll);QApplication::processEvents();ok=grab().save(path+".tuning.png")&&ok;
+        controls->setCurrentWidget(m_controlPage);motion->setCurrentWidget(m_tuningScroll);QApplication::processEvents();ok=grab().save(path+".tuning.png")&&ok;
         controls->setCurrentIndex(m_angleLimitTabIndex+1);QApplication::processEvents();ok=grab().save(path+".rate.png")&&ok;
         views->setCurrentIndex(1);QApplication::processEvents();ok=grab().save(path+".debug.png")&&ok;
         if(profile()==tt::Profile::Document){
@@ -2178,13 +2248,14 @@ void MainWindow::requestMechanicalZero(){
     const double now=m_clock.nsecsElapsed()/1e9;
     const bool fresh=m_haveFeedback&&m_latest.hasStatus&&now-m_lastFeedback<=.5&&
         m_feedbackGeneration>=state.requiredFeedbackGeneration;
+    const bool stabilizing=(m_latest.status[axis]&0x0f)==RollHoldMotionMode&&(m_latest.status[axis]&0x20)!=0;
     if((m_angleLimitRequestAxis==axis&&m_angleLimitWriting)||(m_protectionRequestAxis==axis&&m_protectionWriting)||
        (m_directionRequestAxis==axis&&m_directionKind!=tt::DirectionKind::Query)){
         state.mechanicalZeroStatus=QStringLiteral("请等本轴装订回读后再设置零位。");
     }else if(state.lastAngleLimit>=0&&now-state.lastAngleLimit<=2.5&&state.angleLimit.flags!=0){
         state.mechanicalZeroStatus=QStringLiteral("请先关闭本轴限位，再装订零位及新的限位角度。");
-    }else if(!fresh||(m_latest.status[axis]&0x30)){
-        state.mechanicalZeroStatus=QStringLiteral("请退出所选装订轴闭环，等主板确认停稳后再装订。");
+    }else if(!fresh||((m_latest.status[axis]&0x30)&&!stabilizing)){
+        state.mechanicalZeroStatus=QStringLiteral("请退出所选装订轴闭环并停稳，或处于稳台状态后再装订。");
     }else if(m_exporting||m_waiting||!m_queue.isEmpty()||m_serial.bytesToWrite()>0){
         state.mechanicalZeroStatus=QStringLiteral("请等串口发送或采样导出完成后再装订。");
     }else{
@@ -2216,7 +2287,7 @@ void MainWindow::ingestMechanicalZero(const tt::MechanicalZeroAck &data){
         status=QStringLiteral("装订被拒绝：主板不支持该轴。");
         break;
     case Result::NotStopped:
-        status=QStringLiteral("装订被拒绝：请退出所选装订轴闭环并等待停稳。");
+        status=QStringLiteral("装订被拒绝：请退出所选装订轴闭环并停稳，或先投入正常稳台后再装订。");
         break;
     case Result::FeedbackInvalid:
         status=QStringLiteral("装订被拒绝：编码器反馈无效或未更新，请核对后重试。");
@@ -2595,7 +2666,7 @@ void MainWindow::refreshDirections(){
         QStringLiteral("方向未配对，本轴禁止重新使能。")+history:QStringLiteral("方向配对正常。")+history);
     setStyleIfChanged(m_directionPairStatus,blocked?QStringLiteral("color:#b0302a;font-weight:700"):QString());
     m_directionFeedback->setText(state.directionMessage.isEmpty()?
-        QStringLiteral("所选轴停稳并退出闭环后可装订。相对工程标定，DA 与测角方向需同时保持或同时反转。"):
+        QStringLiteral("所选轴停稳并退出闭环后可装订。DA 输出与测角输出可独立装订正向/反向并保存到 Flash，投入闭环前请确认物理负反馈方向一致。"):
         state.directionMessage);
 }
 void MainWindow::refreshRateTest(){

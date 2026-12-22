@@ -113,6 +113,7 @@ private slots:
     void prioritySafetyPreservesPendingFrameBoundaries();
     void dashboardDisplaysInsContinuityAndChecksumStats();
     void telemetryRecorderWritesTabSeparatedTxt();
+    void telemetryRecorderSplitsFilesAtThreshold();
 };
 void GuiTests::angleLimitsShowBothAlarmsAndConfirmMatchingAxis(){
     MainWindow w;
@@ -417,7 +418,10 @@ void GuiTests::csvSaveDialogKeepsUiTimerRunning(){
 void GuiTests::dashboardSeparatesMotionAndTuning(){
     MainWindow w;QVERIFY(w.m_dashboard);QCOMPARE(w.findChild<QTabWidget *>("dataViews")->currentIndex(),0);
     auto *standard=w.findChild<QWidget *>("standardControlPage");auto *tuning=w.findChild<QWidget *>("tuningPage");
-    QVERIFY(!standard->isAncestorOf(w.m_p));QVERIFY(tuning->isAncestorOf(w.m_p));QVERIFY(standard->isAncestorOf(w.m_pos));
+    auto *motionTabs=w.findChild<QTabWidget *>("motionTaskTabs");
+    QCOMPARE(motionTabs->count(),3);
+    QVERIFY(!motionTabs->widget(0)->isAncestorOf(w.m_p));QVERIFY(!motionTabs->widget(1)->isAncestorOf(w.m_p));
+    QVERIFY(standard->isAncestorOf(w.m_p));QVERIFY(tuning->isAncestorOf(w.m_p));QVERIFY(standard->isAncestorOf(w.m_pos));
     w.startDemo();w.m_demoTimer.stop();tt::ActualParameters actual;actual.axis=0;actual.value[0]=.4;actual.value[1]=.44;
     w.ingestParameters(actual);QCOMPARE(w.m_p->value(),.001);w.m_log->clear();
     w.findChild<QPushButton *>("copyActualPid")->click();QCOMPARE(w.m_p->value(),.4);QCOMPARE(w.m_i->value(),.44);
@@ -479,8 +483,10 @@ void GuiTests::workspaceKeepsStopControlsAndOrganizesDiagnostics(){
     auto *capture=w.findChild<QWidget *>("rateTestPage");
     auto *steady=w.m_rollHoldControlPage;
     auto *steadySettings=w.findChild<QTabWidget *>("rollHoldSettingsTabs");
-    QCOMPARE(controls->count(),5);
+    QCOMPARE(controls->count(),4);
     QVERIFY(!w.findChild<QTabWidget *>("advancedControlTabs"));
+    QVERIFY(controls->widget(0)->isAncestorOf(tuning));
+    QVERIFY(!steady->isAncestorOf(tuning));
     QVERIFY(calibration->isAncestorOf(w.m_setMechanicalZero));
     QVERIFY(calibration->isAncestorOf(w.m_limitAxis));
     QVERIFY(tuning->isAncestorOf(w.m_rateShape));
@@ -2103,9 +2109,9 @@ void GuiTests::recordsOnlyAvailableFeedback(){MainWindow w;w.m_profileBox->setCu
 void GuiTests::debugSeparatesTrackingAndFinalError(){MainWindow w;w.m_axis->setCurrentIndex(2);tt::DebugData d;d.rawPosition[2]=8388608;d.target=91;d.referencePosition=90.0002;d.command=.1;d.velocity[2]=.09;d.referenceVelocity=.08;d.zone=1;
     w.ingestDebug(d);QCOMPARE(w.m_axes[2].debugSamples.size(),1);const auto s=w.m_axes[2].debugSamples.last();QVERIFY(qAbs(s.error[0]-.0002)<1e-8);QCOMPARE(s.error[1],1.0);QCOMPARE(s.velocity[0],.1);QCOMPARE(s.velocity[1],.09);QVERIFY(w.m_debugLabel->text().contains("zone=1"));}
 void GuiTests::nonProtocolParametersAreOptional(){
-    MainWindow w;auto *standard=w.findChild<QWidget *>("standardControlPage");auto *extension=w.findChild<QWidget *>("extensionDebugPage");QVERIFY(standard);QVERIFY(extension);
+    MainWindow w;auto *standard=w.findChild<QWidget *>("standardControlPage");auto *extension=w.findChild<QWidget *>("extensionDebugPage");auto *motionTabs=w.findChild<QTabWidget *>("motionTaskTabs");QVERIFY(standard);QVERIFY(extension);QVERIFY(motionTabs);
     QVERIFY(!w.m_extensions->isChecked());
-    for(auto *value:{w.m_acc,w.m_dec,w.m_jerk}){QVERIFY(extension->isAncestorOf(value));QVERIFY(!standard->isAncestorOf(value));QVERIFY(!value->isEnabled());}
+    for(auto *value:{w.m_acc,w.m_dec,w.m_jerk}){QVERIFY(extension->isAncestorOf(value));QVERIFY(!motionTabs->widget(0)->isAncestorOf(value));QVERIFY(!motionTabs->widget(1)->isAncestorOf(value));QVERIFY(!value->isEnabled());}
     QVERIFY(standard->isAncestorOf(w.m_velAcc));QVERIFY(standard->isAncestorOf(w.m_vmax));
     w.m_demo=true;w.m_log->clear();w.sendNumber("PACC",w.m_acc);QVERIFY(w.m_log->toPlainText().contains(QStringLiteral("不是原协议")));QVERIFY(!w.m_log->toPlainText().contains("TX"));
     w.m_extensions->setChecked(true);QVERIFY(w.m_acc->isEnabled());w.m_log->clear();w.sendNumber("PACC",w.m_acc);
@@ -2578,6 +2584,39 @@ void GuiTests::telemetryRecorderWritesTabSeparatedTxt(){
     QCOMPARE(row1[8],QStringLiteral("-12.500000"));
     QCOMPARE(row1[11],QStringLiteral("1.250000"));
     QCOMPARE(row1[12],QStringLiteral("-2.500000"));
+}
+
+void GuiTests::telemetryRecorderSplitsFilesAtThreshold(){
+    QTemporaryDir dir;QVERIFY(dir.isValid());
+    const QString base=dir.filePath("rs422_split.txt");
+    TelemetryRecorder rec;
+    rec.setMaxFileBytes(520); // 每卷大约存 2~3 行，验证自动分卷与完整表头。
+    QString err;
+    QVERIFY2(rec.startRecording(base,&err),qPrintable(err));
+    QByteArray batch;
+    for(int i=0;i<8;++i){
+        tt::Telemetry1kFrame f;
+        f.counter=quint8(i);f.navStatus=4;f.insSequence=quint8(i);f.flags=7;f.tick=quint32(1000+i);
+        f.gyroDps={{1.0,2.0,3.0}};f.rollDeg=0.1;f.pitchDeg=-0.2;
+        f.encoderDeg={{1.0,2.0}};f.daVolts={{0.1,-0.1}};
+        batch+=tt::encodeTelemetry1k(f);
+    }
+    rec.processBytes(batch);
+    rec.stopRecording();
+    QCOMPARE(rec.recordedLines(),quint64(8));
+    QVERIFY(rec.filePart()>=3);
+    int totalDataLines=0;
+    for(int part=1;part<=rec.filePart();++part){
+        const QString p=part==1?base:dir.filePath(QStringLiteral("rs422_split_%1.txt").arg(part,3,10,QChar('0')));
+        QFile file(p);
+        QVERIFY2(file.open(QIODevice::ReadOnly),qPrintable(p));
+        const QString text=QString::fromUtf8(file.readAll()).remove(QChar(0xFEFF));
+        const QStringList lines=text.split("\r\n",QString::SkipEmptyParts);
+        QVERIFY(lines.size()>=2);
+        QCOMPARE(lines[0].split('\t').size(),17);
+        totalDataLines+=lines.size()-1;
+    }
+    QCOMPARE(totalDataLines,8);
 }
 
 QTEST_MAIN(GuiTests)
