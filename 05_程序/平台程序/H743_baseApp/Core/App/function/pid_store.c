@@ -91,6 +91,9 @@ static int valid_roll_hold_tuning(const PIDStore_RollHoldTuning *tuning){
            tuning->brake_tenths<=2u*tuning->brake_slew_tenths&&
            (tuning->preview_ms<=TT_ROLL_HOLD_PREVIEW_MAX_MS||tuning->preview_ms==PID_STORE_PREVIEW_DEFAULT)&&
            tuning->saved_direction<=2u&&
+           (tuning->cage_limit_deg==0u||(tuning->cage_limit_deg>=5u&&tuning->cage_limit_deg<=65u))&&
+           tuning->cage_recover_s<=600u&&
+           tuning->auto_start<=1u&&
            (tuning->engage_speed_tenths<=TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS||
             tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT)&&
            isfinite(tuning->stab_vel_kp)&&tuning->stab_vel_kp>=0.0f&&tuning->stab_vel_kp<=10000.0f&&
@@ -256,13 +259,19 @@ static int encode_payload(uint8_t section,const float pid[6],
     case PID_STORE_SECTION_ROLL_HOLD: {
         const PIDStore_RollHoldTuning *const tuning=&settings->roll_hold_tuning;
         if(!valid_roll_hold_tuning(tuning))return 0;
-        payload[0]=tuning->rate_limit_tenths|((uint32_t)tuning->kp_tenths<<16);
+        payload[0]=tuning->rate_limit_tenths|
+            ((uint32_t)(tuning->auto_start&1u)<<15)|
+            ((uint32_t)tuning->kp_tenths<<16)|
+            (((uint32_t)(tuning->cage_recover_s>>6)&0x0fu)<<28);
         payload[1]=tuning->near_boost_tenths|((uint32_t)tuning->accel_tenths<<16);
         payload[2]=tuning->brake_tenths|((uint32_t)tuning->brake_slew_tenths<<16);
+        const uint32_t cage_encoded=tuning->cage_limit_deg==0u?0u:(uint32_t)(tuning->cage_limit_deg-4u);
         payload[3]=(uint32_t)tuning->preview_ms|
             ((uint32_t)(tuning->saved_direction&3u)<<8)|
+            ((cage_encoded&0x3fu)<<10)|
             (tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT?0u:
-             ((uint32_t)(tuning->engage_speed_tenths+1u)<<16));
+             ((uint32_t)(tuning->engage_speed_tenths+1u)<<16))|
+            (((uint32_t)(tuning->cage_recover_s&0x3fu))<<26);
         const float skp=tuning->stab_vel_kp==0.0f?0.0f:tuning->stab_vel_kp;
         const float ski=tuning->stab_vel_ki==0.0f?0.0f:tuning->stab_vel_ki;
         memcpy(&payload[4],&skp,sizeof(skp));
@@ -332,18 +341,23 @@ static int load_section(PIDStore_Config *config,unsigned index,uint8_t section,c
         settings.directions.measurement=(uint8_t)(payload[0]>>8);
         break;
     case PID_STORE_SECTION_ROLL_HOLD: {
-        const uint16_t engage_encoded=(uint16_t)(payload[3]>>16);
+        const uint16_t engage_encoded=(uint16_t)((payload[3]>>16)&0x3ffu);
+        const uint8_t cage_encoded=(uint8_t)((payload[3]>>10)&0x3fu);
+        const uint16_t recover_s=(uint16_t)(((payload[3]>>26)&0x3fu)|(((payload[0]>>28)&0x0fu)<<6));
         float skp=0.0f,ski=0.0f;
         memcpy(&skp,&payload[4],sizeof(skp));
         memcpy(&ski,&payload[5],sizeof(ski));
         settings.roll_hold_tuning=(PIDStore_RollHoldTuning){
-            .rate_limit_tenths=(uint16_t)payload[0],.kp_tenths=(uint16_t)(payload[0]>>16),
+            .rate_limit_tenths=(uint16_t)(payload[0]&0x7fffu),.kp_tenths=(uint16_t)((payload[0]>>16)&0x0fffu),
             .near_boost_tenths=(uint16_t)payload[1],.accel_tenths=(uint16_t)(payload[1]>>16),
             .brake_tenths=(uint16_t)payload[2],.brake_slew_tenths=(uint16_t)(payload[2]>>16),
             .preview_ms=(uint8_t)payload[3],
-            .saved_direction=(uint8_t)((payload[3]>>8)&0xffu),
             .engage_speed_tenths=engage_encoded==0u?PID_STORE_ENGAGE_SPEED_DEFAULT:(uint16_t)(engage_encoded-1u),
-            .stab_vel_kp=skp,.stab_vel_ki=ski
+            .stab_vel_kp=skp,.stab_vel_ki=ski,
+            .saved_direction=(uint8_t)((payload[3]>>8)&3u),
+            .cage_limit_deg=cage_encoded==0u?0u:(uint8_t)(cage_encoded+4u),
+            .cage_recover_s=recover_s,
+            .auto_start=(uint8_t)((payload[0]>>15)&1u)
         };
         break;
     }

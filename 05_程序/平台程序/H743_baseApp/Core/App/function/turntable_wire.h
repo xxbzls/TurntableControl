@@ -194,10 +194,10 @@ void TT_EncodeOvershootReport(uint8_t out[TT_OVERSHOOT_REPORT_SIZE],const TT_Ove
 enum { TT_ROLL_HOLD_QUERY, TT_ROLL_HOLD_START, TT_ROLL_HOLD_STOP, TT_ROLL_HOLD_UPDATE };
 enum { TT_ROLL_HOLD_ROLL, TT_ROLL_HOLD_PITCH };
 enum { TT_ROLL_HOLD_RATE_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_RATE_LEGACY_MAX_TENTHS = 50u,
-       TT_ROLL_HOLD_RATE_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_RATE_MAX_TENTHS = 500u };
+       TT_ROLL_HOLD_RATE_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_RATE_MAX_TENTHS = 2000u };
 enum { TT_ROLL_HOLD_KP_DEFAULT_TENTHS = 10u, TT_ROLL_HOLD_KP_LEGACY_MAX_TENTHS = 20u,
-       TT_ROLL_HOLD_KP_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_KP_MAX_TENTHS = 500u };
-enum { TT_ROLL_HOLD_TUNING_MAX_TENTHS = 500u, TT_ROLL_HOLD_PREVIEW_MAX_MS = 20u,
+       TT_ROLL_HOLD_KP_V3_MAX_TENTHS = 100u, TT_ROLL_HOLD_KP_MAX_TENTHS = 1000u };
+enum { TT_ROLL_HOLD_TUNING_MAX_TENTHS = 5000u, TT_ROLL_HOLD_PREVIEW_MAX_MS = 20u,
        TT_ROLL_HOLD_ENGAGE_SPEED_DEFAULT_TENTHS = 50u,
        TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS = 500u };
 enum { TT_ROLL_HOLD_OFF, TT_ROLL_HOLD_ACTIVE, TT_ROLL_HOLD_FAULT };
@@ -208,8 +208,10 @@ enum {
     TT_ROLL_HOLD_ATTITUDE_IN_USE,
     /* 9：投入时执行轴编码器角（修零位后）已超出 ±25° 工作区，拒绝投入，防止盲目回零甩飞。 */
     TT_ROLL_HOLD_ENCODER_OUT_OF_RANGE,
-    /* 10：state=ACTIVE 时上报，表示稳台中超 ±25° 限位，正在编码器归零保持（1 分钟后自动恢复）。 */
-    TT_ROLL_HOLD_LIMIT_CAGED
+    /* 10：state=ACTIVE 时上报，表示稳台中超 ±25° 限位，正在编码器归零保持（可配置时间后自动恢复）。 */
+    TT_ROLL_HOLD_LIMIT_CAGED,
+    /* 11：机械锁紧信号有效（CH0 DIN1=0 / CH2 DIN5=0），禁止进入或强制退出稳台。 */
+    TT_ROLL_HOLD_LOCKED
 };
 enum {
     TT_ROLL_HOLD_READY = 1u << 0,
@@ -244,7 +246,7 @@ uint8_t TT_EncodeInsAttitudeStatus(uint8_t *out,const TT_InsAttitudeStatus *stat
 #define TT_CONTROL_BOARD_STATUS_SIZE 15u
 /* 2023.04.01 V2.0 控制板状态信息报文（AA AA DD，15字节）：
  *   RS422_3（460800 bps）100Hz 发往光纤惯导；RS422_1（115200 bps）1Hz 发往网口板。
- *   字节3/4：内框(CH0)/外框(CH2)状态（bit0=1使能，0未使能，其余位0）；
+ *   字节3/4：内框(CH0)/外框(CH2)稳台状态（bit0=1稳台运行中，0未稳台，其余位0）；
  *   字节5：bit0内上限、bit1内下限、bit2外上限、bit3外下限、bit4内锁紧、bit5外锁紧（1=未触发/未锁紧，0=触发/锁紧）；
  *   字节6~9/10~13：内/外框修零位后单圈 [0°, 360°) 角度×10000（INT32小端，范围0~3599999）；
  *   字节14：字节2~13累加和低8位。 */
@@ -289,10 +291,19 @@ typedef struct {
     uint8_t counter,nav_status,ins_sequence,flags;
 } TT_Telemetry1k;
 void TT_EncodeTelemetry1k(uint8_t out[TT_TELEMETRY_1K_SIZE],const TT_Telemetry1k *t);
-/* E5 v1（24字节）：稳台陀螺内环独立速度 PID 回读（A5 A5 E5 01 18 00 axis custom kp ki kd rev sum）。 */
+/* E5 v1（24字节）：稳台陀螺内环独立速度 PID 及软限位/自动稳台状态回读。 */
 #define TT_STAB_PID_STATUS_SIZE 24u
+enum {
+    TT_STAB_PID_FLAG_CUSTOM          = 1u << 0,
+    TT_STAB_PID_FLAG_AUTO_START      = 1u << 1,
+    TT_STAB_PID_FLAG_AUTO_WAITING    = 1u << 2,
+    TT_STAB_PID_FLAG_AXIS_LOCKED     = 1u << 3,
+    TT_STAB_PID_FLAG_AUTO_SUPPRESSED = 1u << 4,
+    TT_STAB_PID_FLAG_TELEMETRY_1K    = 1u << 5
+};
 typedef struct {
-    uint8_t axis,custom; /* axis: 0=CH0, 2=CH2; custom: 1=独立稳台PID, 0=沿用运动控制PID。 */
+    uint8_t axis,custom,cage_limit_deg; /* axis: 0=CH0, 2=CH2; custom: 1=独立稳台PID; cage_limit_deg: 稳台软限位回零角(°)。 */
+    uint16_t cage_recover_s; /* 稳台软限位自动恢复时间(s)，默认 60s。 */
     float kp,ki,kd;
     uint32_t revision;
 } TT_StabPidStatus;

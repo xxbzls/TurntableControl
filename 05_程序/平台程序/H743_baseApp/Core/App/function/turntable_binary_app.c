@@ -31,7 +31,8 @@
 #define ANGLE_LIMIT_STATUS_MS 1000u
 #define PROTECTION_TRIPPED 21u
 #define DIRECTION_UNMATCHED 22u
-#define REVERSE_RUNAWAY_FAULT 24u
+#define REVERSE_RUNAWAY_FAULT 26u
+#define LOCK_INTERLOCK_FAULT 25u
 #define ROLL_HOLD_OWNS_AXIS 23u
 #define ROLL_HOLD_STOPPED_ON_FAULT 24u
 #ifndef TT_ROLL_HOLD_AXIS
@@ -174,7 +175,8 @@ typedef struct {
     uint8_t attitude,state,reason,direction,arming;
     uint16_t rate_limit_tenths,kp_tenths;
     TT_RollHoldTuning tuning;
-    uint8_t tuning_rejected,saved_direction;
+    uint8_t tuning_rejected,saved_direction,cage_limit_deg;
+    uint16_t cage_recover_s;
 #if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK
     float rate_feedback;
     uint32_t rate_tick;
@@ -199,6 +201,64 @@ typedef struct {
 } RollHold;
 static RollHold roll_holds[3];
 static uint16_t roll_ready_ms[2];
+static uint8_t roll_auto_start_enabled;
+static uint8_t roll_auto_suppressed[3];
+static uint32_t roll_auto_boot_tick;
+static uint8_t roll_auto_boot_ready;
+static uint32_t roll_auto_last_try[3];
+static uint8_t roll_last_lock_mask;
+static uint8_t telemetry_1k_enabled;
+static uint8_t telemetry_1k_applied_baud;
+#define ROLL_AUTO_BOOT_DELAY_MS 1500u
+#define ROLL_AUTO_RETRY_MS 200u
+/* 硬件复位按钮（XP12-68 = DIN3，接常闭开关到 XP12-70 GND_5V）：
+ * 正常未按时 DIN3=0，按下断开时 DIN3=1；需连续判读 50ms(50次) 才触发，
+ * 且开机必须先观测到正常未按态(DIN3=0 持续 50ms)以防断线/未接开关误触发。 */
+#define HW_RESET_DIN_BIT        (1u << 3)
+#define HW_RESET_DEBOUNCE_MS    50u
+static uint8_t hw_reset_high_ms;
+static uint8_t hw_reset_low_ms;
+static uint8_t hw_reset_latched;
+static uint8_t hw_reset_boot_seen_idle;
+
+static int roll_axis_locked(uint8_t axis)
+{
+    FPGA_IO_DigitalSnapshot_t digital;
+    FPGA_IO_GetDigitalSnapshot(&digital);
+#ifdef TT_HOST_TEST
+    if(!digital.valid)return 0;
+#else
+    /* 实机故障导向安全：仅在数字量采集有效且对应锁紧位为 1（解锁）时放行。 */
+    if(!digital.valid)return 1;
+#endif
+    if(axis==0u)return (digital.din_filtered&(1u<<1))==0u;
+    if(axis==2u)return (digital.din_filtered&(1u<<5))==0u;
+    return 0;
+}
+
+static float roll_hold_cage_limit_deg(unsigned axis)
+{
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+    if(axis<3u&&roll_holds[axis].cage_limit_deg>=5u&&roll_holds[axis].cage_limit_deg<=65u)
+        return (float)roll_holds[axis].cage_limit_deg;
+    return TT_ROLL_HOLD_LIMIT_CAGE_LIMIT_DEG;
+#else
+    (void)axis;
+    return 25.0f;
+#endif
+}
+
+static uint32_t roll_hold_cage_recover_ms(unsigned axis)
+{
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+    if(axis<3u&&roll_holds[axis].cage_recover_s>=1u&&roll_holds[axis].cage_recover_s<=600u)
+        return (uint32_t)roll_holds[axis].cage_recover_s*1000u;
+    return TT_ROLL_HOLD_LIMIT_CAGE_RECOVER_MS;
+#else
+    (void)axis;
+    return 60000u;
+#endif
+}
 
 static int roll_axis_allowed(unsigned axis)
 {
@@ -627,6 +687,9 @@ static void storage_request(const TT_Event *e){
 #endif
             .stab_vel_kp=scustom?skp:0.0f,
             .stab_vel_ki=scustom?ski:0.0f,
+            .cage_limit_deg=roll_holds[a].cage_limit_deg,
+            .cage_recover_s=roll_holds[a].cage_recover_s,
+            .auto_start=roll_auto_start_enabled,
         };
 #else
         storage_status(3u);storage_reply_pending=1;return;
@@ -665,6 +728,17 @@ void Binary_PersistenceTask(void){
     storage_job=2;
     rc=storage_outputs_disabled()?
         PIDStore_SaveSection(storage_reply.axis,storage_reply.operation,storage_pid,&storage_settings):-1;
+    if(storage_reply.operation==PID_STORE_SECTION_ROLL_HOLD&&(rc==PID_STORE_OK||rc==PID_STORE_UNCHANGED)&&
+       storage_outputs_disabled()){
+        const uint8_t other=storage_reply.axis==0u?2u:0u;
+        PIDStore_AxisSettings other_settings;
+        if((PIDStore_SavedSections(other)&STORAGE_SECTION_BIT(PID_STORE_SECTION_ROLL_HOLD))&&
+           PIDStore_GetAxisSettings(other,&other_settings)&&
+           other_settings.roll_hold_tuning.auto_start!=roll_auto_start_enabled){
+            other_settings.roll_hold_tuning.auto_start=roll_auto_start_enabled;
+            (void)PIDStore_SaveSection(other,PID_STORE_SECTION_ROLL_HOLD,storage_pid,&other_settings);
+        }
+    }
     /* Discard partial/queued traffic received while servicing Flash. */
     /* RX FIFO holds up to 20 x 500B; 64 x 300B drains its full capacity. */
     for(i=0;i<64u&&Uart_rxData_get(UART_DEBUG_PORT,bytes,sizeof(bytes));++i){}
@@ -876,6 +950,12 @@ static void load_boot_axis_settings(uint8_t axis){
         };
         if(saved->saved_direction==1u||saved->saved_direction==2u)
             roll_holds[axis].saved_direction=saved->saved_direction;
+        if(saved->cage_limit_deg>=5u&&saved->cage_limit_deg<=65u)
+            roll_holds[axis].cage_limit_deg=saved->cage_limit_deg;
+        if(saved->cage_recover_s>=1u&&saved->cage_recover_s<=600u)
+            roll_holds[axis].cage_recover_s=saved->cage_recover_s;
+        if(saved->auto_start)
+            roll_auto_start_enabled=1u;
         if(saved->stab_vel_kp>0.0f||saved->stab_vel_ki>0.0f)
             (void)VelCtrl_SetStabilizationPidAxis(axis,saved->stab_vel_kp,saved->stab_vel_ki,0.0f);
         *applied|=STORAGE_SECTION_BIT(PID_STORE_SECTION_ROLL_HOLD);
@@ -949,6 +1029,18 @@ void Binary_Init(void){
     memset(storage_applied_sections,0,sizeof(storage_applied_sections));
     memset(&roll_input,0,sizeof(roll_input));memset(roll_holds,0,sizeof(roll_holds));
     memset(roll_ready_ms,0,sizeof(roll_ready_ms));
+    roll_auto_start_enabled=0u;
+    memset(roll_auto_suppressed,0,sizeof(roll_auto_suppressed));
+    memset(roll_auto_last_try,0,sizeof(roll_auto_last_try));
+    roll_auto_boot_tick=App_Timer1_GetTick();
+    roll_auto_boot_ready=0u;
+    hw_reset_high_ms=0u;
+    hw_reset_low_ms=0u;
+    hw_reset_latched=0u;
+    hw_reset_boot_seen_idle=0u;
+    roll_last_lock_mask=0xffu;
+    telemetry_1k_enabled=0u;
+    telemetry_1k_applied_baud=0u;
     for(a=0u;a<=2u;a+=2u){
         roll_holds[a].rate_limit_tenths=TT_ROLL_HOLD_RATE_DEFAULT_TENTHS;
         roll_holds[a].kp_tenths=TT_ROLL_HOLD_KP_DEFAULT_TENTHS;
@@ -1091,6 +1183,19 @@ static void stop_axis_on_fault(uint8_t axis,uint8_t error)
     parameter_pending|=(uint8_t)(1u<<axis);
 }
 
+static void stop_axis_on_lock(uint8_t axis)
+{
+    /* 机械锁紧属于外部联锁而非编码器硬件故障：立即停机归零，但不锁存 watchdog 报警，
+     * 避免解锁（DIN1/DIN5=1）后上位机“投入稳定闭环”按钮一直被反馈报警置灰卡死。 */
+    angle_limit[axis].recovery_armed=0u;
+    cancel_queued_axis(axis,0);
+    VelCtrl_SetTargetAxis(axis,0.0f);
+    VelCtrl_EnableAxis(axis,0u);
+    axis_state[axis].speed_stable_ms=0u;
+    reject_axis(axis,LOCK_INTERLOCK_FAULT);
+    parameter_pending|=(uint8_t)(1u<<axis);
+}
+
 static int axis_enabled_or_pending(uint8_t axis)
 {
     VelCtrl_Status_t status;
@@ -1170,6 +1275,10 @@ static void monitor_angle_limit(uint8_t axis)
     const uint8_t prior_side=limit->alarm;
     limit_update_alarm(axis,side);
     if(side==TT_LIMIT_NO_ALARM)return;
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+    /* 稳台模式下由稳台控制器接管超限（编码器回零保持+定时恢复），不直接撤使能停机。 */
+    if(roll_hold_owns_axis(axis))return;
+#endif
 
     if(!limit->recovery_armed||limit_recovery_moved_outward(limit,side)){
         if(axis_enabled_or_pending(axis))stop_axis_on_fault(axis,ANGLE_LIMIT_REJECTED);
@@ -1944,6 +2053,7 @@ static void roll_hold_exit(unsigned axis,uint8_t reason)
     hold->state=reason==TT_ROLL_HOLD_NONE?TT_ROLL_HOLD_OFF:TT_ROLL_HOLD_FAULT;
     hold->reason=reason;
     hold->command=0.0f;
+    axis_state[axis].motion_mode=9u;
 #if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK && TT_ROLL_HOLD_ATTITUDE_INTEGRAL
     hold->attitude_integral=0.0f;
     hold->attitude_quiet_ms=0u;
@@ -1977,16 +2087,36 @@ static int roll_input_usable(uint32_t now,uint32_t max_age,uint8_t attitude)
 static int roll_limit_inhibit(unsigned axis)
 {
     const AngleLimit *const limit=&angle_limit[axis];
-    return limit->alarm||limit->tracking_lost||limit->stale_ticks||
+    return
+#if !ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+           limit->alarm||
+#endif
+           limit->tracking_lost||limit->stale_ticks||
            limit->needs_seed||limit->coordinate_error||protection[axis].alarm||
            (!TT_ROLL_HOLD_SELECTABLE&&axis==0u&&axis_enabled_or_pending(2u));
 }
+
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+static void roll_hold_cage_bounds(unsigned axis,double *lower_deg,double *upper_deg)
+{
+    const double def_deg=(double)roll_hold_cage_limit_deg(axis);
+    double lo=-def_deg,hi=def_deg;
+    if(axis<3u){
+        const AngleLimit *const limit=&angle_limit[axis];
+        if(limit->flags&TT_LIMIT_LOWER)lo=(double)limit->lower*1e-5;
+        if(limit->flags&TT_LIMIT_UPPER)hi=(double)limit->upper*1e-5;
+    }
+    *lower_deg=lo;
+    *upper_deg=hi;
+}
+#endif
 
 static float roll_axis_sign(uint8_t direction)
 {
     return direction==1u?-1.0f:1.0f;
 }
 
+#if !ROLL_HOLD_LIMIT_CAGE_SUPPORTED
 static int roll_return_path_allowed(unsigned axis,float axis_delta)
 {
     const AngleLimit *const limit=&angle_limit[axis];
@@ -1995,6 +2125,7 @@ static int roll_return_path_allowed(unsigned axis,float axis_delta)
     const double target=current+(double)axis_delta;
     return limit_allows_position(limit,current,target)&&limit_side(limit,target)==TT_LIMIT_NO_ALARM;
 }
+#endif
 
 static int roll_wide_return(unsigned axis,uint8_t attitude)
 {
@@ -2004,6 +2135,10 @@ static int roll_wide_return(unsigned axis,uint8_t attitude)
 static int roll_plan_return(unsigned axis,const RollHold *hold,uint8_t direction,int32_t *turns)
 {
     *turns=0;
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+    (void)axis;(void)hold;(void)direction;
+    return 1;
+#else
     if(!roll_wide_return(axis,hold->attitude))return 1;
 
     const float angle=roll_input.angle[hold->attitude];
@@ -2017,6 +2152,7 @@ static int roll_plan_return(unsigned axis,const RollHold *hold,uint8_t direction
         *turns=alternate;
     }
     return 1;
+#endif
 }
 
 static float roll_update_attitude(RollHold *hold,float angle)
@@ -2148,6 +2284,10 @@ static void roll_hold_request(const TT_Event *event)
     }
 #endif
     if(roll_hold_owns_axis(axis))return;
+    if(roll_axis_locked((uint8_t)axis)){
+        hold->reason=TT_ROLL_HOLD_LOCKED;
+        return;
+    }
     if(!ROLL_HOLD_SUPPORTED||(!TT_ROLL_HOLD_SELECTABLE&&event->attitude!=TT_ROLL_HOLD_ROLL)){
         hold->reason=TT_ROLL_HOLD_UNSUPPORTED;
         return;
@@ -2171,11 +2311,16 @@ static void roll_hold_request(const TT_Event *event)
         return;
     }
 #if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
-    /* 投入时编码器已在 ±25° 工作区外（多为未修机械零位），拒绝投入，
+    /* 投入时编码器已在角度限位工作区外（多为未修机械零位），拒绝投入，
      * 不允许一投入就切编码器回零而大角度甩动框架。 */
-    if(fabs(encoder_signed_angle_deg((uint8_t)axis))>=(double)TT_ROLL_HOLD_LIMIT_CAGE_LIMIT_DEG){
-        hold->reason=TT_ROLL_HOLD_ENCODER_OUT_OF_RANGE;
-        return;
+    {
+        double lo_deg,hi_deg;
+        roll_hold_cage_bounds(axis,&lo_deg,&hi_deg);
+        const double enc_deg=encoder_signed_angle_deg((uint8_t)axis);
+        if(enc_deg<=lo_deg||enc_deg>=hi_deg){
+            hold->reason=TT_ROLL_HOLD_ENCODER_OUT_OF_RANGE;
+            return;
+        }
     }
 #endif
     VelCtrl_Status_t speed;
@@ -2252,6 +2397,8 @@ static void roll_hold_request(const TT_Event *event)
     hold->arming=(uint8_t)!speed.enabled;
     hold->state=speed.enabled?TT_ROLL_HOLD_ACTIVE:TT_ROLL_HOLD_OFF;
     hold->reason=TT_ROLL_HOLD_NONE;
+    roll_auto_suppressed[axis]=0u;
+    stab_pid_status_mask|=(uint8_t)(1u<<axis);
 #if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
     hold->cage_active=0u;
     hold->cage_limit_side=0u;
@@ -2281,7 +2428,9 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
     const int awaiting_enable=hold->arming&&!speed.enabled&&axis_enabled_or_pending(axis);
     uint8_t reason=TT_ROLL_HOLD_NONE;
     float correction=0.0f;
-    if(roll_limit_inhibit(axis)){
+    if(roll_axis_locked(axis)){
+        reason=TT_ROLL_HOLD_LOCKED;
+    }else if(roll_limit_inhibit(axis)){
         reason=TT_ROLL_HOLD_LIMITS_OR_PROTECTION;
     }else if(
 #if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
@@ -2304,14 +2453,21 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
             const int wide=roll_wide_return(axis,hold->attitude);
             const float error=wide?roll_update_attitude(hold,angle):angle;
             correction=roll_axis_sign(hold->direction)*error;
+#if !ROLL_HOLD_LIMIT_CAGE_SUPPORTED
             if(wide&&!roll_return_path_allowed(axis,correction))
                 reason=TT_ROLL_HOLD_LIMITS_OR_PROTECTION;
+#endif
         }
     }
     if(reason!=TT_ROLL_HOLD_NONE){
-        if(speed.enabled||awaiting_enable)stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
-        else cancel_queued_axis(axis,0);
+        if(speed.enabled||awaiting_enable){
+            if(reason==TT_ROLL_HOLD_LOCKED)stop_axis_on_lock(axis);
+            else stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
+        }else cancel_queued_axis(axis,0);
+        if(reason!=TT_ROLL_HOLD_INS_LOST&&reason!=TT_ROLL_HOLD_LOCKED)
+            roll_auto_suppressed[axis]=1u;
         roll_hold_exit(axis,reason);
+        stab_pid_status_mask|=(uint8_t)(1u<<axis);
         return;
     }
     if(awaiting_enable)return;
@@ -2327,9 +2483,15 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
     }
 #if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
     const double signed_enc_deg=encoder_signed_angle_deg(axis);
-    if(!hold->cage_active&&fabs(signed_enc_deg)>=(double)TT_ROLL_HOLD_LIMIT_CAGE_LIMIT_DEG){
+    double cage_lo_deg,cage_hi_deg;
+    roll_hold_cage_bounds(axis,&cage_lo_deg,&cage_hi_deg);
+    const double ins_ang_deg=(double)roll_input.angle[hold->attitude];
+    const int enc_exceed=(signed_enc_deg>=cage_hi_deg)||(signed_enc_deg<=cage_lo_deg);
+    const int ins_exceed=roll_input_usable(now,ROLL_TIMEOUT_MS,hold->attitude)&&
+        (ins_ang_deg>=cage_hi_deg||ins_ang_deg<=cage_lo_deg);
+    if(!hold->cage_active&&(enc_exceed||ins_exceed)){
         hold->cage_active=1u;
-        hold->cage_limit_side=signed_enc_deg>=0.0?TT_LIMIT_UPPER_ALARM:TT_LIMIT_LOWER_ALARM;
+        hold->cage_limit_side=((enc_exceed?signed_enc_deg:ins_ang_deg)>=0.0)?TT_LIMIT_UPPER_ALARM:TT_LIMIT_LOWER_ALARM;
         hold->cage_quiet_ms=0u;
         hold->reason=TT_ROLL_HOLD_LIMIT_CAGED;
         hold->command=isfinite(speed.vel_dps)?
@@ -2351,15 +2513,18 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
         roll_status_mask|=(uint8_t)(1u<<axis);
     }
     if(hold->cage_active){
+        const double needed_enc_deg=(double)roll_axis_sign(hold->direction)*ins_ang_deg;
         const int ins_safe=roll_input_usable(now,ROLL_TIMEOUT_MS,hold->attitude)&&
-            fabsf(roll_input.angle[hold->attitude])<=TT_ROLL_HOLD_LIMIT_CAGE_LIMIT_DEG;
+            ins_ang_deg>cage_lo_deg&&ins_ang_deg<cage_hi_deg&&
+            needed_enc_deg>cage_lo_deg&&needed_enc_deg<cage_hi_deg;
+        const uint32_t recover_ms=roll_hold_cage_recover_ms(axis);
         if(fabs(signed_enc_deg)<=(double)TT_ROLL_HOLD_LIMIT_CAGE_ZERO_TOL_DEG&&ins_safe){
-            if(hold->cage_quiet_ms<TT_ROLL_HOLD_LIMIT_CAGE_RECOVER_MS)
+            if(hold->cage_quiet_ms<recover_ms)
                 ++hold->cage_quiet_ms;
         }else{
             hold->cage_quiet_ms=0u;
         }
-        if(hold->cage_quiet_ms>=TT_ROLL_HOLD_LIMIT_CAGE_RECOVER_MS){
+        if(hold->cage_quiet_ms>=recover_ms){
             /* 1 分钟内惯导姿态持续在 ±25° 以内，自动切回惯导稳定控制。 */
             const float angle=roll_input.angle[hold->attitude];
             const int wide=roll_wide_return(axis,hold->attitude);
@@ -2384,11 +2549,6 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
             hold->gyro_valid=0u;
 #endif
             correction=roll_axis_sign(hold->direction)*(wide?roll_update_attitude(hold,angle):angle);
-            if(wide&&!roll_return_path_allowed(axis,correction)){
-                stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
-                roll_hold_exit(axis,TT_ROLL_HOLD_LIMITS_OR_PROTECTION);
-                return;
-            }
             hold->command=roll_handover_command(hold,&speed,now,rate_limit);
             roll_status_mask|=(uint8_t)(1u<<axis);
         }else{
@@ -2521,6 +2681,7 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
     if(rate_age>=ROLL_TIMEOUT_MS){
         stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
         roll_hold_exit(axis,TT_ROLL_HOLD_INS_LOST);
+        stab_pid_status_mask|=(uint8_t)(1u<<axis);
         return;
     }
     /* Tolerate serial jitter at a fixed I rate. A stale gyro can hold P/D, but not add I. */
@@ -2555,7 +2716,9 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
                 hold->rate_mismatch=1u;
             }else if(hold->rate_tick-hold->mismatch_since>=ROLL_RATE_MISMATCH_MS){
                 stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
+                roll_auto_suppressed[axis]=1u;
                 roll_hold_exit(axis,TT_ROLL_HOLD_LIMITS_OR_PROTECTION);
+                stab_pid_status_mask|=(uint8_t)(1u<<axis);
                 return;
             }
         }else hold->rate_mismatch=0u;
@@ -2570,6 +2733,117 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
 #endif
 }
 
+static void roll_try_start_axis(uint8_t axis,uint32_t now,uint8_t direction)
+{
+    if(!ROLL_HOLD_SUPPORTED||!roll_axis_allowed(axis)||roll_hold_owns_axis(axis)||
+       storage_busy||dir_probe_reply[axis].state==1u)return;
+    RollHold *const hold=&roll_holds[axis];
+    if(direction!=1u&&direction!=2u)return;
+    if(roll_axis_locked(axis)||roll_ready_ms[hold->attitude]<ROLL_READY_MS||
+       roll_limit_inhibit(axis)||FPGA_IO_Fault()||!FPGA_IO_DirectionsMatchedAxis(axis)||
+       axis_enabled_or_pending(axis))return;
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+    {
+        double lo_deg,hi_deg;
+        roll_hold_cage_bounds(axis,&lo_deg,&hi_deg);
+        const double enc_deg=encoder_signed_angle_deg(axis);
+        if(enc_deg<=lo_deg||enc_deg>=hi_deg)return;
+    }
+#endif
+    roll_auto_last_try[axis]=now?now:1u;
+    TT_Event ev;
+    memset(&ev,0,sizeof(ev));
+    ev.kind=0xe0u;
+    ev.selector=TT_ROLL_HOLD_START;
+    ev.axis=(uint8_t)(axis+1u);
+    ev.enabled=direction;
+    ev.attitude=hold->attitude;
+    ev.roll_hold_protocol=4u;
+    ev.roll_hold_rate_tenths=hold->rate_limit_tenths;
+    ev.roll_hold_kp_tenths=hold->kp_tenths;
+    roll_hold_request(&ev);
+}
+
+static void roll_auto_start_step(uint8_t axis,uint32_t now)
+{
+    if(!roll_auto_start_enabled||roll_auto_suppressed[axis]||roll_hold_owns_axis(axis))return;
+    if(!roll_auto_boot_ready){
+        if((uint32_t)(now-roll_auto_boot_tick)<ROLL_AUTO_BOOT_DELAY_MS)return;
+        roll_auto_boot_ready=1u;
+    }
+    if(roll_auto_last_try[axis]!=0u&&(uint32_t)(now-roll_auto_last_try[axis])<ROLL_AUTO_RETRY_MS)return;
+    roll_try_start_axis(axis,now,roll_holds[axis].saved_direction);
+}
+
+static void handle_hw_reset_button(uint32_t now)
+{
+    for(uint8_t a=0u;a<=2u;a=(uint8_t)(a+2u)){
+        RollHold *const hold=&roll_holds[a];
+        const int caged=
+#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
+            (hold->state==TT_ROLL_HOLD_ACTIVE&&hold->cage_active);
+#else
+            0;
+#endif
+        if(roll_hold_owns_axis(a)&&!caged)continue;
+        if(caged)roll_hold_exit(a,TT_ROLL_HOLD_NONE);
+        cancel_queued_axis(a,0);
+        if(dir_probe_reply[a].state==VEL_DIR_PROBE_RUNNING)VelCtrl_AbortDirectionProbeAxis(a);
+        VelCtrl_SetTargetAxis(a,0.0f);
+        VelCtrl_EnableAxis(a,0u);
+        PosCtrl_ClearDirectFaultAxis(a);
+        if(protection[a].alarm!=TT_PROTECTION_NO_ALARM){
+            protection[a].alarm=TT_PROTECTION_NO_ALARM;
+            protection[a].trip_value=0u;
+            protection_status_pending|=(uint8_t)(1u<<a);
+        }
+        if(angle_limit[a].alarm!=TT_LIMIT_NO_ALARM||angle_limit[a].recovery_armed){
+            angle_limit[a].alarm=TT_LIMIT_NO_ALARM;
+            angle_limit[a].recovery_armed=0u;
+            limit_status_pending|=(uint8_t)(1u<<a);
+        }
+        axis_state[a].last_error=0u;
+        axis_state[a].speed_stable_ms=0u;
+        hold->state=TT_ROLL_HOLD_OFF;
+        hold->reason=TT_ROLL_HOLD_NONE;
+        roll_auto_suppressed[a]=0u;
+        parameter_pending|=(uint8_t)(1u<<a);
+        roll_status_mask|=(uint8_t)(1u<<a);
+        stab_pid_status_mask|=(uint8_t)(1u<<a);
+        const uint8_t dir=(hold->saved_direction==1u||hold->saved_direction==2u)?
+            hold->saved_direction:hold->direction;
+        roll_try_start_axis(a,now,dir);
+    }
+}
+
+static void poll_hw_reset_button(uint32_t now)
+{
+    FPGA_IO_DigitalSnapshot_t digital;
+    FPGA_IO_GetDigitalSnapshot(&digital);
+    if(!digital.valid){
+        hw_reset_high_ms=0u;
+        hw_reset_low_ms=0u;
+        return;
+    }
+    if(digital.din_filtered&HW_RESET_DIN_BIT){
+        hw_reset_low_ms=0u;
+        if(hw_reset_boot_seen_idle&&!hw_reset_latched){
+            if(hw_reset_high_ms<HW_RESET_DEBOUNCE_MS)++hw_reset_high_ms;
+            if(hw_reset_high_ms>=HW_RESET_DEBOUNCE_MS){
+                hw_reset_latched=1u;
+                handle_hw_reset_button(now);
+            }
+        }
+    }else{
+        hw_reset_high_ms=0u;
+        if(hw_reset_low_ms<HW_RESET_DEBOUNCE_MS)++hw_reset_low_ms;
+        if(hw_reset_low_ms>=HW_RESET_DEBOUNCE_MS){
+            hw_reset_boot_seen_idle=1u;
+            hw_reset_latched=0u;
+        }
+    }
+}
+
 static void roll_hold_tick(uint32_t now)
 {
     for(uint8_t attitude=TT_ROLL_HOLD_ROLL;attitude<=TT_ROLL_HOLD_PITCH;++attitude){
@@ -2579,14 +2853,25 @@ static void roll_hold_tick(uint32_t now)
             roll_ready_ms[attitude]=0u;
         }
     }
+    const uint8_t lock_mask=(uint8_t)((roll_axis_locked(0u)?1u:0u)|(roll_axis_locked(2u)?4u:0u));
+    if(lock_mask!=roll_last_lock_mask){
+        roll_last_lock_mask=lock_mask;
+        stab_pid_status_mask|=0x05u;
+    }
     roll_hold_control(0u,now);
     roll_hold_control(2u,now);
+    roll_auto_start_step(0u,now);
+    roll_auto_start_step(2u,now);
 }
 
 static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Status_t *vc,
                           const PosCtrl_Status_t *pc){
     AxisState *s=&axis_state[a];const uint8_t op=c->opcode;
     if(!op)return;
+    if(a<3u&&!roll_auto_suppressed[a]){
+        roll_auto_suppressed[a]=1u;
+        stab_pid_status_mask|=(uint8_t)(1u<<a);
+    }
     if(safe_command(op)){
         if(roll_hold_owns_axis(a))roll_hold_exit(a,TT_ROLL_HOLD_NONE);
         finish_overshoot((uint8_t)a,TT_OVERSHOOT_INTERRUPTED);
@@ -2595,6 +2880,7 @@ static void apply_command(unsigned a,const TT_AxisCommand *c,const VelCtrl_Statu
     }
     else if(op==0x64){
         if(!vc->enabled){
+            if(roll_axis_locked((uint8_t)a)){reject_axis(a,LOCK_INTERLOCK_FAULT);return;}
             PosCtrl_ClearDirectFaultAxis((uint8_t)a);
             const float angle=(float)((double)FPGA_IO_ENC_Position((uint8_t)a)*360.0/33554432.0);
             PosCtrl_SetTargetPosAxis((uint8_t)a,angle);VelCtrl_SetTargetAxis((uint8_t)a,0);
@@ -2658,7 +2944,9 @@ void Binary_BeforeControlAxes(void){
                 roll_holds[a].state=TT_ROLL_HOLD_OFF;
                 roll_holds[a].reason=TT_ROLL_HOLD_NONE;
             }
+            roll_auto_suppressed[a]=1u;
             roll_status_mask|=mask;
+            stab_pid_status_mask|=mask;
         }
     }
     for(a=0;a<3;++a)if(controlled(a)&&(stop&(1u<<a))){
@@ -2671,6 +2959,13 @@ void Binary_BeforeControlAxes(void){
     monitor_angle_limit(2u);
     roll_update_standstill(0u,now);
     roll_update_standstill(2u,now);
+    for(a=0u;a<=2u;a+=2u){
+        if(!roll_hold_owns_axis(a)&&roll_axis_locked((uint8_t)a)){
+            if(axis_enabled_or_pending((uint8_t)a))stop_axis_on_lock((uint8_t)a);
+            if(dir_probe_reply[a].state==VEL_DIR_PROBE_RUNNING)VelCtrl_AbortDirectionProbeAxis((uint8_t)a);
+        }
+    }
+    poll_hw_reset_button(now);
     roll_hold_tick(now);
     if(queue_read==queue_write)return;
     e=queue[queue_read];queue_read=(uint8_t)((queue_read+1u)%COMMAND_QUEUE_SIZE);
@@ -2709,7 +3004,7 @@ void Binary_BeforeControlAxes(void){
         r->da_dir=FPGA_IO_DirectionAxis(axis,0u);
         r->meas_dir=FPGA_IO_DirectionAxis(axis,1u);
         if(e.selector==1u){
-            if(!storage_busy&&!roll_hold_owns_axis(axis)&&
+            if(!storage_busy&&!roll_hold_owns_axis(axis)&&!roll_axis_locked(axis)&&
                VelCtrl_StartDirectionProbeAxis(axis,e.direction_request_id)==0){
                 r->state=VEL_DIR_PROBE_RUNNING;
                 const uint8_t att=roll_holds[axis].attitude;
@@ -2750,7 +3045,7 @@ void Binary_BeforeControlAxes(void){
         axis_state[0].last_error=axis_state[2].last_error=0;return;}
     if(e.kind==0xd1||e.kind==0xc6||e.kind==0xd3){
         int rc=-1;if(e.axis!=1&&e.axis!=3){reject_all(1u);return;}a=e.axis-1u;
-        const int is_stab_pid=(e.kind==0xd3&&e.selector==4u);
+        const int is_stab_pid=(e.kind==0xd3&&(e.selector==4u||e.selector==5u||e.selector==6u));
         if(roll_hold_owns_axis(a)&&!is_stab_pid){reject_axis(a,ROLL_HOLD_OWNS_AXIS);return;}
         if((capture.state==1||capture.state==2)&&capture.axis==a){reject_axis(a,12u);parameter_pending|=(uint8_t)(1u<<a);return;}
         if(e.kind==0xd1&&(e.selector==6||e.selector==7)){VelCtrl_Status_t v;VelCtrl_GetStatusAxis((uint8_t)a,&v);if(v.enabled){reject_axis(a,11u);return;}}
@@ -2761,9 +3056,39 @@ void Binary_BeforeControlAxes(void){
             if(PosCtrl_DirectAxis((uint8_t)a)&&e.selector==1u){reject_axis(a,16u);return;}
             if(e.selector==1)rc=PosCtrl_SetPidPAxis((uint8_t)a,e.pid[0],e.pid[1],e.pid[2]);
             else if(e.selector==2)rc=VelCtrl_SetPidAxis((uint8_t)a,e.pid[0],e.pid[1],e.pid[2]);
-            else if(is_stab_pid){
+            else if(e.kind==0xd3&&e.selector==4u){
                 rc=VelCtrl_SetStabilizationPidAxis((uint8_t)a,e.pid[0],e.pid[1],e.pid[2]);
                 if(!rc)stab_pid_status_mask|=(uint8_t)(1u<<a);
+            }
+            else if(e.kind==0xd3&&e.selector==5u){
+                const int ok_deg=isfinite(e.pid[0])&&(e.pid[0]==0.0f||(e.pid[0]>=5.0f&&e.pid[0]<=65.0f));
+                const int ok_rec=isfinite(e.pid[1])&&(e.pid[1]==0.0f||(e.pid[1]>=1.0f&&e.pid[1]<=600.0f));
+                const int ok_auto=isfinite(e.pid[2])&&(e.pid[2]==0.0f||e.pid[2]==1.0f||e.pid[2]==2.0f);
+                if(ok_deg&&ok_rec&&ok_auto&&(e.pid[0]>=5.0f||e.pid[1]>=1.0f||e.pid[2]>=1.0f)){
+                    if(e.pid[0]>=5.0f)roll_holds[a].cage_limit_deg=(uint8_t)(e.pid[0]+0.5f);
+                    if(e.pid[1]>=1.0f)roll_holds[a].cage_recover_s=(uint16_t)(e.pid[1]+0.5f);
+                    if(e.pid[2]==1.0f){
+                        roll_auto_start_enabled=0u;
+                        stab_pid_status_mask|=0x05u;
+                    }else if(e.pid[2]==2.0f){
+                        roll_auto_start_enabled=1u;
+                        /* 勾选“上电自动进入稳台”时不立即给静止轴上电，避免调试/存 Flash 时意外启动；
+                         * 下次上电自动生效，或手动投入稳台后接管恢复重投。 */
+                        if(!roll_hold_owns_axis(0u))roll_auto_suppressed[0]=1u;
+                        if(!roll_hold_owns_axis(2u))roll_auto_suppressed[2]=1u;
+                        stab_pid_status_mask|=0x05u;
+                    }else{
+                        stab_pid_status_mask|=(uint8_t)(1u<<a);
+                    }
+                    rc=0;
+                }
+            }
+            else if(e.kind==0xd3&&e.selector==6u){
+                if(e.pid[0]==0.0f||e.pid[0]==1.0f){
+                    telemetry_1k_enabled=(uint8_t)(e.pid[0]>=0.5f?1u:0u);
+                    stab_pid_status_mask|=0x05u;
+                    rc=0;
+                }
             }
             else if(e.kind==0xd3&&e.selector==3&&PosCtrl_DirectAxis((uint8_t)a)) {
                 VelCtrl_Status_t v;VelCtrl_Config_t c;
@@ -2821,10 +3146,10 @@ static uint8_t control_board_limit_lock_mask(void)
         const int cage_upper=0;
         const int cage_lower=0;
 #endif
-        const int upper_alarm=(limit->flags&TT_LIMIT_UPPER)?
-            (limit->alarm==TT_LIMIT_UPPER_ALARM):(signed_deg>=CONTROL_BOARD_DEFAULT_LIMIT_DEG||cage_upper);
-        const int lower_alarm=(limit->flags&TT_LIMIT_LOWER)?
-            (limit->alarm==TT_LIMIT_LOWER_ALARM):(signed_deg<=-CONTROL_BOARD_DEFAULT_LIMIT_DEG||cage_lower);
+        const int upper_alarm=((limit->flags&TT_LIMIT_UPPER)?
+            (limit->alarm==TT_LIMIT_UPPER_ALARM):(signed_deg>=CONTROL_BOARD_DEFAULT_LIMIT_DEG))||cage_upper;
+        const int lower_alarm=((limit->flags&TT_LIMIT_LOWER)?
+            (limit->alarm==TT_LIMIT_LOWER_ALARM):(signed_deg<=-CONTROL_BOARD_DEFAULT_LIMIT_DEG))||cage_lower;
         if(!upper_alarm)mask|=upper_bits[idx];
         if(!lower_alarm)mask|=lower_bits[idx];
     }
@@ -2868,39 +3193,50 @@ static uint16_t build_telemetry_1k(uint32_t now,const VelCtrl_Status_t vc[3])
     return TT_TELEMETRY_1K_SIZE;
 }
 
+static uint8_t control_board_axis_stabilizing(unsigned axis,const VelCtrl_Status_t *vc)
+{
+    return (uint8_t)(roll_holds[axis].state==TT_ROLL_HOLD_ACTIVE&&vc->enabled?1u:0u);
+}
+
 static void send_control_board_status(uint32_t now,const VelCtrl_Status_t vc[3])
 {
     const int ins_due=(now-last_ins_status_tx_tick)>=CONTROL_BOARD_STATUS_INS_PERIOD_MS;
     const int net_due=(now-last_net_status_tx_tick)>=CONTROL_BOARD_STATUS_NET_PERIOD_MS;
-    /* RS422_1：每 1ms 发一帧 EB 90 31 记录帧（921600 bps，49B≈0.53ms），
-     * 每秒在同一 DMA 包尾追加 AA AA DD（合计 64B≈0.69ms）。上包未发完则本拍丢弃，
-     * 上位机通过循环计数跳变可见。 */
+    /* RS422_1：量产默认 115200 bps 仅每秒发 15B AA AA DD 状态帧；
+     * 调试开启 telemetry_1k_enabled 后动态切 921600 bps，每 1ms 发 49B EB 90 31 + 1Hz AA AA DD。 */
     if(!Uart_tx_busy(UART_NET_STATUS_PORT)){
-        uint16_t length=build_telemetry_1k(now,vc);
-        if(net_due){
-            const TT_ControlBoardStatus status={
-                .inner_enabled=(uint8_t)(vc[0].enabled?1u:0u),
-                .outer_enabled=(uint8_t)(vc[2].enabled?1u:0u),
-                .limit_lock_mask=control_board_limit_lock_mask(),
-                .inner_angle_1e4=encode_single_turn_1e4(FPGA_IO_ENC_Position(0u),bits[0]),
-                .outer_angle_1e4=encode_single_turn_1e4(FPGA_IO_ENC_Position(2u),bits[2]),
-            };
-            TT_EncodeControlBoardStatus(telemetry_packet+length,&status);
-            length=(uint16_t)(length+TT_CONTROL_BOARD_STATUS_SIZE);
-        }
-        if(Uart_try_send(UART_NET_STATUS_PORT,telemetry_packet,length)){
-            ++telemetry_counter;
+        if(telemetry_1k_applied_baud!=telemetry_1k_enabled){
+#if !defined(TT_HOST_TEST)
+            Uart_SetBaudRate(UART_NET_STATUS_PORT,telemetry_1k_enabled?921600u:115200u);
+#endif
+            telemetry_1k_applied_baud=telemetry_1k_enabled;
+        }else{
+            uint16_t length=telemetry_1k_enabled?build_telemetry_1k(now,vc):0u;
             if(net_due){
-                last_net_status_tx_tick+=CONTROL_BOARD_STATUS_NET_PERIOD_MS;
-                if(now-last_net_status_tx_tick>2000u)last_net_status_tx_tick=now;
+                const TT_ControlBoardStatus status={
+                    .inner_enabled=control_board_axis_stabilizing(0u,&vc[0]),
+                    .outer_enabled=control_board_axis_stabilizing(2u,&vc[2]),
+                    .limit_lock_mask=control_board_limit_lock_mask(),
+                    .inner_angle_1e4=encode_single_turn_1e4(FPGA_IO_ENC_Position(0u),bits[0]),
+                    .outer_angle_1e4=encode_single_turn_1e4(FPGA_IO_ENC_Position(2u),bits[2]),
+                };
+                TT_EncodeControlBoardStatus(telemetry_packet+length,&status);
+                length=(uint16_t)(length+TT_CONTROL_BOARD_STATUS_SIZE);
+            }
+            if(length>0u&&Uart_try_send(UART_NET_STATUS_PORT,telemetry_packet,length)){
+                if(telemetry_1k_enabled)++telemetry_counter;
+                if(net_due){
+                    last_net_status_tx_tick+=CONTROL_BOARD_STATUS_NET_PERIOD_MS;
+                    if(now-last_net_status_tx_tick>2000u)last_net_status_tx_tick=now;
+                }
             }
         }
     }
     if(!ins_due)return;
 
     const TT_ControlBoardStatus status={
-        .inner_enabled=(uint8_t)(vc[0].enabled?1u:0u),
-        .outer_enabled=(uint8_t)(vc[2].enabled?1u:0u),
+        .inner_enabled=control_board_axis_stabilizing(0u,&vc[0]),
+        .outer_enabled=control_board_axis_stabilizing(2u,&vc[2]),
         .limit_lock_mask=control_board_limit_lock_mask(),
         .inner_angle_1e4=encode_single_turn_1e4(FPGA_IO_ENC_Position(0u),bits[0]),
         .outer_angle_1e4=encode_single_turn_1e4(FPGA_IO_ENC_Position(2u),bits[2]),
@@ -3134,8 +3470,16 @@ static void after_control(int legacy_debug){
         }
         if(stab_pid_status_mask&&!Uart_tx_busy(UART_DEBUG_PORT)){
             const unsigned axis=(stab_pid_status_mask&1u)?0u:2u;
-            TT_StabPidStatus s={.axis=(uint8_t)axis,.revision=axis_state[axis].revision};
-            VelCtrl_GetStabilizationPidAxis((uint8_t)axis,&s.kp,&s.ki,&s.kd,&s.custom);
+            TT_StabPidStatus s={.axis=(uint8_t)axis,.cage_limit_deg=(uint8_t)(roll_hold_cage_limit_deg(axis)+0.5f),
+                .cage_recover_s=(uint16_t)(roll_hold_cage_recover_ms(axis)/1000u),.revision=axis_state[axis].revision};
+            uint8_t custom_flag=0u;
+            VelCtrl_GetStabilizationPidAxis((uint8_t)axis,&s.kp,&s.ki,&s.kd,&custom_flag);
+            s.custom=(uint8_t)((custom_flag?TT_STAB_PID_FLAG_CUSTOM:0u)|
+                (roll_auto_start_enabled?TT_STAB_PID_FLAG_AUTO_START:0u)|
+                ((roll_auto_start_enabled&&!roll_auto_suppressed[axis]&&!roll_hold_owns_axis(axis))?TT_STAB_PID_FLAG_AUTO_WAITING:0u)|
+                (roll_axis_locked((uint8_t)axis)?TT_STAB_PID_FLAG_AXIS_LOCKED:0u)|
+                ((roll_auto_start_enabled&&roll_auto_suppressed[axis])?TT_STAB_PID_FLAG_AUTO_SUPPRESSED:0u)|
+                (telemetry_1k_enabled?TT_STAB_PID_FLAG_TELEMETRY_1K:0u));
             TT_EncodeStabPidStatus(stab_pid_status_frame,&s);
             if(Uart_try_send(UART_DEBUG_PORT,stab_pid_status_frame,TT_STAB_PID_STATUS_SIZE)){
                 stab_pid_status_mask&=(uint8_t)~(1u<<axis);

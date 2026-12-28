@@ -213,13 +213,22 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     float value;std::memcpy(&value,&bits,sizeof(value));return double(value);
                 };
                 const double kp=readFloat(8),ki=readFloat(12),kd=readFloat(16);
-                if((data[6]!=0&&data[6]!=2)||data[7]>1||data[22]!=0||
+                if((data[6]!=0&&data[6]!=2)||(data[7]&~0x3fu)!=0||(data[22]!=0&&(data[22]<5||data[22]>65))||
                    !std::isfinite(kp)||!std::isfinite(ki)||!std::isfinite(kd)){
                     drop(1);continue;
                 }
-                p.stabPid.axis=data[6];p.stabPid.custom=data[7]!=0;
+                p.stabPid.axis=data[6];
+                p.stabPid.custom=(data[7]&0x01u)!=0;
+                p.stabPid.autoStartEnabled=(data[7]&0x02u)!=0;
+                p.stabPid.autoStartWaiting=(data[7]&0x04u)!=0;
+                p.stabPid.axisLocked=(data[7]&0x08u)!=0;
+                p.stabPid.autoStartSuppressed=(data[7]&0x10u)!=0;
+                p.stabPid.telemetry1kEnabled=(data[7]&0x20u)!=0;
+                p.stabPid.cageLimitDeg=data[22]>=5?data[22]:25;
+                const quint16 recS=qFromLittleEndian<quint16>(data+20);
+                p.stabPid.cageRecoverSeconds=(recS>=1&&recS<=600)?recS:60;
                 p.stabPid.kp=kp;p.stabPid.ki=ki;p.stabPid.kd=kd;
-                p.stabPid.revision=qFromLittleEndian<quint16>(data+20);
+                p.stabPid.revision=recS;
                 p.kind=Packet::StabPid;++m_stats.parameterFrames;
             }else if(type==0xe6){
                 const auto *data=reinterpret_cast<const uchar *>(raw.constData());
@@ -293,7 +302,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                     d.rateLimitDps=rateTenths/10.0;
                     if(tuning)d.tuning.rateTenths=rateTenths;
                 }else if(d.extendedRange){drop(1);continue;}
-                if(d.state>2||d.reason>10||(d.flags&~knownFlags)||d.direction>2||
+                if(d.state>2||d.reason>11||(d.flags&~knownFlags)||d.direction>2||
                    !std::isfinite(d.rollDeg)||!std::isfinite(d.commandDps)){
                     drop(1);continue;
                 }
@@ -763,9 +772,10 @@ QString rejectionCodeText(quint8 code) {
     if(code==20)return QStringLiteral("20 · 限位位置反馈中断");
     if(code==21)return QStringLiteral("21 · 本轴防护已触发，请查看防护报警");
     if(code==22)return QStringLiteral("22 · DA 与测角方向不匹配，已禁止重新使能");
-    if(code==24)return QStringLiteral("24 · 正反馈/方向反了急停保护（80ms已撤使能）");
     if(code==23)return QStringLiteral("23 · 横滚稳定联锁禁止本轴指令");
-    if(code==24)return QStringLiteral("24 · 横滚稳定保护停车");
+    if(code==24)return QStringLiteral("24 · 稳台保护停车");
+    if(code==25)return QStringLiteral("25 · 机构已锁紧（CH0 DIN1=0 / CH2 DIN5=0），已禁止使能");
+    if(code==26)return QStringLiteral("26 · 正反馈/方向反了急停保护（已撤使能）");
     return QString::number(code);
 }
 QString statusText(quint8 s) {
@@ -805,6 +815,18 @@ QByteArray buildDirectPositionPid(double p,double i,double d,QString *error){
 QByteArray buildStabilizationVelocityPid(int axis,double p,double i,double d,QString *error){
     QByteArray b=buildFinePid(axis,false,p,i,d,error);
     if(!b.isEmpty()){b[7]=4;b[23]=char(sum(b,2,23));}return b;
+}
+QByteArray buildStabilizationCageLimit(int axis,double deg,double recoverSeconds,QString *error,int autoStartCmd){
+    if(autoStartCmd<0||autoStartCmd>2){if(error)*error=QStringLiteral("上电自动稳台指令无效");return {};}
+    if(deg!=0.0&&(deg<5.0||deg>65.0)){if(error)*error=QStringLiteral("稳台软限位回零角须在 5° ~ 65° 之间");return {};}
+    if(recoverSeconds!=0.0&&(recoverSeconds<1.0||recoverSeconds>600.0)){if(error)*error=QStringLiteral("稳台软限位恢复时间须在 1 ~ 600 s 之间");return {};}
+    if(deg==0.0&&recoverSeconds==0.0&&autoStartCmd==0){if(error)*error=QStringLiteral("未指定稳台配置项");return {};}
+    QByteArray b=buildFinePid(axis,false,deg,recoverSeconds,double(autoStartCmd),error);
+    if(!b.isEmpty()){b[7]=5;b[23]=char(sum(b,2,23));}return b;
+}
+QByteArray buildTelemetry1kSwitch(bool enabled,QString *error){
+    QByteArray b=buildFinePid(1,false,enabled?1.0:0.0,0.0,0.0,error);
+    if(!b.isEmpty()){b[7]=6;b[23]=char(sum(b,2,23));}return b;
 }
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error){
     if(error)error->clear();double high=parameter==1?2000:((parameter==4||parameter==6)?10000000:100000);

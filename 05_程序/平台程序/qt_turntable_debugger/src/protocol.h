@@ -135,12 +135,12 @@ enum RollHoldStatusFlag : quint8 {
 constexpr int RollHoldDefaultRateTenths=10;
 constexpr int RollHoldLegacyMaxRateTenths=50;
 constexpr int RollHoldV3MaxRateTenths=100;
-constexpr int RollHoldMaxRateTenths=500;
+constexpr int RollHoldMaxRateTenths=2000;
 constexpr int RollHoldDefaultKpTenths=10;
 constexpr int RollHoldLegacyMaxKpTenths=20;
 constexpr int RollHoldV3MaxKpTenths=100;
-constexpr int RollHoldMaxKpTenths=500;
-constexpr int RollHoldTuningMaxTenths=500;
+constexpr int RollHoldMaxKpTenths=1000;
+constexpr int RollHoldTuningMaxTenths=5000;
 constexpr int RollHoldPreviewMaxMs=20;
 constexpr int RollHoldDefaultEngageSpeedTenths=50;
 constexpr int RollHoldMaxEngageSpeedTenths=500;
@@ -186,6 +186,13 @@ struct DigitalIoStatus {
 struct StabPidStatus {
     quint8 axis=0; // 0=CH0, 2=CH2
     bool custom=false; // true=已独立设置稳台速度环 PID，false=沿用运动控制速度环 PID
+    quint8 cageLimitDeg=25; // 稳台软限位回零角（°），默认 25°
+    quint16 cageRecoverSeconds=60; // 稳台软限位自动恢复时间（s），默认 60s
+    bool autoStartEnabled=false; // 上电自动稳台统一开关（已开启）
+    bool autoStartWaiting=false; // 本轴正等待惯导/解锁以自动进入稳台
+    bool axisLocked=false; // 本轴机械锁紧有效（CH0 DIN1=0 / CH2 DIN5=0）
+    bool autoStartSuppressed=false; // 本轴自动稳台已被人工退出/硬故障暂停
+    bool telemetry1kEnabled=false; // RS422-1 1kHz 高速记录输出开关（上电默认关闭）
     double kp=0,ki=0,kd=0;
     quint16 revision=0;
 };
@@ -262,6 +269,8 @@ QByteArray buildPid(int axis,bool positionLoop,double p,double i,double d,QStrin
 QByteArray buildFinePid(int axis,bool positionLoop,double p,double i,double d,QString *error);
 QByteArray buildDirectPositionPid(double p,double i,double d,QString *error);
 QByteArray buildStabilizationVelocityPid(int axis,double p,double i,double d,QString *error);
+QByteArray buildStabilizationCageLimit(int axis,double deg,double recoverSeconds,QString *error,int autoStartCmd=0);
+QByteArray buildTelemetry1kSwitch(bool enabled,QString *error);
 QByteArray buildMotionParameter(int axis,int parameter,double value,QString *error);
 QByteArray buildDebugSwitch(bool enabled,int rate);
 QByteArray buildParameterQuery(int axis);

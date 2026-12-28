@@ -285,3 +285,16 @@ void UART4_IRQHandler(void)  { Uart_rxIdle_handler(Uart4); }
 void UART5_IRQHandler(void)  { Uart_rxIdle_handler(Uart5); }
 void USART6_IRQHandler(void) { Uart_rxIdle_handler(Uart6); }
 void UART7_IRQHandler(void)  { Uart_rxIdle_handler(Uart7); }
+
+void Uart_SetBaudRate(UartType uartType, uint32_t baudRate)
+{
+    if (uartType >= Uart_Number || baudRate == 0u) return;
+    UART_HandleTypeDef *huart = m_huart[uartType];
+    if (huart->Init.BaudRate == baudRate) return;
+    huart->Init.BaudRate = baudRate;
+    const uint32_t pclk = (huart->Instance == USART1 || huart->Instance == USART6)
+        ? HAL_RCC_GetPCLK2Freq() : HAL_RCC_GetPCLK1Freq();
+    CLEAR_BIT(huart->Instance->CR1, USART_CR1_UE);
+    huart->Instance->BRR = UART_DIV_SAMPLING16(pclk, baudRate, UART_PRESCALER_DIV1);
+    SET_BIT(huart->Instance->CR1, USART_CR1_UE);
+}

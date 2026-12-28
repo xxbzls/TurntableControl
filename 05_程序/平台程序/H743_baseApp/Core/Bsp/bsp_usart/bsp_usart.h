@@ -56,5 +56,7 @@ uint16_t Uart_rxData_get(UartType uartType, uint8_t *buf, uint16_t maxBufLen);
 /* 主动从循环DMA接收缓存提取已到达字节入队（内部关中断互斥，可在TIM1控制中断调用，
  * 无需等待UART IDLE即可立即获取已收完的惯导帧）。 */
 void Uart_rxPoll(UartType uartType);
+/* 在发送空闲时动态切换指定串口波特率（用于 RS422-1 在 115200 与 921600 之间切换）。 */
+void Uart_SetBaudRate(UartType uartType, uint32_t baudRate);
 
 #endif /* __BSP_USART_H */

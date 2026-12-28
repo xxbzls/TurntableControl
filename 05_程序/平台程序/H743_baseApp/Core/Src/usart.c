@@ -194,8 +194,8 @@ void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-  /* RS422-1：921600 bps，1000Hz EB 90 31 记录帧 + 1Hz AA AA DD 控制板状态帧。 */
-  huart1.Init.BaudRate = 921600;
+  /* RS422-1：量产默认 115200 bps（仅 1Hz AA AA DD 发网口板）；调试开启 1kHz 时动态切 921600。 */
+  huart1.Init.BaudRate = 115200;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;

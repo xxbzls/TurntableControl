@@ -1540,6 +1540,31 @@ private slots:
         setAxisAngle(0,10.0);setAxisAngle(2,350.0);
         uartNetTx.clear();
         uint8_t seq=0u;
+        /* 量产默认关闭 1kHz EB 90 31，仅发送 1Hz AA AA DD 状态帧。 */
+        for(int i=0;i<1100;++i){
+            Binary_UpdateInsFrame(1.5f,-2.25f,gyro,4,++seq,appTick+1u);
+            axesFunctionCycle();
+        }
+        int default1k=0,defaultBoard=0;
+        for(int pos=0;pos+int(TT_CONTROL_BOARD_STATUS_SIZE)<=uartNetTx.size();){
+            const auto b=[&](int k){return quint8(uartNetTx[pos+k]);};
+            if(pos+int(TT_TELEMETRY_1K_SIZE)<=uartNetTx.size()&&b(0)==0xEBu&&b(1)==0x90u&&b(2)==TT_TELEMETRY_1K_TYPE){
+                ++default1k;pos+=int(TT_TELEMETRY_1K_SIZE);continue;
+            }
+            if(b(0)==0xAAu&&b(1)==0xAAu&&b(2)==0xDDu){++defaultBoard;pos+=int(TT_CONTROL_BOARD_STATUS_SIZE);continue;}
+            ++pos;
+        }
+        QCOMPARE(default1k,0);
+        QVERIFY(defaultBoard>=1);
+
+        /* 调试开启 1kHz 开关（D3 sel=6）后，每 1ms 发送 EB 90 31 并附带 1Hz AA AA DD。 */
+        QString err;
+        const auto enable1k=tt::buildTelemetry1kSwitch(true,&err);
+        QVERIFY(err.isEmpty());
+        uartNetTx.clear();
+        receiveControl(enable1k);
+        axesFunctionCycle();
+        uartNetTx.clear();
         for(int i=0;i<1100;++i){
             Binary_UpdateInsFrame(1.5f,-2.25f,gyro,4,++seq,appTick+1u);
             axesFunctionCycle();

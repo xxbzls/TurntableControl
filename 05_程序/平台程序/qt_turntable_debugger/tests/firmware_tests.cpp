@@ -341,6 +341,7 @@ private slots:
     void displayFrameRoundtripAndChecksums();
     void displayAverageIsWrapSafeAndOutputOnly();
     void controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits();
+    void hardwareResetButtonDebouncesAndRecoversStabilization();
     void init(){PIDFlashMock_Reset();rx.clear();tx.clear();insStatusTx.clear();netStatusTx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;fpgaFault=uartBusy=false;uartStartFailures=0;digitalSnapshot={};enablePending.fill(false);deferEnable.fill(false);fpgaZeroCalls.fill(0);velocityRebaseCalls.fill(0);positionRebaseCalls.fill(0);stopFaultCalls.fill(0);daDirection=defaultDaDirection;measurementDirection=defaultMeasurementDirection;directionSafeDac.fill(0);directionDacWrites.fill(0);Binary_Init();}
     void pidStorageOnlineSaveAndBootLoad();
     void directionFlashSaveAndBootLoad();
@@ -453,7 +454,7 @@ private slots:
 void FirmwareTests::digitalStatusReadbackIsPassiveAndCoalesced(){
     const auto query=tt::buildDigitalStatusQuery();
     const auto priorEnableCalls=enableCalls;
-    digitalSnapshot={0x29u,0x16u,0x32u,1u};
+    digitalSnapshot={0x2bu,0x14u,0x32u,1u};
     velocity0.enabled=velocity.enabled=1u;
     velocity0.target_set=.2f;
     velocity.target_set=-.3f;
@@ -474,8 +475,8 @@ void FirmwareTests::digitalStatusReadbackIsPassiveAndCoalesced(){
     QCOMPARE(replies.size(),1);
     const auto first=replies.front();
     QVERIFY(first.tick>1u&&first.tick<=tick);
-    QCOMPARE(first.dinFiltered,quint8(0x29));
-    QCOMPARE(first.dinActive,quint8(0x16));
+    QCOMPARE(first.dinFiltered,quint8(0x2b));
+    QCOMPARE(first.dinActive,quint8(0x14));
     QCOMPARE(first.doutApplied,quint8(0x32));
     QVERIFY(first.valid);
 
@@ -2517,7 +2518,8 @@ void FirmwareTests::attitudeHoldAppliesWideLimitsAndReportsInertialAttitude(){
     for(int n=0;n<110;++n)insTick();
     for(int offset:{10,12}){
         auto invalid=start0;
-        qToLittleEndian<quint16>(501,reinterpret_cast<uchar*>(invalid.data()+offset));
+        const quint16 tooHigh=offset==10?quint16(tt::RollHoldMaxRateTenths+1):quint16(tt::RollHoldMaxKpTenths+1);
+        qToLittleEndian<quint16>(tooHigh,reinterpret_cast<uchar*>(invalid.data()+offset));
         invalid[14]=char(tt::sum(invalid,2,14));
         insTick(invalid);
         QCOMPARE(velocity0.enabled,quint8(0));
@@ -3228,6 +3230,7 @@ void FirmwareTests::controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits(
 
     // Debug port (RS422_2) busy must never block RS422_3 (100 Hz) or RS422_1 (1 Hz) status output.
     uartBusy=true;
+    // Ordinary motion enable (not stabilizing) must report 0 on bytes 3 & 4.
     velocity0.enabled=1;
     velocity.enabled=0;
     // Inner CH0 = 2.0000 deg (e.g. 365 deg minus 3 deg mechanical zero wrapped to [0, 360)),
@@ -3241,36 +3244,48 @@ void FirmwareTests::controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits(
         Binary_AfterControlAxes();
     }
     QCOMPARE(insStatusTx.size(),100*int(TT_CONTROL_BOARD_STATUS_SIZE));
-    // RS422_1: 1000 x EB 90 31 (49 B) per second, one AA AA DD appended to the 1 s packet.
-    QCOMPARE(netStatusTx.size(),1000*int(TT_TELEMETRY_1K_SIZE)+int(TT_CONTROL_BOARD_STATUS_SIZE));
-    QCOMPARE(quint8(netStatusTx[0]),quint8(0xeb));
-    QCOMPARE(quint8(netStatusTx[1]),quint8(0x90));
-    QCOMPARE(quint8(netStatusTx[4]),quint8(0));
-    QCOMPARE(quint8(netStatusTx[int(TT_TELEMETRY_1K_SIZE)+4]),quint8(1));
+    // RS422_1: production default disables 1 kHz EB 90 31 and emits only 1 Hz AA AA DD (15 B).
+    QCOMPARE(netStatusTx.size(),int(TT_CONTROL_BOARD_STATUS_SIZE));
     const QByteArray firstIns=insStatusTx.left(int(TT_CONTROL_BOARD_STATUS_SIZE));
     const QByteArray firstNet=netStatusTx.right(int(TT_CONTROL_BOARD_STATUS_SIZE));
     parse(firstIns);
     QCOMPARE(firstNet,firstIns);
-    QCOMPARE(quint8(firstIns[3]),quint8(1));
+    QCOMPARE(quint8(firstIns[3]),quint8(0));
     QCOMPARE(quint8(firstIns[4]),quint8(0));
     // All four +/-25 deg limits OK (bits 0..3 = 1), both locks unlocked (bits 4..5 = 1) -> 0x3F.
     QCOMPARE(quint8(firstIns[5]),quint8(0x3f));
     QVERIFY(qAbs(readI32(firstIns,6)-20000)<=1);
     QVERIFY(qAbs(readI32(firstIns,10)-3580000)<=1);
 
+    // Engage stabilization on CH0 -> byte3 becomes 1 while CH2 remains 0.
+    velocity0.enabled=0;
+    velocity.enabled=0;
+    for(int n=0;n<110;++n)attitudeTick(0.5f,0.0f,3u);
+    attitudeTick(0.5f,0.0f,3u,tt::buildRollHold(TT_ROLL_HOLD_START,1,0));
+    QVERIFY(velocity0.enabled);
+    insStatusTx.clear();
+    const quint32 nextSlot=((tick/10u)+1u)*10u;
+    while(tick<nextSlot)attitudeTick(0.5f,0.0f,3u);
+    QCOMPARE(insStatusTx.size(),int(TT_CONTROL_BOARD_STATUS_SIZE));
+    parse(insStatusTx);
+    QCOMPARE(quint8(insStatusTx[3]),quint8(1));
+    QCOMPARE(quint8(insStatusTx[4]),quint8(0));
+
     // Check near-360 wrap (must emit 0, never 3600000), +/-25 deg limit alarm bits, and lock bits.
+    // Stop CH0 stabilization; ordinary motion enable on CH2 still reports byte4 = 0.
+    attitudeTick(0.5f,0.0f,3u,tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
     insStatusTx.clear();
     velocity0.enabled=0;
     velocity.enabled=1;
     encoders[0].position=(1u<<25)-1u; // 359.999989 deg -> wraps to 0.0000 deg, within +/-25 deg.
     setPosition(2,25.5); // Outer CH2 >= +25 deg -> outer upper limit triggered (bit2 = 0).
     digitalSnapshot={uint8_t(1u<<1),0u,0u,1u}; // DIN1=1 (inner unlocked), DIN5=0 (outer locked)
-    tick=1010;
+    tick+=10u;
     Binary_AfterControlAxes();
     QCOMPARE(insStatusTx.size(),int(TT_CONTROL_BOARD_STATUS_SIZE));
     parse(insStatusTx);
     QCOMPARE(quint8(insStatusTx[3]),quint8(0));
-    QCOMPARE(quint8(insStatusTx[4]),quint8(1));
+    QCOMPARE(quint8(insStatusTx[4]),quint8(0));
     // bit0=1 (inner upper ok), bit1=1 (inner lower ok), bit2=0 (outer upper alarm),
     // bit3=1 (outer lower ok), bit4=1 (inner unlocked), bit5=0 (outer locked) -> 0x1b.
     QCOMPARE(quint8(insStatusTx[5]),quint8(0x1b));
@@ -3282,7 +3297,7 @@ void FirmwareTests::controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits(
     setPosition(0,334.5);
     setPosition(2,334.0);
     digitalSnapshot={0u,0u,0u,1u}; // Both locked (bits 4..5 = 0).
-    tick=1020;
+    tick+=10u;
     Binary_AfterControlAxes();
     QCOMPARE(insStatusTx.size(),int(TT_CONTROL_BOARD_STATUS_SIZE));
     parse(insStatusTx);
@@ -3291,6 +3306,49 @@ void FirmwareTests::controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits(
     QCOMPARE(quint8(insStatusTx[5]),quint8(0x05));
     QVERIFY(qAbs(readI32(insStatusTx,6)-3345000)<=1);
     QVERIFY(qAbs(readI32(insStatusTx,10)-3340000)<=1);
+}
+
+void FirmwareTests::hardwareResetButtonDebouncesAndRecoversStabilization(){
+    // DIN1=1 (CH0 unlocked), DIN5=1 (CH2 unlocked), DIN3=0 (reset switch NC idle).
+    const uint8_t idleMask=uint8_t((1u<<1)|(1u<<5));
+    const uint8_t resetMask=uint8_t(idleMask|(1u<<3));
+
+    // 1) Stuck-high DIN3 from boot (disconnected switch) must NOT trigger reset.
+    digitalSnapshot={resetMask,0u,0u,1u};
+    for(int n=0;n<120;++n)attitudeTick(0.5f,0.0f,3u);
+    // Start CH0 stabilization manually to record its direction in RAM.
+    attitudeTick(0.5f,0.0f,3u,tt::buildRollHold(TT_ROLL_HOLD_START,1,0));
+    QVERIFY(velocity0.enabled);
+
+    // 2) Lock CH0 (DIN1=0) -> stabilization exits cleanly, no watchdog latched.
+    digitalSnapshot={uint8_t(1u<<5),0u,0u,1u};
+    attitudeTick(0.5f,0.0f,3u);
+    QCOMPARE(velocity0.enabled,quint8(0));
+    QCOMPARE(velocity0.watchdog,quint8(0));
+
+    // 3) Unlock CH0 and hold idle DIN3=0 for 50 ms so boot_seen_idle latches.
+    digitalSnapshot={idleMask,0u,0u,1u};
+    for(int n=0;n<50;++n)attitudeTick(0.5f,0.0f,3u);
+    QCOMPARE(velocity0.enabled,quint8(0));
+
+    // 4) Short 40 ms glitch on DIN3=1 must NOT trigger reset.
+    digitalSnapshot={resetMask,0u,0u,1u};
+    for(int n=0;n<40;++n)attitudeTick(0.5f,0.0f,3u);
+    QCOMPARE(velocity0.enabled,quint8(0));
+    digitalSnapshot={idleMask,0u,0u,1u};
+    attitudeTick(0.5f,0.0f,3u);
+
+    // 5) Continuous 50 ms DIN3=1 triggers reset and automatically re-engages CH0 stabilization.
+    digitalSnapshot={resetMask,0u,0u,1u};
+    for(int n=0;n<50;++n)attitudeTick(0.5f,0.0f,3u);
+    QCOMPARE(velocity0.enabled,quint8(1));
+    QCOMPARE(velocity0.watchdog,quint8(0));
+
+    // 6) While DIN3 remains held high, stopping CH0 must NOT re-trigger until DIN3 returns low.
+    attitudeTick(0.5f,0.0f,3u,tt::buildRollHold(TT_ROLL_HOLD_STOP,0,0));
+    QCOMPARE(velocity0.enabled,quint8(0));
+    for(int n=0;n<60;++n)attitudeTick(0.5f,0.0f,3u);
+    QCOMPARE(velocity0.enabled,quint8(0));
 }
 
 QTEST_GUILESS_MAIN(FirmwareTests)

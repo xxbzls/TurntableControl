@@ -197,11 +197,11 @@ void ProtocolTests::rollHoldRequestVectors(){
     QVERIFY(tt::buildRollHold(2,0,0,tt::RollHoldPitch).isEmpty());
     QVERIFY(tt::buildRollHold(1,2,0,2).isEmpty());
     QVERIFY(tt::buildRollHold(1,2,0,tt::RollHoldRoll,-1).isEmpty());
-    QVERIFY(tt::buildRollHold(1,2,0,tt::RollHoldRoll,501).isEmpty());
+    QVERIFY(tt::buildRollHold(1,2,0,tt::RollHoldRoll,tt::RollHoldMaxRateTenths+1).isEmpty());
     QVERIFY(tt::buildRollHold(0,0,2,tt::RollHoldRoll,10).isEmpty());
     QVERIFY(tt::buildRollHold(2,0,0,tt::RollHoldRoll,10).isEmpty());
     QVERIFY(tt::buildRollHold(1,1,0,tt::RollHoldRoll,1,-1).isEmpty());
-    QVERIFY(tt::buildRollHold(1,1,0,tt::RollHoldRoll,1,501).isEmpty());
+    QVERIFY(tt::buildRollHold(1,1,0,tt::RollHoldRoll,1,tt::RollHoldMaxKpTenths+1).isEmpty());
     QVERIFY(tt::buildRollHold(0,0,2,tt::RollHoldRoll,0,10).isEmpty());
     QVERIFY(tt::buildRollHold(2,0,0,tt::RollHoldRoll,0,10).isEmpty());
 }
@@ -272,7 +272,7 @@ void ProtocolTests::rollHoldTuningRequestVectors(){
         auto invalid=tuning;
         invalid.*field=-1;
         QVERIFY(tt::buildRollHoldTuningUpdate(2,invalid).isEmpty());
-        invalid.*field=501;
+        invalid.*field=tt::RollHoldTuningMaxTenths+1;
         QVERIFY(tt::buildRollHoldTuningUpdate(2,invalid).isEmpty());
     }
     tuning.rateTenths=0;
@@ -331,7 +331,7 @@ void ProtocolTests::rollHoldTuningStatusAndRecovery(){
     auto badChecksum=frame;
     badChecksum[20]=char(3);
     auto badSlew=frame;
-    qToLittleEndian<quint16>(501,reinterpret_cast<uchar *>(badSlew.data()+33));
+    qToLittleEndian<quint16>(tt::RollHoldTuningMaxTenths+1,reinterpret_cast<uchar *>(badSlew.data()+33));
     badSlew[35]=char(tt::sum(badSlew,2,35));
     const auto wide=QByteArray::fromHex("a5a5e1041c00010078563412000020c00000003e047b02f401f4019f");
     const auto previewRejected=QByteArray::fromHex("a5a5e1062500010078563412000020c00000003e04fb020201c3010000000000000000141b");
@@ -449,7 +449,8 @@ void ProtocolTests::rollHoldStatusAndRecovery(){
     }
     for(int field:{23,25}){
         auto tooHigh=wide;
-        qToLittleEndian<quint16>(501,reinterpret_cast<uchar*>(tooHigh.data()+field));
+        const quint16 over=field==23?quint16(tt::RollHoldMaxKpTenths+1):quint16(tt::RollHoldMaxRateTenths+1);
+        qToLittleEndian<quint16>(over,reinterpret_cast<uchar*>(tooHigh.data()+field));
         tooHigh[27]=char(tt::sum(tooHigh,2,27));
         tt::Parser parser;
         QVERIFY(parser.feed(tooHigh).isEmpty());

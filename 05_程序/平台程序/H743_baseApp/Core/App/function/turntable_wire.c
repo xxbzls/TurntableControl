@@ -422,8 +422,8 @@ void TT_EncodeStabPidStatus(uint8_t out[TT_STAB_PID_STATUS_SIZE],const TT_StabPi
     put_le16(out+4,TT_STAB_PID_STATUS_SIZE);
     out[6]=s->axis;out[7]=s->custom;
     put_float(out+8,s->kp);put_float(out+12,s->ki);put_float(out+16,s->kd);
-    put_le16(out+20,(uint16_t)s->revision);
-    out[22]=0u;
+    put_le16(out+20,s->cage_recover_s);
+    out[22]=s->cage_limit_deg;
     out[23]=sum(out,2u,23u);
 }
 

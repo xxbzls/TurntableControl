@@ -14,7 +14,7 @@
 #define TT_ROLL_HOLD_FAST_SETTLE 0 /* Braking-limited attitude law with a settable acceleration. */
 #endif
 #ifndef TT_ROLL_HOLD_ACCEL_DPS2
-#define TT_ROLL_HOLD_ACCEL_DPS2 50.0f /* Upper bound; the axis acceleration setting still applies. */
+#define TT_ROLL_HOLD_ACCEL_DPS2 500.0f /* Upper bound; the axis acceleration setting still applies. */
 #endif
 #ifndef TT_ROLL_HOLD_SPLIT_BRAKE
 #define TT_ROLL_HOLD_SPLIT_BRAKE 0

@@ -113,7 +113,8 @@ const QStringList rollHoldReasons={QString(),QStringLiteral("惯导未就绪"),Q
     QStringLiteral("执行轴反馈失效"),QStringLiteral("主板不支持所请求的稳定控制"),
     QStringLiteral("另一轴已在使用此惯导姿态分量"),
     QStringLiteral("编码器角超出 ±25° 工作区，拒绝投入（请先修机械零位，并把框架置于 ±25° 内）"),
-    QStringLiteral("⚠ 超 ±25° 限位 · 编码器归零保持中（回到零位且惯导在 ±25° 内持续 60 s 后自动恢复稳定）")};
+    QStringLiteral("⚠ 超 ±25° 限位 · 编码器归零保持中（回到零位且惯导在 ±25° 内持续 60 s 后自动恢复稳定）"),
+    QStringLiteral("机构已锁紧（CH0 DIN1=0 / CH2 DIN5=0），禁止稳台")};
 const QStringList rollNavigationStates={QStringLiteral("准备"),QStringLiteral("粗对准"),QStringLiteral("精对准"),
     QStringLiteral("自主"),QStringLiteral("组合")};
 const QStringList flashSections={QString(),QStringLiteral("PID"),QStringLiteral("机械零位"),
@@ -236,6 +237,10 @@ void MainWindow::buildUi() {
     m_protectionAlarm=new QLabel;m_protectionAlarm->setObjectName("protectionAlarm");
     m_protectionAlarm->setWordWrap(true);m_protectionAlarm->setStyleSheet("color:#b0302a;font-weight:700");
     outer->addWidget(m_protectionAlarm);m_protectionAlarm->hide();
+    m_rollHoldCageBanner=new QLabel;m_rollHoldCageBanner->setObjectName("rollHoldCageBanner");
+    m_rollHoldCageBanner->setWordWrap(true);
+    m_rollHoldCageBanner->setStyleSheet("background:#fff3cd;color:#9a3412;border:1px solid #f59e0b;border-radius:4px;padding:6px 10px;font-weight:700;");
+    outer->addWidget(m_rollHoldCageBanner);m_rollHoldCageBanner->hide();
     auto *operationBar=new QWidget;operationBar->setObjectName("operationBar");
     auto *operations=new QHBoxLayout(operationBar);operations->setContentsMargins(0,2,0,2);outer->addWidget(operationBar);
     m_axisTabs=new QTabBar;m_axisTabs->setObjectName("axisSections");
@@ -262,7 +267,7 @@ void MainWindow::buildUi() {
     rollHoldPageLayout->addWidget(buildRollHoldPanel());
     m_controlTabs->addTab(m_rollHoldControlPage,QStringLiteral("稳台"));
     m_angleLimitTabIndex=m_controlTabs->count();
-    addScroll(buildAngleLimitTab(),QStringLiteral("零位与防护"));
+    addScroll(buildAngleLimitTab(),QStringLiteral("限位与防护"));
     addScroll(buildRateTestTab(),QStringLiteral("采样记录"));
     // Regular commands still use the confirmed protocol defaults from these controls.
     auto *contractControls=buildContractTab();
@@ -326,7 +331,28 @@ void MainWindow::buildUi() {
     diagnosticLayout->addWidget(diagnosticViews,1);views->addTab(diagnostics,QStringLiteral("跟踪诊断"));
     connect(diagnosticMode,QOverload<int>::of(&QComboBox::currentIndexChanged),diagnosticViews,&QStackedWidget::setCurrentIndex);
     auto *support=new QTabWidget;views->addTab(support,QStringLiteral("通信日志"));auto *logPage=new QWidget;auto *logLayout=new QVBoxLayout(logPage);
-    views->addTab(new TelemetryRecorder(this),QStringLiteral("高速记录 (RS422-1)"));
+    auto *telemetryPage=new QWidget;
+    auto *telemetryLayout=new QVBoxLayout(telemetryPage);
+    telemetryLayout->setContentsMargins(0,0,0,0);
+    telemetryLayout->setSpacing(4);
+    auto *telemetryCtrl=new QHBoxLayout;
+    telemetryCtrl->setContentsMargins(6,4,6,0);
+    m_telemetry1kSwitch=new QCheckBox(QStringLiteral("开启主板 RS422-1 1kHz 高速记录（调试切 921600；量产默认关闭，115200 仅发 1Hz 状态帧）"));
+    m_telemetry1kSwitch->setObjectName("telemetry1kSwitch");
+    m_telemetry1kSwitch->setEnabled(false);
+    m_telemetry1kSwitch->setToolTip(QStringLiteral("通过 RS422-2 通知主板开启/关闭 RS422-1 的 1kHz EB 90 31 数据记录帧。量产重启默认关闭，不存 Flash；RS422-1 的 1Hz AA AA DD 状态帧和 RS422-3 惯导通信始终正常发送。"));
+    telemetryCtrl->addWidget(m_telemetry1kSwitch);
+    telemetryCtrl->addStretch(1);
+    telemetryLayout->addLayout(telemetryCtrl);
+    telemetryLayout->addWidget(new TelemetryRecorder(this),1);
+    connect(m_telemetry1kSwitch,&QCheckBox::toggled,this,[this](bool checked){
+        QString err;
+        const auto frame=tt::buildTelemetry1kSwitch(checked,&err);
+        if(frame.isEmpty()){log(err);return;}
+        send(frame,checked?QStringLiteral("开启主板 RS422-1 1kHz 高速记录输出（仅本次上电生效）")
+                          :QStringLiteral("关闭主板 RS422-1 1kHz 高速记录输出"));
+    });
+    views->addTab(telemetryPage,QStringLiteral("高速记录 (RS422-1)"));
     m_log=new QPlainTextEdit;m_log->setReadOnly(true);m_log->setMaximumBlockCount(2000);logLayout->addWidget(m_log,1);support->addTab(logPage,QStringLiteral("通信日志"));
     auto *issues=new QPlainTextEdit;issues->setReadOnly(true);
     issues->setPlainText(QStringLiteral(
@@ -492,7 +518,15 @@ QWidget *MainWindow::buildControlTab() {
     if(auto *model=qobject_cast<QStandardItemModel *>(m_axis->model()))model->item(1)->setEnabled(false);
     m_motionTabs=new QTabWidget;m_motionTabs->setObjectName("motionTaskTabs");
     auto *positionPage=new QWidget;auto *positionPageLayout=new QVBoxLayout(positionPage);positionPageLayout->setContentsMargins(0,0,0,0);
-    auto *positionGroup=new QWidget;auto *positionForm=new QFormLayout(positionGroup);positionPageLayout->addWidget(positionGroup);positionPageLayout->addStretch();
+    auto *positionGroup=new QWidget;auto *positionForm=new QFormLayout(positionGroup);positionPageLayout->addWidget(positionGroup);
+    auto *zero=new QGroupBox(QStringLiteral("编码器机械零位"));auto *zeroLayout=new QVBoxLayout(zero);positionPageLayout->addWidget(zero);
+    m_setMechanicalZero=button(QStringLiteral("将当前位置设为机械零位"),zeroLayout);
+    m_setMechanicalZero->setObjectName("setMechanicalZeroCommand");
+    connect(m_setMechanicalZero,&QPushButton::clicked,this,&MainWindow::requestMechanicalZero);
+    m_mechanicalZeroStatus=new QLabel;
+    m_mechanicalZeroStatus->setObjectName("mechanicalZeroStatus");m_mechanicalZeroStatus->setWordWrap(true);zeroLayout->addWidget(m_mechanicalZeroStatus);
+    addCalibrationFlashSave(zeroLayout,SaveZero,QStringLiteral("保存零位到 Flash"),"saveMechanicalZeroFlash");
+    positionPageLayout->addStretch();
     m_motionTabs->addTab(positionPage,QStringLiteral("位置"));
     m_pos=number(0,360,0);m_pos->setObjectName("targetPosition");positionForm->addRow(QStringLiteral("目标角度 °"),m_pos);
     m_vmax=number(.001,2000,10);positionForm->addRow(QStringLiteral("最大运行速度 °/s"),m_vmax);
@@ -585,13 +619,14 @@ QWidget *MainWindow::buildRollHoldPanel(){
     layout->addWidget(settings,1);
     const auto addSettingsPage=[settings](const QString &name){
         auto *page=new QWidget;
-        auto *scroll=new QScrollArea;
-        scroll->setWidgetResizable(true);
-        scroll->setWidget(page);
-        settings->addTab(scroll,name);
-        return new QVBoxLayout(page);
+        auto *box=new QVBoxLayout(page);
+        box->setContentsMargins(6,6,6,6);
+        box->setSpacing(4);
+        settings->addTab(page,name);
+        return box;
     };
-    auto *tuningLayout=addSettingsPage(QStringLiteral("稳台参数整定"));
+    auto *tuningLayout=addSettingsPage(QStringLiteral("姿态外环"));
+    auto *innerLayout=addSettingsPage(QStringLiteral("内环与自动"));
     auto *flashLayout=addSettingsPage(QStringLiteral("Flash 保存"));
 
     m_rollHoldMapping=new QGroupBox(QStringLiteral("惯导轴映射"));
@@ -616,6 +651,7 @@ QWidget *MainWindow::buildRollHoldPanel(){
     }
     tuningLayout->addWidget(m_rollHoldMapping);
     auto *parameters=new QFormLayout;
+    parameters->setVerticalSpacing(3);
     for(std::size_t field=0;field<rollHoldInputs.size();++field){
         const auto &info=rollHoldInputs[field];
         const bool preview=field==RollHoldPreviewField;
@@ -655,10 +691,12 @@ QWidget *MainWindow::buildRollHoldPanel(){
     m_rollHoldTuningStatus->setWordWrap(true);
     m_rollHoldTuningStatus->setAlignment(Qt::AlignLeft|Qt::AlignTop);
     m_rollHoldTuningStatus->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
-    m_rollHoldTuningStatus->setFixedHeight(m_rollHoldTuningStatus->fontMetrics().lineSpacing()*5);
+    m_rollHoldTuningStatus->setFixedHeight(m_rollHoldTuningStatus->fontMetrics().lineSpacing()*4);
     tuningLayout->addWidget(m_rollHoldTuningStatus);
-    auto *stabPidBox=new QGroupBox(QStringLiteral("稳台速度环 PID（陀螺内环，独立于运动控制）"));
+    tuningLayout->addStretch(1);
+    auto *stabPidBox=new QGroupBox(QStringLiteral("稳台速度环 PID（陀螺内环）"));
     auto *stabPidForm=new QFormLayout(stabPidBox);
+    stabPidForm->setVerticalSpacing(4);
     const char *stabPidNames[3]={"stabVelP","stabVelI","stabVelD"};
     const QString stabPidLabels[3]={QStringLiteral("稳台速度 P"),QStringLiteral("稳台速度 I"),QStringLiteral("稳台速度 D")};
     for(int k=0;k<3;++k){
@@ -672,9 +710,47 @@ QWidget *MainWindow::buildRollHoldPanel(){
             if(ax==0||ax==2){m_dualRollHold[ax].stabPidDraft[k]=v;m_dualRollHold[ax].stabPidDraftInit=true;}
         });
     }
-    m_applyStabVelPid=button(QStringLiteral("应用稳台速度 PID（支持在线生效）"));
+    m_applyStabVelPid=button(QStringLiteral("应用稳台速度 PID"));
     m_applyStabVelPid->setObjectName("applyStabVelPid");
+    m_applyStabVelPid->setToolTip(QStringLiteral("在线生效，独立于运动控制速度环 PID。"));
     stabPidForm->addRow(m_applyStabVelPid);
+    auto *cageRow=new QHBoxLayout;cageRow->setContentsMargins(0,0,0,0);
+    m_rollHoldCageRecover=number(1.0,600.0,60.0,0);
+    m_rollHoldCageRecover->setObjectName("rollHoldCageRecover");
+    m_rollHoldCageRecover->setSingleStep(5.0);
+    m_rollHoldCageRecover->setSuffix(QStringLiteral(" s"));
+    m_rollHoldCageRecover->setToolTip(QStringLiteral("稳台超角度限位回零保持后，框架回到零位且惯导姿态持续在角度限位内达到此秒数后自动恢复稳台（1~600 s）。限位角统一在「限位与防护 → 角度限位」中配置。"));
+    cageRow->addWidget(m_rollHoldCageRecover,1);
+    m_applyRollHoldCageLimit=button(QStringLiteral("应用恢复时间"),cageRow);
+    m_applyRollHoldCageLimit->setObjectName("applyRollHoldCageLimit");
+    stabPidForm->addRow(QStringLiteral("自动恢复时间"),cageRow);
+    m_rollHoldAutoStart=new QCheckBox(QStringLiteral("上电自动进入稳台（两轴统一）"));
+    m_rollHoldAutoStart->setObjectName("rollHoldAutoStart");
+    m_rollHoldAutoStart->setToolTip(QStringLiteral("开启后：主板通电且惯导就绪、机械锁紧解除时自动进入稳台；运行中惯导失效或锁紧触发后，恢复正常即自动重投；人工点退出稳定或停车则交还人工控制。请点「Flash 保存」固化。"));
+    stabPidForm->addRow(m_rollHoldAutoStart);
+    connect(m_rollHoldAutoStart,&QCheckBox::toggled,this,[this](bool checked){
+        const int ax=rollHoldAxis();
+        const int targetAxis=(ax==0||ax==2)?ax:0;
+        QString err;
+        const auto frame=tt::buildStabilizationCageLimit(targetAxis+1,0.0,0.0,&err,checked?2:1);
+        if(frame.isEmpty()){log(err);return;}
+        send(frame,checked?QStringLiteral("开启上电自动稳台（两轴统一，请存 Flash 固化）")
+                          :QStringLiteral("关闭上电自动稳台（两轴统一，请存 Flash 固化）"));
+    });
+    connect(m_rollHoldCageRecover,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this](double v){
+        const int ax=rollHoldAxis();
+        if(ax==0||ax==2){m_dualRollHold[ax].cageRecoverDraft=v;m_dualRollHold[ax].stabPidDraftInit=true;}
+    });
+    connect(m_applyRollHoldCageLimit,&QPushButton::clicked,this,[this]{
+        const int ax=rollHoldAxis();
+        if(ax!=0&&ax!=2)return;
+        m_rollHoldCageRecover->interpretText();
+        QString err;
+        const auto frame=tt::buildStabilizationCageLimit(ax+1,0.0,m_rollHoldCageRecover->value(),&err);
+        if(frame.isEmpty()){log(err);return;}
+        send(frame,QStringLiteral("CH%1 稳台超限自动恢复时间 %2 s")
+            .arg(ax).arg(m_rollHoldCageRecover->value(),0,'f',0));
+    });
     m_rollHoldInnerPidStatus=new QLabel;
     m_rollHoldInnerPidStatus->setObjectName("rollHoldInnerPidStatus");
     m_rollHoldInnerPidStatus->setWordWrap(true);
@@ -690,7 +766,8 @@ QWidget *MainWindow::buildRollHoldPanel(){
         if(frame.isEmpty()){log(err);return;}
         send(frame,QStringLiteral("CH%1 稳台速度环 PID").arg(ax));
     });
-    tuningLayout->addWidget(stabPidBox);
+    innerLayout->addWidget(stabPidBox);
+    innerLayout->addStretch(1);
     tuningLayout->addStretch();
     auto *flashRow=new QHBoxLayout;
     flashLayout->addLayout(flashRow);
@@ -743,14 +820,7 @@ QWidget *MainWindow::buildAngleLimitTab(){
     connect(m_calibrationFlashQuery,&QPushButton::clicked,this,[this]{requestPidStorage(QueryFlash,m_limitAxis->currentData().toInt());});
     m_calibrationViews=new QTabWidget;m_calibrationViews->setObjectName("calibrationViews");pageLayout->addWidget(m_calibrationViews,1);
     auto *limits=new QWidget;auto *layout=new QVBoxLayout(limits);
-    m_calibrationViews->addTab(limits,QStringLiteral("零位与限位"));
-    auto *zero=new QGroupBox(QStringLiteral("机械零位"));auto *zeroLayout=new QVBoxLayout(zero);layout->addWidget(zero);
-    m_setMechanicalZero=button(QStringLiteral("将当前位置设为机械零位"),zeroLayout);
-    m_setMechanicalZero->setObjectName("setMechanicalZeroCommand");
-    connect(m_setMechanicalZero,&QPushButton::clicked,this,&MainWindow::requestMechanicalZero);
-    m_mechanicalZeroStatus=new QLabel;
-    m_mechanicalZeroStatus->setObjectName("mechanicalZeroStatus");m_mechanicalZeroStatus->setWordWrap(true);zeroLayout->addWidget(m_mechanicalZeroStatus);
-    addCalibrationFlashSave(zeroLayout,SaveZero,QStringLiteral("保存零位到 Flash"),"saveMechanicalZeroFlash");
+    m_calibrationViews->addTab(limits,QStringLiteral("角度限位"));
 
     auto *editor=new QGroupBox(QStringLiteral("单条限位装订"));layout->addWidget(editor);
     auto *form=new QFormLayout(editor);
@@ -781,7 +851,7 @@ QWidget *MainWindow::buildAngleLimitTab(){
     m_angleLimitFeedback=new QLabel;m_angleLimitFeedback->setObjectName("angleLimitFeedback");
     m_angleLimitFeedback->setWordWrap(true);layout->addWidget(m_angleLimitFeedback);
     addCalibrationFlashSave(layout,SaveLimits,QStringLiteral("保存上下限到 Flash"),"saveAngleLimitsFlash");
-    auto *flashNote=new QLabel(QStringLiteral("零位和限位先写入 RAM。请核对主板回读，按需保存本轴机械零位或上下限及两侧有效状态。"));
+    auto *flashNote=new QLabel(QStringLiteral("转台模式：编码器超限停机；稳台模式：惯导姿态或编码器超限自动回零保持（支持非对称如 +30°/-15°，未装订时默认 ±25°）。修改后请保存上下限到 Flash。"));
     flashNote->setObjectName("zeroAndLimitFlashSaveNote");flashNote->setWordWrap(true);layout->addWidget(flashNote);
     const auto indexChanged=QOverload<int>::of(&QComboBox::currentIndexChanged);
     for(auto *selector:{m_limitAxis,m_limitBound})connect(selector,indexChanged,this,[this]{loadAngleLimitInput();refreshAngleLimits();refreshMechanicalZero();});
@@ -802,7 +872,8 @@ QWidget *MainWindow::buildAngleLimitTab(){
 QWidget *MainWindow::buildProtectionPanel(){
     auto *page=new QWidget;page->setObjectName("protectionPage");auto *layout=new QVBoxLayout(page);
     auto *editor=new QGroupBox(QStringLiteral("装订所选阈值"));auto *form=new QFormLayout(editor);layout->addWidget(editor);
-    m_protectionType=new QComboBox;m_protectionType->setObjectName("protectionType");m_protectionType->addItems(protectionNames);
+    m_protectionType=new QComboBox;m_protectionType->setObjectName("protectionType");
+    m_protectionType->addItems({QStringLiteral("位置误差急停（仅位置模式）"),QStringLiteral("超速急停（转台/稳台公用）"),QStringLiteral("超加速度急停（转台/稳台公用）")});
     m_protectionType->setItemData(0,QStringLiteral("位置闭环中，比较该拍轨迹参考与实际编码器角度的最短角差。"),Qt::ToolTipRole);
     m_protectionType->setItemData(1,QStringLiteral("比较实际转速的绝对值。"),Qt::ToolTipRole);
     m_protectionType->setItemData(2,QStringLiteral("比较由编码器测量估算的实际加速度绝对值。"),Qt::ToolTipRole);
@@ -1023,6 +1094,7 @@ void MainWindow::resetSession(){finishCaptureExport(QStringLiteral("会话重置
     m_digitalIo={};m_lastDigitalIo=m_lastDigitalIoPoll=-1;m_autoDigitalIo->setChecked(false);
     refreshDigitalIo(0);
     m_rollHold={};m_lastRollHold=-1;m_lastRollHoldPoll=-1;m_rollHoldStartRequested=-1;
+    m_autoLimitQueryMask=0;
     m_ch2RollHoldLockCheck=-1;m_ch2RollHoldLockHint.clear();
     m_lastRollHoldGainStatus=m_lastRollHoldExtendedStatus=m_lastRollHoldWideStatus=m_lastRollHoldTuningStatus=-1;
     m_lastRollHoldPreviewStatus=m_lastRollHoldEngageStatus=-1;
@@ -1147,6 +1219,8 @@ void MainWindow::receive(const QByteArray &bytes){
                 d.stabPid=p.stabPid;d.stabPidReceived=now*.001;
                 if(!d.stabPidDraftInit){
                     d.stabPidDraft={{p.stabPid.kp,p.stabPid.ki,p.stabPid.kd}};
+                    d.cageLimitDraft=p.stabPid.cageLimitDeg;
+                    d.cageRecoverDraft=p.stabPid.cageRecoverSeconds;
                     d.stabPidDraftInit=true;
                     if(rollHoldAxis()==p.stabPid.axis)m_stabPidInputsAxis=-1;
                 }
@@ -1273,6 +1347,16 @@ void MainWindow::ingestRollHold(const tt::RollHoldStatus &status){
             (!m_rollHoldDual||previous.state!=status.state||previous.direction!=status.direction||previous.attitude!=status.attitude);
         if(!m_rollHoldDual)m_rollHoldPanelAxis=-1;
         m_rollHoldDual=true;
+        const bool wasCaged=previous.state==1&&previous.reason==10;
+        const bool nowCaged=status.state==1&&status.reason==10;
+        if(!wasCaged&&nowCaged){
+            const int deg=(axis.stabPidReceived>=0&&axis.stabPid.cageLimitDeg>=5)?axis.stabPid.cageLimitDeg:25;
+            const int recS=(axis.stabPidReceived>=0&&axis.stabPid.cageRecoverSeconds>=1)?axis.stabPid.cageRecoverSeconds:60;
+            log(QStringLiteral("⚠ CH%1 已触发 ±%2° 稳台软限位保护，正在编码器归零保持中（回零且惯导在 ±%2° 内持续 %3 s 后自动恢复稳定）。")
+                .arg(status.axis).arg(deg).arg(recS));
+        }else if(wasCaged&&status.state==1&&status.reason==0){
+            log(QStringLiteral("CH%1 软限位保护已满足恢复条件，已自动切回惯导稳台。").arg(status.axis));
+        }
         axis.status=status;
         axis.received=now;
         if(axis.direction==0&&(status.direction==1||status.direction==2))
@@ -1413,9 +1497,11 @@ QString MainWindow::rollHoldStartBlockReason(double now) const{
         double encoder=std::fmod(m_latest.position[axis],360.0);
         if(encoder<0)encoder+=360.0;
         if(encoder>=180.0)encoder-=360.0;
-        if(std::abs(encoder)>=25.0)
-            return QStringLiteral("CH%1 编码器角 %2° 超出 ±25° 工作区：请先把框架摆到水平中位并修机械零位。")
-                .arg(axis).arg(display(encoder,2));
+        const double cageLimit=(m_dualRollHold[axis].stabPidReceived>=0&&m_dualRollHold[axis].stabPid.cageLimitDeg>=5)?
+            double(m_dualRollHold[axis].stabPid.cageLimitDeg):25.0;
+        if(std::abs(encoder)>=cageLimit)
+            return QStringLiteral("CH%1 编码器角 %2° 超出 ±%3° 软限位工作区：请先把框架摆到水平中位并修机械零位。")
+                .arg(axis).arg(display(encoder,2)).arg(cageLimit,0,'f',0);
     }
     if(m_exporting||m_pidStorePending||m_pidStoreUncertain||m_mechanicalZeroAxis==axis||
        (m_angleLimitRequestAxis==axis&&m_angleLimitWriting)||
@@ -1575,24 +1661,89 @@ void MainWindow::refreshRollHold(double now){
     }
     m_rollHoldTuningStatus->setText(tuningDetails);
     m_rollHoldTuningStatus->setToolTip(tuningDetails);
+    if(m_telemetry1kSwitch){
+        m_telemetry1kSwitch->setEnabled(connected&&profile()==tt::Profile::Document);
+        if(!connected){
+            const QSignalBlocker blk(m_telemetry1kSwitch);
+            m_telemetry1kSwitch->setChecked(false);
+        }
+    }
     if(m_rollHoldInnerPidStatus&&axis>=0){
         const auto &d=m_dualRollHold[axis];
         if(m_applyStabVelPid)m_applyStabVelPid->setEnabled(connected&&fresh&&selected);
+        if(m_applyRollHoldCageLimit)m_applyRollHoldCageLimit->setEnabled(connected&&fresh&&selected);
+        if(m_rollHoldCageRecover)m_rollHoldCageRecover->setEnabled(connected&&fresh&&selected);
+        if(m_rollHoldAutoStart)m_rollHoldAutoStart->setEnabled(connected&&fresh&&selected);
         for(auto *sp:m_stabVelPid)if(sp)sp->setEnabled(connected&&fresh&&selected);
         if(axis!=m_stabPidInputsAxis&&d.stabPidDraftInit){
             m_stabPidInputsAxis=axis;
             for(int k=0;k<3;++k){const QSignalBlocker blk(m_stabVelPid[k]);m_stabVelPid[k]->setValue(d.stabPidDraft[k]);}
+            if(m_rollHoldCageRecover){const QSignalBlocker blk(m_rollHoldCageRecover);m_rollHoldCageRecover->setValue(d.cageRecoverDraft);}
         }
+        const auto limitRangeText=[this](int ax){
+            const auto &al=m_axes[ax].angleLimit;
+            const bool hasLo=(m_axes[ax].lastAngleLimit>=0)&&(al.flags&1u);
+            const bool hasHi=(m_axes[ax].lastAngleLimit>=0)&&(al.flags&2u);
+            if(!hasLo&&!hasHi)return QStringLiteral("±25°(默认)");
+            const double lo=hasLo?al.lower:-25.0;
+            const double hi=hasHi?al.upper:25.0;
+            return QStringLiteral("[%1° ~ +%2°]").arg(lo,0,'f',1).arg(hi,0,'f',1);
+        };
         if(d.stabPidReceived>=0){
-            m_rollHoldInnerPidStatus->setText(QStringLiteral("主板回读（CH%1 · %2）：P=%3  I=%4  D=%5\n（点击上方「Flash 保存」会与稳台外环参数一并掉电保存）")
+            if(m_rollHoldAutoStart){
+                const QSignalBlocker blk(m_rollHoldAutoStart);
+                m_rollHoldAutoStart->setChecked(d.stabPid.autoStartEnabled);
+            }
+            if(m_telemetry1kSwitch){
+                const QSignalBlocker blk(m_telemetry1kSwitch);
+                m_telemetry1kSwitch->setChecked(d.stabPid.telemetry1kEnabled);
+            }
+            const QString autoText=!d.stabPid.autoStartEnabled?QStringLiteral("关")
+                :(d.stabPid.autoStartWaiting?QStringLiteral("开 · 待命中")
+                :(d.stabPid.autoStartSuppressed?QStringLiteral("开 · 已人工暂停"):QStringLiteral("开")));
+            const QString lockText=d.stabPid.axisLocked
+                ?QStringLiteral(" · 锁紧(%1=0)").arg(axis==0?QStringLiteral("DIN1"):QStringLiteral("DIN5"))
+                :QStringLiteral(" · 已解锁");
+            m_rollHoldInnerPidStatus->setText(QStringLiteral("主板回读（CH%1 · %2）：P=%3  I=%4  D=%5\n限位 %6 · 恢复 %7 s · 自动稳台:%8%9")
                 .arg(axis).arg(d.stabPid.custom?QStringLiteral("独立稳台PID"):QStringLiteral("当前沿用运动控制PID"))
-                .arg(display(d.stabPid.kp,4),display(d.stabPid.ki,4),display(d.stabPid.kd,4)));
+                .arg(display(d.stabPid.kp,4),display(d.stabPid.ki,4),display(d.stabPid.kd,4))
+                .arg(limitRangeText(axis)).arg(d.stabPid.cageRecoverSeconds).arg(autoText,lockText));
         }else{
             m_rollHoldInnerPidStatus->setText(QStringLiteral("等待主板回读 CH%1 稳台速度环 PID…").arg(axis));
         }
     }
     refreshRollHoldFlash();
+    if(m_rollHoldCageBanner){
+        QStringList cageAlerts;
+        if(connected){
+            for(int ax:{0,2}){
+                const auto &da=m_dualRollHold[ax];
+                if(da.received>=0&&now-da.received<=RollHoldStatusMaxAge&&da.status.state==1&&da.status.reason==10){
+                    const auto &al=m_axes[ax].angleLimit;
+                    const bool hasLo=(m_axes[ax].lastAngleLimit>=0)&&(al.flags&1u);
+                    const bool hasHi=(m_axes[ax].lastAngleLimit>=0)&&(al.flags&2u);
+                    const QString rangeStr=(!hasLo&&!hasHi)?QStringLiteral("±25°")
+                        :QStringLiteral("[%1° ~ +%2°]").arg(hasLo?al.lower:-25.0,0,'f',1).arg(hasHi?al.upper:25.0,0,'f',1);
+                    const int recS=(da.stabPidReceived>=0&&da.stabPid.cageRecoverSeconds>=1)?da.stabPid.cageRecoverSeconds:60;
+                    cageAlerts.append(QStringLiteral("⚠ %1 超出角度限位 %2，已进入编码器回零保持（回零且惯导姿态在限位内持续 %3 s 后自动恢复稳台）")
+                        .arg(axisNames[ax],rangeStr).arg(recS));
+                }
+                if(da.stabPidReceived>=0&&da.stabPid.axisLocked){
+                    cageAlerts.append(QStringLiteral("🔒 %1 机构已锁紧（%2=0），禁止进入稳台")
+                        .arg(axisNames[ax]).arg(ax==0?QStringLiteral("DIN1"):QStringLiteral("DIN5")));
+                }else if(da.stabPidReceived>=0&&da.stabPid.autoStartWaiting){
+                    cageAlerts.append(QStringLiteral("⏳ %1 上电自动稳台待命中（等待惯导就绪/工作区内自动投入）").arg(axisNames[ax]));
+                }
+            }
+        }
+        m_rollHoldCageBanner->setText(cageAlerts.join("\n"));
+        m_rollHoldCageBanner->setVisible(!cageAlerts.isEmpty());
+    }
     QString hint=(!active||!selected)?block:QString{};
+    if((axis==0||axis==2)&&!active&&m_dualRollHold[axis].stabPidReceived>=0&&m_dualRollHold[axis].stabPid.axisLocked){
+        hint=QStringLiteral("CH%1 机构已锁紧（%2=0），请先解锁后再投入稳台。")
+            .arg(axis).arg(axis==0?QStringLiteral("DIN1"):QStringLiteral("DIN5"));
+    }
     if(axis==2&&!active){
         if(m_ch2RollHoldLockCheck>=0)hint=QStringLiteral("正在读取 CH2 外框锁紧信号（DIN5）…");
         else if(!m_ch2RollHoldLockHint.isEmpty())hint=m_ch2RollHoldLockHint;
@@ -1756,6 +1907,7 @@ void MainWindow::requestRollHold(int action){
         state.rollExitRequested=now;
         state.rollExitConfirmed=-1;
         state.rollExitSent=false;
+        state.rollExitRetried=false;
         if(send(frame,QStringLiteral("CH%1 退出稳定").arg(exitAxis),true)){
             if(m_rollHoldDual)m_dualRollHold[exitAxis].startRequested=-1;
             else{
@@ -1854,11 +2006,39 @@ void MainWindow::updateUi(){
     const double now=m_clock.nsecsElapsed()/1e9;const auto &s=m_parser.stats();
     refreshRollHold(now);
     if(m_serial.isOpen()&&profile()==tt::Profile::Document&&
+       !m_exporting&&!m_pidStorePending&&!m_pidStoreUncertain&&
+       !m_waiting&&m_queue.isEmpty()&&m_serial.bytesToWrite()==0){
+        for(int ax:{0,2}){
+            auto &st=m_axes[ax];
+            if(st.rollExitRequested>=0&&st.rollExitSent&&!st.rollExitRetried&&
+               now-st.rollExitRequested>=0.35&&now-st.rollExitRequested<1.5){
+                st.rollExitRetried=true;
+                st.rollExitSent=false;
+                send(tt::buildRollHold(StopRollHold,0,ax),
+                     QStringLiteral("CH%1 自动重发退出稳定").arg(ax),true);
+                break;
+            }
+        }
+    }
+    if(m_serial.isOpen()&&profile()==tt::Profile::Document&&
        (m_rollHoldPanel->isVisible()||rollHoldOwnsAxis(0)||rollHoldOwnsAxis(2))&&
        m_ch2RollHoldLockCheck<0&&!m_exporting&&!m_pidStorePending&&!m_pidStoreUncertain&&
        !m_waiting&&m_queue.isEmpty()&&m_serial.bytesToWrite()==0&&
        (m_lastRollHoldPoll<0||now-m_lastRollHoldPoll>=.2)){
         sendRollHoldStatusQuery(now);
+    }
+    if(m_serial.isOpen()&&profile()==tt::Profile::Document&&m_lastRollHold>=0&&
+       !m_angleLimitRequestId&&!m_exporting&&!m_pidStorePending&&!m_pidStoreUncertain&&
+       !m_waiting&&m_queue.isEmpty()&&m_serial.bytesToWrite()==0){
+        for(int ax:{0,2}){
+            const quint8 bit=quint8(1u<<ax);
+            if(!(m_autoLimitQueryMask&bit)&&m_axes[ax].lastAngleLimit<0){
+                m_autoLimitQueryMask|=bit;
+                send(tt::buildAngleLimit(ax+1,tt::AngleLimitOperation::Query,0),
+                     QStringLiteral("自动读取 CH%1 角度限位").arg(ax));
+                break;
+            }
+        }
     }
     if(m_digitalIoView->isVisible()){
         if(m_autoDigitalIo->isChecked())requestDigitalIoStatus(false);
@@ -2261,7 +2441,7 @@ void MainWindow::ingestParameters(const tt::ActualParameters &d){
 }
 void MainWindow::requestMechanicalZero(){
     if(profile()!=tt::Profile::Document||!m_serial.isOpen()||m_mechanicalZeroAxis>=0)return;
-    const int axis=m_limitAxis->currentData().toInt();
+    const int axis=m_selectedAxis;
     auto &state=m_axes[axis];
     const double now=m_clock.nsecsElapsed()/1e9;
     const bool fresh=m_haveFeedback&&m_latest.hasStatus&&now-m_lastFeedback<=.5&&
@@ -2322,8 +2502,9 @@ void MainWindow::ingestMechanicalZero(const tt::MechanicalZeroAck &data){
 }
 void MainWindow::refreshMechanicalZero(){
     m_setMechanicalZero->setEnabled(profile()==tt::Profile::Document&&m_serial.isOpen()&&m_mechanicalZeroAxis<0);
-    const auto &status=m_axes[m_limitAxis->currentData().toInt()].mechanicalZeroStatus;
-    m_mechanicalZeroStatus->setText(status.isEmpty()?QStringLiteral("装订后，本轴的角度回读与位置指令使用新零位。") : status);
+    const auto &status=m_axes[m_selectedAxis].mechanicalZeroStatus;
+    m_mechanicalZeroStatus->setText(status.isEmpty()?
+        QStringLiteral("当前操作轴：%1。装订后，本轴编码器角度回读与位置指令使用新零位。").arg(axisNames[m_selectedAxis]) : status);
 }
 void MainWindow::rebaseAxisDisplay(int axis,double target){
     auto &state=m_axes[axis];
@@ -2798,7 +2979,7 @@ void MainWindow::addCalibrationFlashSave(QLayout *layout,int operation,const QSt
     save->setObjectName(objectName);
     save->setEnabled(false);
     m_calibrationFlashSave[operation-SaveZero]=save;
-    connect(save,&QPushButton::clicked,this,[this,operation]{requestPidStorage(operation,m_limitAxis->currentData().toInt());});
+    connect(save,&QPushButton::clicked,this,[this,operation]{requestPidStorage(operation,operation==SaveZero?m_selectedAxis:m_limitAxis->currentData().toInt());});
 }
 QString MainWindow::flashSaveBlockReason(int operation,int axis) const{
     if(profile()!=tt::Profile::Document||(!m_demo&&!m_serial.isOpen()))
@@ -2972,7 +3153,7 @@ void MainWindow::refreshPidStorage(){
     m_pidStoreQuery->setEnabled(canQuery(m_selectedAxis));
     m_calibrationFlashQuery->setEnabled(canQuery(calibrationAxis));
     refreshSave(m_pidStoreSave,SavePid,m_selectedAxis);
-    for(int op=SaveZero;op<=SaveDirections;++op)refreshSave(m_calibrationFlashSave[op-SaveZero],op,calibrationAxis);
+    for(int op=SaveZero;op<=SaveDirections;++op)refreshSave(m_calibrationFlashSave[op-SaveZero],op,op==SaveZero?m_selectedAxis:calibrationAxis);
     m_pidStoreStatus->setText(flashStorageStatus(m_selectedAxis,false));
     m_calibrationFlashStatus->setText(flashStorageStatus(calibrationAxis,true));
     const char *style=m_pidStoreUncertain?"color:#b54728":"color:#47617a";

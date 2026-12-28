@@ -839,7 +839,10 @@ void VelCtrl_1msIsrAxis(uint8_t axis)
             s->i = i_new;
             if(reset_feedback)TT_IntegralFeedbackReset(&s->integral_feedback);
             u = sat;
-            /* 80ms 正反馈/反推急停保护（仅作用于普通编码器闭环，不干扰稳台陀螺环） */
+            /* 普通编码器闭环正反馈飞车急停保护：
+             * 仅针对普通编码器闭环（!inertial_feedback），|u|>=0.40V 且 |v|>=0.50°/s
+             * 持续 80ms 反向不减速→急停（稳台陀螺环需抵抗外力/载体扰动，不启用此项，
+             * 符号安全由安全低电压方向自检与角度限位保护）。 */
             if (!inertial_feedback &&
                 fabsf(u) >= VEL_CTRL_REVERSE_MIN_V &&
                 (u * measured_velocity) < 0.0f &&
@@ -1187,6 +1190,9 @@ int VelCtrl_EnableAxis(uint8_t axis, uint8_t en)
         s->en_pending = VEL_CTRL_EN_PENDING_MS;
     } else {
         vel_stop_internal(axis, s);
+        s->watchdog = 0u;
+        s->reverse_fault = 0u;
+        s->reverse_runaway_ms = 0u;
     }
     return 0;
 #endif

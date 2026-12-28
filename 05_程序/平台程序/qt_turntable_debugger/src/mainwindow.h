@@ -226,7 +226,7 @@ private:
         double lastDebug=-1;
         double lastMovingFeedback=-1;
         double rollExitRequested=-1,rollExitConfirmed=-1;
-        bool rollExitSent=false;
+        bool rollExitSent=false,rollExitRetried=false;
         quint64 requiredFeedbackGeneration=0;
         tt::ActualParameters actual;
         double lastActual=-1;
@@ -240,6 +240,7 @@ private:
     double m_lastDigitalIo=-1,m_lastDigitalIoPoll=-1;
     tt::RollHoldStatus m_rollHold;
     double m_lastRollHold=-1,m_lastRollHoldPoll=-1,m_rollHoldStartRequested=-1;
+    quint8 m_autoLimitQueryMask=0;
     double m_ch2RollHoldLockCheck=-1;
     QString m_ch2RollHoldLockHint;
     double m_lastRollHoldGainStatus=-1,m_lastRollHoldExtendedStatus=-1,m_lastRollHoldWideStatus=-1,m_lastRollHoldTuningStatus=-1;
@@ -256,6 +257,8 @@ private:
         double stabPidReceived=-1;
         bool stabPidDraftInit=false;
         std::array<double,3> stabPidDraft{{0.25,15.0,0.0}};
+        double cageLimitDraft=25.0;
+        double cageRecoverDraft=60.0;
     };
     std::array<DualRollHoldAxis,3> m_dualRollHold;
     std::array<double,3> m_rollHoldRateDps{{1.0,1.0,1.0}};
@@ -302,6 +305,11 @@ private:
     QLabel *m_rollHoldStatus,*m_rollHoldHint,*m_rollHoldTuningStatus,*m_rollHoldInnerPidStatus=nullptr;
     std::array<QDoubleSpinBox *,3> m_stabVelPid{};
     QPushButton *m_applyStabVelPid=nullptr;
+    QDoubleSpinBox *m_rollHoldCageRecover=nullptr;
+    QPushButton *m_applyRollHoldCageLimit=nullptr;
+    QCheckBox *m_rollHoldAutoStart=nullptr;
+    QCheckBox *m_telemetry1kSwitch=nullptr;
+    QLabel *m_rollHoldCageBanner=nullptr;
     int m_stabPidInputsAxis=-1;
     QPushButton *m_queryRollHoldFlash,*m_saveRollHoldFlash;
     QLabel *m_rollHoldFlashStatus;

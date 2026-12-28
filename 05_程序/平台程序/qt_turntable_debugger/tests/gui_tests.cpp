@@ -241,8 +241,8 @@ void GuiTests::flashSectionsUseCalibrationAxis(){
     MainWindow w;
     w.startDemo();w.m_demoTimer.stop();
     w.m_controlTabs->setCurrentIndex(w.m_angleLimitTabIndex);
-    const std::array<const char *,4> names{{"saveMechanicalZeroFlash","saveAngleLimitsFlash","saveProtectionFlash","saveDirectionsFlash"}};
-    const std::array<int,4> pages{{0,0,1,2}};
+    const std::array<const char *,3> names{{"saveAngleLimitsFlash","saveProtectionFlash","saveDirectionsFlash"}};
+    const std::array<int,3> pages{{0,1,2}};
     tt::Telemetry t;t.hasStatus=true;t.status[0]=t.status[2]=9;w.ingest(t);
     for(int axis:{0,2}){
         tt::ActualParameters a;a.axis=quint8(axis);a.revision=0x12345678u+quint32(axis);
@@ -279,7 +279,7 @@ void GuiTests::flashSectionsUseCalibrationAxis(){
             QCOMPARE(frame.size(),20);
             QCOMPARE(quint8(frame[2]),quint8(0xd6));
             QCOMPARE(quint8(frame[6]),quint8(axis+1));
-            QCOMPARE(quint8(frame[7]),quint8(i+2));
+            QCOMPARE(quint8(frame[7]),quint8(i+3));
             QCOMPARE(qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(frame.constData()+12)),0x12345678u+quint32(axis));
             QCOMPARE(w.m_selectedAxis,2-axis);
             QCOMPARE(w.m_controlTabs->currentIndex(),w.m_angleLimitTabIndex);
@@ -487,7 +487,7 @@ void GuiTests::workspaceKeepsStopControlsAndOrganizesDiagnostics(){
     QVERIFY(!w.findChild<QTabWidget *>("advancedControlTabs"));
     QVERIFY(controls->widget(0)->isAncestorOf(tuning));
     QVERIFY(!steady->isAncestorOf(tuning));
-    QVERIFY(calibration->isAncestorOf(w.m_setMechanicalZero));
+    QVERIFY(w.findChild<QWidget *>("standardControlPage")->isAncestorOf(w.m_setMechanicalZero));
     QVERIFY(calibration->isAncestorOf(w.m_limitAxis));
     QVERIFY(tuning->isAncestorOf(w.m_rateShape));
     QVERIFY(capture->isAncestorOf(w.m_captureMode));
@@ -495,7 +495,8 @@ void GuiTests::workspaceKeepsStopControlsAndOrganizesDiagnostics(){
     QVERIFY(!controls->widget(0)->isAncestorOf(w.m_startRollHold));
     QVERIFY(!steadySettings->isAncestorOf(w.m_startRollHold));
     QVERIFY(steadySettings->widget(0)->isAncestorOf(w.m_applyRollHoldTuning));
-    QVERIFY(steadySettings->widget(1)->isAncestorOf(w.m_saveRollHoldFlash));
+    QVERIFY(steadySettings->widget(1)->isAncestorOf(w.m_applyStabVelPid));
+    QVERIFY(steadySettings->widget(2)->isAncestorOf(w.m_saveRollHoldFlash));
     QVERIFY(!controls->isAncestorOf(stop));
     for(int page=0;page<controls->count();++page){
         controls->setCurrentIndex(page);
@@ -1772,8 +1773,8 @@ void GuiTests::rollHoldSendsFullExtendedSettings(){
     QCOMPARE(w.m_rollHoldKp->value(),1.0);
     status.protocolVersion=4;
     w.ingestRollHold(status);
-    QCOMPARE(w.m_rollHoldRate->maximum(),50.0);
-    QCOMPARE(w.m_rollHoldKp->maximum(),50.0);
+    QCOMPARE(w.m_rollHoldRate->maximum(),tt::RollHoldMaxRateTenths/10.0);
+    QCOMPARE(w.m_rollHoldKp->maximum(),tt::RollHoldMaxKpTenths/10.0);
     w.m_rollHoldRate->setValue(50.0);
     w.m_rollHoldKp->setValue(50.0);
     w.m_rollHoldDirection->setCurrentIndex(w.m_rollHoldDirection->findData(2));
