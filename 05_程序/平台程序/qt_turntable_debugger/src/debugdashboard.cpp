@@ -34,7 +34,6 @@ const QString meanVelocityHint=QStringLiteral("编码器平均速度取自主板
 constexpr double reportTargetRounding=0.0000051; // DF 单圈角度取整至 1e-5°。
 QString number(double value,int digits=6){return std::isfinite(value)?QString::number(value,'f',digits):dash;}
 void setStyleIfChanged(QWidget *w,const QString &css){if(w&&w->styleSheet()!=css)w->setStyleSheet(css);}
-QString axisName(int axis){return axis==0?QStringLiteral("方位轴 CH0"):QStringLiteral("横滚轴 CH2");}
 QTableWidget *table(int rows,int columns,QWidget *parent){
     auto *t=new QTableWidget(rows,columns,parent);t->setEditTriggers(QAbstractItemView::NoEditTriggers);
     t->setSelectionMode(QAbstractItemView::NoSelection);t->setFocusPolicy(Qt::NoFocus);
@@ -120,9 +119,10 @@ DebugDashboard::DebugDashboard(QWidget *parent):QWidget(parent){
     axisReadouts->addWidget(new QLabel(QStringLiteral("速度 / °/s")),1,2,Qt::AlignRight);
     for(int axis:{0,2}){
         const int row=axis/2;
-        auto *axisLabel=new QLabel(axisName(axis));
+        auto *axisLabel=new QLabel(m_axisNames[row]);
         axisLabel->setStyleSheet("color:#52677c");
         axisReadouts->addWidget(axisLabel,row+2,0);
+        m_platformAxisLabels[row]=axisLabel;
         for(int column=0;column<2;++column){
             auto *value=new QLabel(dash);
             value->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -198,10 +198,18 @@ void DebugDashboard::setAxis(int axis){
     updateTask();
 }
 void DebugDashboard::setTask(int task){if(task>=PositionTask&&task<=InsAttitudeTask)m_task->setCurrentIndex(task);}
+void DebugDashboard::setAxisLabels(const QString &ch0Name,const QString &ch2Name){
+    if(m_axisNames[0]==ch0Name&&m_axisNames[1]==ch2Name)return;
+    m_axisNames[0]=ch0Name;
+    m_axisNames[1]=ch2Name;
+    if(m_platformAxisLabels[0])m_platformAxisLabels[0]->setText(ch0Name);
+    if(m_platformAxisLabels[1])m_platformAxisLabels[1]->setText(ch2Name);
+    if(m_axisTitle)m_axisTitle->setText(m_axisNames[m_axis==0?0:1]);
+}
 void DebugDashboard::updateTask(){
     const bool attitude=m_task->currentIndex()==InsAttitudeTask;
     const bool velocity=m_task->currentIndex()==VelocityTask;
-    m_axisTitle->setText(axisName(m_axis));
+    m_axisTitle->setText(m_axisNames[m_axis==0?0:1]);
     m_axisTitle->setVisible(!attitude);
     m_motionCards->setVisible(!attitude);
     m_attitudeReadouts->setVisible(attitude);
@@ -558,7 +566,7 @@ void DebugDashboard::refresh(double hostTime,bool connected,bool simulated){
         if(statusLive)status.prepend(basicStatus+QStringLiteral(" · "));
     }
     if(attitude){
-        status=axisName(m_axis)+QStringLiteral(" · ")+basicStatus;
+        status=m_axisNames[m_axis==0?0:1]+QStringLiteral(" · ")+basicStatus;
         if(debug&&(debug->watchdog||debug->encoderErrors||debug->lastError))status+=diagnostics;
     }
     if(simulated)status.prepend(QStringLiteral("离线模拟 · "));

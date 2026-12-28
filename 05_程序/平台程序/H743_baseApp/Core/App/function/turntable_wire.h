@@ -30,8 +30,9 @@ typedef struct {
     uint8_t storage_protocol;
     int32_t limit_lower,limit_upper; /* 有符号角度，单位1e-5度。 */
     uint32_t protection_threshold; /* 保护阈值，单位0.01。 */
+    uint32_t filter_freq_hz; /* C5 滤波器频率，单位 Hz（0~10000，实机 1kHz 有效 1~450 Hz）。 */
     uint16_t zero_request_id,limit_request_id,protection_request_id;
-    uint16_t direction_request_id;
+    uint16_t direction_request_id,filter_request_id;
     uint32_t capture_id;uint16_t capture_index;uint8_t capture_mode;
 } TT_Event;
 typedef struct {
@@ -291,6 +292,9 @@ typedef struct {
     uint8_t counter,nav_status,ins_sequence,flags;
 } TT_Telemetry1k;
 void TT_EncodeTelemetry1k(uint8_t out[TT_TELEMETRY_1K_SIZE],const TT_Telemetry1k *t);
+/* E9 v1（52字节）：调试口 RS422_2 100Hz 稳台数据记录帧（惯导姿态+三轴陀螺+编码器角+DA电压）。 */
+#define TT_PLATFORM_100HZ_SIZE 52u
+void TT_EncodePlatform100Hz(uint8_t out[TT_PLATFORM_100HZ_SIZE],const TT_Telemetry1k *t);
 /* E5 v1（24字节）：稳台陀螺内环独立速度 PID 及软限位/自动稳台状态回读。 */
 #define TT_STAB_PID_STATUS_SIZE 24u
 enum {
@@ -317,6 +321,28 @@ typedef struct {
     float delta_deg,peak_v;
 } TT_DirProbeStatus;
 void TT_EncodeDirProbeStatus(uint8_t out[TT_DIR_PROBE_STATUS_SIZE],const TT_DirProbeStatus *s);
+/* C5 v1（20B）：装订惯导陀螺滤波器数据；E7（12B）查询；E8（24B）状态回读。 */
+#define TT_FILTER_C5_SIZE 20u
+#define TT_FILTER_QUERY_SIZE 12u
+#define TT_FILTER_REPLY_SIZE 24u
+#define TT_FILTER_WIRE_MAX_HZ 10000u
+#define TT_FILTER_ACTIVE_MAX_HZ 450u /* 1 kHz 控制周期下的奈奎斯特安全上限 */
+enum { TT_FILTER_LPF = 1u, TT_FILTER_NOTCH = 2u };
+enum {
+    TT_FILTER_LPF_ENABLED   = 1u << 0,
+    TT_FILTER_NOTCH_ENABLED = 1u << 1
+};
+enum {
+    TT_FILTER_OK = 0u,
+    TT_FILTER_INVALID_AXIS = 1u,
+    TT_FILTER_INVALID_RANGE = 2u
+};
+typedef struct {
+    uint8_t axis,result,flags; /* axis 为协议 1 基轴号 (1=CH0, 3=CH2)。 */
+    uint32_t lpf_freq_hz,notch_freq_hz;
+    uint16_t request_id;
+} TT_FilterReply;
+void TT_EncodeFilterReply(uint8_t out[TT_FILTER_REPLY_SIZE],const TT_FilterReply *reply);
 #define TT_DIGITAL_QUERY_SIZE 12u
 #define TT_DIGITAL_STATUS_SIZE 16u
 /* E2 requests a diagnostic snapshot. E3 returns FPGA channel masks in bits 0–5. */

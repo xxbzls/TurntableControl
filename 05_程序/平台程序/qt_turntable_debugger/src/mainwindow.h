@@ -41,6 +41,7 @@ private:
     void ingestRollHold(const tt::RollHoldStatus &status);
     void invalidateBoardTuning();
     void updateRollHoldAxis(int axis);
+    void syncDynamicAxisLabels();
     int rollHoldAxis() const;
     bool rollHoldOwnsAxis(int axis) const;
     QString rollHoldStartBlockReason(double now) const;
@@ -114,6 +115,7 @@ private:
     bool directPositionCandidate(int axis) const;
     void sendBinaryAction(quint8 opcode,double p1,double p2,const QString &description,bool allAxes=false);
     void recordToggle();
+    void ingestPlatformTelemetry(const tt::PlatformTelemetryFrame &f);
     void stopRecording();
     void resetSession();
     void demoTick();
@@ -259,6 +261,11 @@ private:
         std::array<double,3> stabPidDraft{{0.25,15.0,0.0}};
         double cageLimitDraft=25.0;
         double cageRecoverDraft=60.0;
+        tt::FilterStatus gyroFilter;
+        double gyroFilterReceived=-1;
+        bool gyroFilterDraftInit=false;
+        bool lpfDraftEnabled=false,notchDraftEnabled=false;
+        int lpfDraftHz=80,notchDraftHz=50;
     };
     std::array<DualRollHoldAxis,3> m_dualRollHold;
     std::array<double,3> m_rollHoldRateDps{{1.0,1.0,1.0}};
@@ -285,7 +292,8 @@ private:
     quint64 m_lastFrameCount=0,m_txBytes=0;
     double m_lastRateTime=0,m_frameRate=0;
     std::array<double,3> m_localTargets;
-    QFile m_csv,m_raw,m_debugCsv,m_displayCsv;
+    QFile m_csv,m_raw,m_debugCsv,m_displayCsv,m_platformCsv;
+    quint64 m_platformCsvRows=0;
     struct Pending { QByteArray bytes; QString description; };
     QQueue<Pending> m_queue;
     Pending m_pending;
@@ -309,6 +317,11 @@ private:
     QPushButton *m_applyRollHoldCageLimit=nullptr;
     QCheckBox *m_rollHoldAutoStart=nullptr;
     QCheckBox *m_telemetry1kSwitch=nullptr;
+    QCheckBox *m_gyroLpfEnable=nullptr,*m_gyroNotchEnable=nullptr;
+    QSpinBox *m_gyroLpfHz=nullptr,*m_gyroNotchHz=nullptr;
+    QPushButton *m_applyGyroLpf=nullptr,*m_applyGyroNotch=nullptr,*m_queryGyroFilter=nullptr;
+    QLabel *m_gyroFilterStatus=nullptr;
+    int m_gyroFilterInputsAxis=-1;
     QLabel *m_rollHoldCageBanner=nullptr;
     int m_stabPidInputsAxis=-1;
     QPushButton *m_queryRollHoldFlash,*m_saveRollHoldFlash;

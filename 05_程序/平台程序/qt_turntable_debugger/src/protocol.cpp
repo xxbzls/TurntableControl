@@ -115,7 +115,7 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
             if(header>pos) drop(header-pos);
             if(avail()<3) break;
             const quint8 type=byteAt(2);
-            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3||type==0xe4||type==0xe5||type==0xe6;
+            const bool versioned=type==0xd0||type==0xd4||type==0xd5||type==0xd6||type==0xd7||type==0xd8||type==0xda||type==0xdc||type==0xde||type==0xdf||type==0xe1||type==0xe3||type==0xe4||type==0xe5||type==0xe6||type==0xe8||type==0xe9;
             int size=type==0xba?75:((type==0 || type==1)?44:0);
             if(type==0xd0){
                 if(avail()<6)break;
@@ -181,6 +181,16 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 if(avail()<6)break;
                 if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==24)
                     size=24;
+            }
+            if(type==0xe8){
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==24)
+                    size=24;
+            }
+            if(type==0xe9){
+                if(avail()<6)break;
+                if(byteAt(3)==1&&qFromLittleEndian<quint16>(ptrAt(4))==52)
+                    size=52;
             }
             if(type==0xd4||type==0xd5||type==0xd6){
                 if(avail()<6)break;
@@ -248,6 +258,39 @@ QVector<Packet> Parser::feed(const QByteArray &bytes) {
                 p.dirProbe.insDir=data[22];
                 p.dirProbe.requestId=qFromLittleEndian<quint16>(data+20);
                 p.kind=Packet::DirProbe;++m_stats.parameterFrames;
+            }else if(type==0xe8){
+                const auto *data=reinterpret_cast<const uchar *>(raw.constData());
+                if((data[6]!=1&&data[6]!=3)||data[7]>2||(data[8]&~3u)!=0){
+                    drop(1);continue;
+                }
+                p.gyroFilter.axis=quint8(data[6]-1);
+                p.gyroFilter.result=data[7];
+                p.gyroFilter.lpfEnabled=(data[8]&1u)!=0;
+                p.gyroFilter.notchEnabled=(data[8]&2u)!=0;
+                p.gyroFilter.lpfFreqHz=qFromLittleEndian<quint32>(data+10);
+                p.gyroFilter.notchFreqHz=qFromLittleEndian<quint32>(data+14);
+                p.gyroFilter.requestId=qFromLittleEndian<quint16>(data+18);
+                p.kind=Packet::GyroFilter;++m_stats.parameterFrames;
+            }else if(type==0xe9){
+                const auto *data=reinterpret_cast<const uchar *>(raw.constData());
+                const auto readFloat=[data](int offset){
+                    const quint32 bits=qFromLittleEndian<quint32>(data+offset);
+                    float value;std::memcpy(&value,&bits,sizeof(value));return double(value);
+                };
+                auto &f=p.platformTelemetry;
+                f.tick=qFromLittleEndian<quint32>(data+6);
+                f.rollDeg=readFloat(10);f.pitchDeg=readFloat(14);
+                f.gyroDps[0]=readFloat(18);f.gyroDps[1]=readFloat(22);f.gyroDps[2]=readFloat(26);
+                f.encoderDeg[0]=qFromLittleEndian<quint32>(data+30)*1e-7;
+                f.encoderDeg[1]=qFromLittleEndian<quint32>(data+34)*1e-7;
+                f.daVolts[0]=readFloat(38);f.daVolts[1]=readFloat(42);
+                f.navStatus=data[46];f.insSequence=data[47];f.flags=data[48];f.counter=data[49];
+                if(!std::isfinite(f.rollDeg)||!std::isfinite(f.pitchDeg)||
+                   !std::isfinite(f.gyroDps[0])||!std::isfinite(f.gyroDps[1])||!std::isfinite(f.gyroDps[2])||
+                   !std::isfinite(f.daVolts[0])||!std::isfinite(f.daVolts[1])||data[50]!=0){
+                    drop(1);continue;
+                }
+                p.kind=Packet::PlatformTelemetry;++m_stats.displayFrames;
             }else if(type==0xe4){
                 const auto *data=reinterpret_cast<const uchar *>(raw.constData());
                 auto &status=p.insAttitude;
@@ -684,6 +727,24 @@ QByteArray buildDirectionProbe(int axis,int action,quint16 requestId){
     b[0]=b[1]=char(0xa5);b[2]=char(0xe6);b[3]=1;b[4]=12;
     b[6]=char(axis);b[7]=char(action);
     qToLittleEndian<quint16>(requestId,reinterpret_cast<uchar *>(b.data()+8));
+    b[11]=char(sum(b,2,11));
+    return b;
+}
+QByteArray buildFilterConfig(int axis,bool enabled,FilterType type,quint32 freqHz){
+    if((axis!=1&&axis!=3)||(type!=FilterLowPass&&type!=FilterNotch)||freqHz>10000u)return {};
+    QByteArray b(20,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xc5);b[3]=1;b[4]=20;
+    b[6]=char(axis);b[7]=char(enabled?1:0);b[8]=char(type);
+    qToLittleEndian<quint32>(freqHz,reinterpret_cast<uchar *>(b.data()+9));
+    b[15]=char(sum(b,2,15));
+    return b;
+}
+QByteArray buildFilterQuery(int axis,quint16 requestId){
+    if(axis!=1&&axis!=3)return {};
+    QByteArray b(12,0);
+    b[0]=b[1]=char(0xa5);b[2]=char(0xe7);b[3]=1;b[4]=12;
+    b[6]=char(axis);
+    qToLittleEndian<quint16>(requestId,reinterpret_cast<uchar *>(b.data()+7));
     b[11]=char(sum(b,2,11));
     return b;
 }

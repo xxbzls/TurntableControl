@@ -58,7 +58,7 @@ QString chooseSavePath(QWidget *parent,const QString &caption,const QString &nam
     // Keep Qt events running while the operator chooses a save location.
     return QFileDialog::getSaveFileName(parent,caption,name,filter,nullptr,QFileDialog::DontUseNativeDialog);
 }
-const QStringList axisNames={QStringLiteral("方位 / CH0"),QStringLiteral("中框 / CH1"),QStringLiteral("横滚 / CH2")};
+const QStringList axisNames={QStringLiteral("横滚 / CH0"),QStringLiteral("中框 / CH1"),QStringLiteral("俯仰 / CH2")};
 const QStringList protectionNames={QStringLiteral("位置误差"),QStringLiteral("速度"),QStringLiteral("加速度")};
 const QStringList protectionUnits={QStringLiteral("°"),QStringLiteral("°/s"),QStringLiteral("°/s²")};
 enum FlashOperation { QueryFlash=0, SavePid=1, SaveZero=2, SaveLimits=3, SaveProtection=4, SaveDirections=5, SaveRollHold=6 };
@@ -244,7 +244,7 @@ void MainWindow::buildUi() {
     auto *operationBar=new QWidget;operationBar->setObjectName("operationBar");
     auto *operations=new QHBoxLayout(operationBar);operations->setContentsMargins(0,2,0,2);outer->addWidget(operationBar);
     m_axisTabs=new QTabBar;m_axisTabs->setObjectName("axisSections");
-    m_axisTabs->addTab(QStringLiteral("方位 CH0"));m_axisTabs->addTab(QStringLiteral("横滚 CH2"));m_axisTabs->setExpanding(false);operations->addWidget(m_axisTabs);
+    m_axisTabs->addTab(QStringLiteral("横滚 CH0"));m_axisTabs->addTab(QStringLiteral("俯仰 CH2"));m_axisTabs->setExpanding(false);operations->addWidget(m_axisTabs);
     m_controlAxisLabel=new QLabel;m_controlAxisLabel->setObjectName("currentControlAxis");m_controlAxisLabel->setStyleSheet("color:#244b6c;font-weight:600");operations->addWidget(m_controlAxisLabel);
     operations->addStretch();
     m_stopCurrent=button(QStringLiteral("CH0 停车"),operations);m_stopCurrent->setObjectName("stopCurrentAxisCommand");
@@ -645,6 +645,7 @@ QWidget *MainWindow::buildRollHoldPanel(){
             auto &settings=m_dualRollHold[axis];
             settings.attitude=choice->itemData(index).toInt();
             settings.direction=0;
+            syncDynamicAxisLabels();
             if(axis==m_selectedAxis)updateRollHoldAxis(axis);
             refreshRollHold(m_clock.nsecsElapsed()/1e9);
         });
@@ -767,6 +768,86 @@ QWidget *MainWindow::buildRollHoldPanel(){
         send(frame,QStringLiteral("CH%1 稳台速度环 PID").arg(ax));
     });
     innerLayout->addWidget(stabPidBox);
+    auto *filterBox=new QGroupBox(QStringLiteral("惯导陀螺滤波器（C5 · 1kHz 输入端）"));
+    auto *filterLayout=new QVBoxLayout(filterBox);
+    filterLayout->setContentsMargins(6,6,6,6);
+    filterLayout->setSpacing(4);
+    auto *lpfRow=new QHBoxLayout;lpfRow->setContentsMargins(0,0,0,0);lpfRow->setSpacing(4);
+    m_gyroLpfEnable=new QCheckBox(QStringLiteral("低通(01)"));
+    m_gyroLpfEnable->setObjectName("gyroLpfEnable");
+    m_gyroLpfHz=new QSpinBox;
+    m_gyroLpfHz->setObjectName("gyroLpfHz");
+    m_gyroLpfHz->setRange(1,450);m_gyroLpfHz->setValue(80);m_gyroLpfHz->setSuffix(QStringLiteral(" Hz"));
+    m_gyroLpfHz->setToolTip(QStringLiteral("二阶巴特沃斯低通滤波器（1~450 Hz），滤除惯导陀螺高频噪声。"));
+    m_applyGyroLpf=button(QStringLiteral("应用"));
+    m_applyGyroLpf->setObjectName("applyGyroLpf");
+    lpfRow->addWidget(m_gyroLpfEnable);lpfRow->addWidget(m_gyroLpfHz,1);lpfRow->addWidget(m_applyGyroLpf);
+    filterLayout->addLayout(lpfRow);
+    auto *notchRow=new QHBoxLayout;notchRow->setContentsMargins(0,0,0,0);notchRow->setSpacing(4);
+    m_gyroNotchEnable=new QCheckBox(QStringLiteral("陷波(02)"));
+    m_gyroNotchEnable->setObjectName("gyroNotchEnable");
+    m_gyroNotchHz=new QSpinBox;
+    m_gyroNotchHz->setObjectName("gyroNotchHz");
+    m_gyroNotchHz->setRange(1,450);m_gyroNotchHz->setValue(50);m_gyroNotchHz->setSuffix(QStringLiteral(" Hz"));
+    m_gyroNotchHz->setToolTip(QStringLiteral("二阶陷波器（Q=5，1~450 Hz），定向抑制单频机械结构谐振峰。"));
+    m_applyGyroNotch=button(QStringLiteral("应用"));
+    m_applyGyroNotch->setObjectName("applyGyroNotch");
+    notchRow->addWidget(m_gyroNotchEnable);notchRow->addWidget(m_gyroNotchHz,1);notchRow->addWidget(m_applyGyroNotch);
+    filterLayout->addLayout(notchRow);
+    auto *filterStatusRow=new QHBoxLayout;filterStatusRow->setContentsMargins(0,0,0,0);filterStatusRow->setSpacing(4);
+    m_gyroFilterStatus=new QLabel(QStringLiteral("等待回读滤波器状态…"));
+    m_gyroFilterStatus->setObjectName("gyroFilterStatus");
+    m_gyroFilterStatus->setWordWrap(true);
+    m_gyroFilterStatus->setStyleSheet("color:#35506b;font-size:11px;");
+    m_queryGyroFilter=button(QStringLiteral("读取"));
+    m_queryGyroFilter->setObjectName("queryGyroFilter");
+    filterStatusRow->addWidget(m_gyroFilterStatus,1);filterStatusRow->addWidget(m_queryGyroFilter);
+    filterLayout->addLayout(filterStatusRow);
+    connect(m_gyroLpfEnable,&QCheckBox::toggled,this,[this](bool on){
+        const int ax=rollHoldAxis();
+        if(ax==0||ax==2){m_dualRollHold[ax].lpfDraftEnabled=on;m_dualRollHold[ax].gyroFilterDraftInit=true;}
+    });
+    connect(m_gyroLpfHz,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int hz){
+        const int ax=rollHoldAxis();
+        if(ax==0||ax==2){m_dualRollHold[ax].lpfDraftHz=hz;m_dualRollHold[ax].gyroFilterDraftInit=true;}
+    });
+    connect(m_gyroNotchEnable,&QCheckBox::toggled,this,[this](bool on){
+        const int ax=rollHoldAxis();
+        if(ax==0||ax==2){m_dualRollHold[ax].notchDraftEnabled=on;m_dualRollHold[ax].gyroFilterDraftInit=true;}
+    });
+    connect(m_gyroNotchHz,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int hz){
+        const int ax=rollHoldAxis();
+        if(ax==0||ax==2){m_dualRollHold[ax].notchDraftHz=hz;m_dualRollHold[ax].gyroFilterDraftInit=true;}
+    });
+    connect(m_applyGyroLpf,&QPushButton::clicked,this,[this]{
+        const int ax=rollHoldAxis();
+        if(ax!=0&&ax!=2)return;
+        m_gyroLpfHz->interpretText();
+        const bool en=m_gyroLpfEnable->isChecked();
+        const quint32 hz=quint32(m_gyroLpfHz->value());
+        const auto frame=tt::buildFilterConfig(ax+1,en,tt::FilterLowPass,hz);
+        if(!frame.isEmpty())
+            send(frame,QStringLiteral("CH%1 C5 惯导陀螺低通滤波 %2 (%3 Hz)")
+                .arg(ax).arg(en?QStringLiteral("启用"):QStringLiteral("关闭")).arg(hz));
+    });
+    connect(m_applyGyroNotch,&QPushButton::clicked,this,[this]{
+        const int ax=rollHoldAxis();
+        if(ax!=0&&ax!=2)return;
+        m_gyroNotchHz->interpretText();
+        const bool en=m_gyroNotchEnable->isChecked();
+        const quint32 hz=quint32(m_gyroNotchHz->value());
+        const auto frame=tt::buildFilterConfig(ax+1,en,tt::FilterNotch,hz);
+        if(!frame.isEmpty())
+            send(frame,QStringLiteral("CH%1 C5 惯导陀螺陷波器 %2 (%3 Hz)")
+                .arg(ax).arg(en?QStringLiteral("启用"):QStringLiteral("关闭")).arg(hz));
+    });
+    connect(m_queryGyroFilter,&QPushButton::clicked,this,[this]{
+        const int ax=rollHoldAxis();
+        if(ax!=0&&ax!=2)return;
+        const auto frame=tt::buildFilterQuery(ax+1,0);
+        if(!frame.isEmpty())send(frame,QStringLiteral("读取 CH%1 惯导陀螺滤波器").arg(ax));
+    });
+    innerLayout->addWidget(filterBox);
     innerLayout->addStretch(1);
     tuningLayout->addStretch();
     auto *flashRow=new QHBoxLayout;
@@ -809,8 +890,8 @@ QWidget *MainWindow::buildAngleLimitTab(){
     page->setObjectName("angleLimitPage");
     auto *pageLayout=new QVBoxLayout(page);
     m_limitAxis=new QComboBox;m_limitAxis->setObjectName("angleLimitAxis");
-    m_limitAxis->addItem(QStringLiteral("01 · 方位 CH0"),0);
-    m_limitAxis->addItem(QStringLiteral("03 · 横滚 CH2"),2);
+    m_limitAxis->addItem(QStringLiteral("01 · 横滚 CH0"),0);
+    m_limitAxis->addItem(QStringLiteral("03 · 俯仰 CH2"),2);
     auto *axisForm=new QFormLayout;axisForm->addRow(QStringLiteral("装订轴编号"),m_limitAxis);pageLayout->addLayout(axisForm);
     m_calibrationFlashStatus=new QLabel;m_calibrationFlashStatus->setObjectName("calibrationFlashStatus");
     m_calibrationFlashStatus->setWordWrap(true);pageLayout->addWidget(m_calibrationFlashStatus);
@@ -1212,6 +1293,7 @@ void MainWindow::receive(const QByteArray &bytes){
         else if(p.kind==tt::Packet::Overshoot)m_dashboard->ingestOvershoot(p.overshoot,now*.001);
         else if(p.kind==tt::Packet::RollHold)ingestRollHold(p.rollHold);
         else if(p.kind==tt::Packet::InsAttitude)m_dashboard->ingestInsAttitude(p.insAttitude,now*.001);
+        else if(p.kind==tt::Packet::PlatformTelemetry)ingestPlatformTelemetry(p.platformTelemetry);
         else if(p.kind==tt::Packet::DigitalStatus)ingestDigitalIoStatus(p.digitalStatus);
         else if(p.kind==tt::Packet::StabPid){
             if(p.stabPid.axis==0||p.stabPid.axis==2){
@@ -1223,6 +1305,22 @@ void MainWindow::receive(const QByteArray &bytes){
                     d.cageRecoverDraft=p.stabPid.cageRecoverSeconds;
                     d.stabPidDraftInit=true;
                     if(rollHoldAxis()==p.stabPid.axis)m_stabPidInputsAxis=-1;
+                }
+                if(m_batchReceiving)m_rollHoldDirty=true;
+                else refreshRollHold(m_clock.nsecsElapsed()/1e9);
+            }
+        }
+        else if(p.kind==tt::Packet::GyroFilter){
+            if(p.gyroFilter.axis==0||p.gyroFilter.axis==2){
+                auto &d=m_dualRollHold[p.gyroFilter.axis];
+                d.gyroFilter=p.gyroFilter;d.gyroFilterReceived=now*.001;
+                if(!d.gyroFilterDraftInit){
+                    d.lpfDraftEnabled=p.gyroFilter.lpfEnabled;
+                    if(p.gyroFilter.lpfFreqHz>=1&&p.gyroFilter.lpfFreqHz<=450)d.lpfDraftHz=int(p.gyroFilter.lpfFreqHz);
+                    d.notchDraftEnabled=p.gyroFilter.notchEnabled;
+                    if(p.gyroFilter.notchFreqHz>=1&&p.gyroFilter.notchFreqHz<=450)d.notchDraftHz=int(p.gyroFilter.notchFreqHz);
+                    d.gyroFilterDraftInit=true;
+                    if(rollHoldAxis()==p.gyroFilter.axis)m_gyroFilterInputsAxis=-1;
                 }
                 if(m_batchReceiving)m_rollHoldDirty=true;
                 else refreshRollHold(m_clock.nsecsElapsed()/1e9);
@@ -1401,6 +1499,27 @@ void MainWindow::invalidateBoardTuning(){
     m_lastRollHoldPreviewStatus=m_lastRollHoldEngageStatus=-1;
     m_lastRollHoldEngageProbe=m_lastRollHoldPreviewProbe=m_lastRollHoldTuningProbe=-1;
     m_nextRollHoldProbe=7;
+}
+void MainWindow::syncDynamicAxisLabels(){
+    const auto tagFor=[this](int axis){
+        const auto &m=m_dualRollHold[axis];
+        const int att=m.status.state==1?m.status.attitude:m.attitude;
+        return att==tt::RollHoldPitch?QStringLiteral("俯仰"):QStringLiteral("横滚");
+    };
+    const QString ch0Tag=tagFor(0),ch2Tag=tagFor(2);
+    if(m_axisTabs&&m_axisTabs->count()>=2){
+        const QString t0=ch0Tag+QStringLiteral(" CH0"),t2=ch2Tag+QStringLiteral(" CH2");
+        if(m_axisTabs->tabText(0)!=t0)m_axisTabs->setTabText(0,t0);
+        if(m_axisTabs->tabText(1)!=t2)m_axisTabs->setTabText(1,t2);
+    }
+    if(m_limitAxis&&m_limitAxis->count()>=2){
+        const QString l0=QStringLiteral("01 · ")+ch0Tag+QStringLiteral(" CH0");
+        const QString l2=QStringLiteral("03 · ")+ch2Tag+QStringLiteral(" CH2");
+        if(m_limitAxis->itemText(0)!=l0)m_limitAxis->setItemText(0,l0);
+        if(m_limitAxis->itemText(1)!=l2)m_limitAxis->setItemText(1,l2);
+    }
+    if(m_dashboard)
+        m_dashboard->setAxisLabels(ch0Tag+QStringLiteral("轴 CH0"),ch2Tag+QStringLiteral("轴 CH2"));
 }
 void MainWindow::updateRollHoldAxis(int axis){
     m_rollHoldPanelAxis=axis;
@@ -1592,6 +1711,7 @@ void MainWindow::refreshRollHold(double now){
             choice->setCurrentIndex(choice->findData(attitude));
             choice->setEnabled(connected&&mapping.received>=0&&now-mapping.received<=.6&&!rollHoldOwnsAxis(mappingAxis));
         }
+        syncDynamicAxisLabels();
     }
     m_queryRollHold->setEnabled(connected);
     m_startRollHold->setEnabled(axis==2?connected&&fresh&&selected&&!rollHoldOwnsAxis(2):block.isEmpty());
@@ -1710,6 +1830,34 @@ void MainWindow::refreshRollHold(double now){
                 .arg(limitRangeText(axis)).arg(d.stabPid.cageRecoverSeconds).arg(autoText,lockText));
         }else{
             m_rollHoldInnerPidStatus->setText(QStringLiteral("等待主板回读 CH%1 稳台速度环 PID…").arg(axis));
+        }
+        const bool filterEnabled=connected&&selected;
+        if(m_gyroLpfEnable)m_gyroLpfEnable->setEnabled(filterEnabled);
+        if(m_gyroLpfHz)m_gyroLpfHz->setEnabled(filterEnabled);
+        if(m_applyGyroLpf)m_applyGyroLpf->setEnabled(filterEnabled);
+        if(m_gyroNotchEnable)m_gyroNotchEnable->setEnabled(filterEnabled);
+        if(m_gyroNotchHz)m_gyroNotchHz->setEnabled(filterEnabled);
+        if(m_applyGyroNotch)m_applyGyroNotch->setEnabled(filterEnabled);
+        if(m_queryGyroFilter)m_queryGyroFilter->setEnabled(filterEnabled);
+        if(axis!=m_gyroFilterInputsAxis&&d.gyroFilterDraftInit){
+            m_gyroFilterInputsAxis=axis;
+            if(m_gyroLpfEnable){const QSignalBlocker blk(m_gyroLpfEnable);m_gyroLpfEnable->setChecked(d.lpfDraftEnabled);}
+            if(m_gyroLpfHz){const QSignalBlocker blk(m_gyroLpfHz);m_gyroLpfHz->setValue(d.lpfDraftHz);}
+            if(m_gyroNotchEnable){const QSignalBlocker blk(m_gyroNotchEnable);m_gyroNotchEnable->setChecked(d.notchDraftEnabled);}
+            if(m_gyroNotchHz){const QSignalBlocker blk(m_gyroNotchHz);m_gyroNotchHz->setValue(d.notchDraftHz);}
+        }
+        if(m_gyroFilterStatus){
+            if(d.gyroFilterReceived>=0){
+                const QString lpfTxt=d.gyroFilter.lpfEnabled
+                    ?QStringLiteral("低通:%1Hz").arg(d.gyroFilter.lpfFreqHz):QStringLiteral("低通:关");
+                const QString notchTxt=d.gyroFilter.notchEnabled
+                    ?QStringLiteral("陷波:%1Hz").arg(d.gyroFilter.notchFreqHz):QStringLiteral("陷波:关");
+                const QString errTxt=d.gyroFilter.result==0?QString()
+                    :(d.gyroFilter.result==2?QStringLiteral("（频率超限1~450Hz）"):QStringLiteral("（轴号无效）"));
+                m_gyroFilterStatus->setText(QStringLiteral("CH%1 回读：%2 · %3%4").arg(axis).arg(lpfTxt,notchTxt,errTxt));
+            }else{
+                m_gyroFilterStatus->setText(QStringLiteral("等待 CH%1 滤波器回读（默认关闭）").arg(axis));
+            }
         }
     }
     refreshRollHoldFlash();
@@ -2036,6 +2184,8 @@ void MainWindow::updateUi(){
                 m_autoLimitQueryMask|=bit;
                 send(tt::buildAngleLimit(ax+1,tt::AngleLimitOperation::Query,0),
                      QStringLiteral("自动读取 CH%1 角度限位").arg(ax));
+                send(tt::buildFilterQuery(ax+1,0),
+                     QStringLiteral("自动读取 CH%1 惯导陀螺滤波器").arg(ax));
                 break;
             }
         }
@@ -2124,10 +2274,11 @@ bool MainWindow::send(const QByteArray &b,const QString &description,bool priori
                 log(QStringLiteral("未发送：发送尚未完成；运动指令不排队，请确认反馈后重新操作。"));return false;}
             if(safety)priority=true;
         }else if(b.size()==24&&b.startsWith(QByteArray::fromHex("a5a5"))){
-            const quint8 type=quint8(b.at(2)),axis=quint8(b.at(6));
+            const quint8 type=quint8(b.at(2)),axis=quint8(b.at(6)),sel=quint8(b.at(7));
             if(type==0xc6||type==0xd1||type==0xd3){
-                if(axis!=1&&axis!=3){log(QStringLiteral("未发送：参数轴仅支持方位CH0或横滚CH2。"));return false;}
-                if(rollHoldOwnsAxis(axis-1)){
+                if(axis!=1&&axis!=3){log(QStringLiteral("未发送：参数轴仅支持横滚CH0或俯仰CH2。"));return false;}
+                const bool stabOnline=(type==0xd3&&(sel==4||sel==5||sel==6));
+                if(rollHoldOwnsAxis(axis-1)&&!stabOnline){
                     log(QStringLiteral("CH%1 正在启动或执行稳定，请退出稳定后再装订参数。").arg(axis-1));return false;}
             }
         }
@@ -2313,9 +2464,51 @@ void MainWindow::sendNumber(const QString &name,QDoubleSpinBox *v){
     }else log(QStringLiteral("文档没有独立%1命令定义，未发送。PVMAX待随位置命令，PDEC/PJERK需扩展协议。").arg(name));
 }
 void MainWindow::sendSimple(const QByteArray &b,const QString &description){if(profile()!=tt::Profile::H743){log(QStringLiteral("文档协议未定义独立查询/流开关/模式指令，未发送ASCII。位置或速率需用相应运动命令。"));return;}send(b,description);}
+void MainWindow::ingestPlatformTelemetry(const tt::PlatformTelemetryFrame &f){
+    if(!m_platformCsv.isOpen())return;
+    const double hostSec=m_clock.nsecsElapsed()/1e9;
+    const QByteArray line=QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17\n")
+        .arg(hostSec,0,'f',6)
+        .arg(f.tick)
+        .arg(f.counter)
+        .arg((f.flags&1u)?1:0)
+        .arg(f.navStatus)
+        .arg(f.insSequence)
+        .arg(f.rollDeg,0,'f',6)
+        .arg(f.pitchDeg,0,'f',6)
+        .arg(f.gyroDps[0],0,'f',6)
+        .arg(f.gyroDps[1],0,'f',6)
+        .arg(f.gyroDps[2],0,'f',6)
+        .arg(f.encoderDeg[0],0,'f',6)
+        .arg(f.encoderDeg[1],0,'f',6)
+        .arg(f.daVolts[0],0,'f',4)
+        .arg(f.daVolts[1],0,'f',4)
+        .arg((f.flags&2u)?1:0)
+        .arg((f.flags&4u)?1:0)
+        .toLatin1();
+    if(m_platformCsv.write(line)!=line.size()){
+        log(QStringLiteral("100Hz 平台 CSV 写入失败，停止记录。"));
+        stopRecording();
+        return;
+    }
+    if((++m_platformCsvRows%50u)==0u)m_platformCsv.flush();
+}
 void MainWindow::recordToggle(){
-    if(m_csv.isOpen()){stopRecording();return;}
+    if(m_platformCsv.isOpen()||m_csv.isOpen()){stopRecording();return;}
     if(!m_serial.isOpen() && !m_demo){log(QStringLiteral("先连接串口或开启离线演示。"));return;}
+    if(profile()==tt::Profile::Document){
+        const QString path=chooseSavePath(this,QStringLiteral("保存 100Hz 平台数据（惯导姿态/三轴陀螺/编码器/DA）"),"platform_100hz_"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")+".csv","CSV (*.csv)");
+        if(path.isEmpty())return;
+        if(!m_serial.isOpen()&&!m_demo){log(QStringLiteral("串口已断开，未开始记录。"));return;}
+        m_platformCsv.setFileName(path);
+        if(!m_platformCsv.open(QIODevice::WriteOnly|QIODevice::Truncate)){log(m_platformCsv.errorString());return;}
+        const QByteArray header="host_rx_seconds,device_tick_ms,counter,ins_valid,nav_status,ins_seq,roll_deg,pitch_deg,gyro_x_dps,gyro_y_dps,gyro_z_dps,ch0_enc_deg,ch2_enc_deg,ch0_da_v,ch2_da_v,ch0_enabled,ch2_enabled\n";
+        if(m_platformCsv.write(header)!=header.size()){log(QStringLiteral("100Hz 平台 CSV 表头写入失败。"));stopRecording();return;}
+        m_platformCsvRows=0;
+        m_record->setText(QStringLiteral("停止 CSV 记录"));
+        log(QStringLiteral("100Hz 平台 CSV 记录开始：%1（惯导横滚/俯仰、三轴陀螺、编码器角、DA电压）。").arg(path));
+        return;
+    }
     const QString path=chooseSavePath(this,QStringLiteral("保存全部反馈；同时生成同名.rx.bin原始接收文件"),"turntable_"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")+".csv","CSV (*.csv)");
     if(path.isEmpty())return;
     if(!m_serial.isOpen()&&!m_demo){log(QStringLiteral("串口已断开，未开始记录。"));return;}
@@ -2335,7 +2528,7 @@ void MainWindow::recordToggle(){
     if(m_csv.write(header)!=header.size()){log(QStringLiteral("CSV表头写入失败。"));stopRecording();return;}
     m_record->setText(QStringLiteral("停止 CSV 记录"));log(QStringLiteral("记录开始：%1；%2数据，时间为主机接收时间。").arg(path,m_demo?QStringLiteral("离线模拟"):QStringLiteral("串口实收")));
 }
-void MainWindow::stopRecording(){if(m_csv.isOpen()){m_csv.flush();m_csv.close();}if(m_raw.isOpen()){m_raw.flush();m_raw.close();}if(m_debugCsv.isOpen()){m_debugCsv.flush();m_debugCsv.close();}if(m_displayCsv.isOpen()){m_displayCsv.flush();m_displayCsv.close();}if(m_record)m_record->setText(QStringLiteral("开始 CSV 记录"));}
+void MainWindow::stopRecording(){if(m_platformCsv.isOpen()){m_platformCsv.flush();m_platformCsv.close();}if(m_csv.isOpen()){m_csv.flush();m_csv.close();}if(m_raw.isOpen()){m_raw.flush();m_raw.close();}if(m_debugCsv.isOpen()){m_debugCsv.flush();m_debugCsv.close();}if(m_displayCsv.isOpen()){m_displayCsv.flush();m_displayCsv.close();}if(m_record)m_record->setText(QStringLiteral("开始 CSV 记录"));}
 void MainWindow::closeEvent(QCloseEvent *event){finishCaptureExport(QStringLiteral("窗口关闭，取消采样导出。"));stopRecording();m_txTimer.stop();m_demoTimer.stop();m_serial.close();event->accept();}
 void MainWindow::saveSmokeScreenshot(const QString &path){
     startDemo();QTimer::singleShot(5000,this,[this,path]{
@@ -3172,7 +3365,7 @@ void MainWindow::captureAction(int op){
     if(profile()!=tt::Profile::Document||s.lastActual<0||m_clock.nsecsElapsed()/1e9-s.lastActual>2){log(QStringLiteral("需要新鲜的D4回读才能操作采样。"));return;}
     if(op!=0&&(d.captureAxis!=m_selectedAxis||!d.captureState)){log(QStringLiteral("当前轴没有可操作的采样；请查看采样轴。"));return;}
     const int mode=op==0?m_captureMode->currentData().toInt():tt::CaptureManual;
-    if(mode==tt::CaptureCh0Hold&&m_selectedAxis!=0){log(QStringLiteral("请切到方位 CH0，再准备保持异常采样。"));return;}
+    if(mode==tt::CaptureCh0Hold&&m_selectedAxis!=0){log(QStringLiteral("请切到横滚 CH0，再准备保持异常采样。"));return;}
     send(tt::buildCaptureCommand(m_selectedAxis+1,op,d.captureId,0,mode),axisNames[m_selectedAxis]+QStringLiteral(" D5采样操作 %1").arg(op));
 }
 bool MainWindow::startCaptureExport(const QString &path){

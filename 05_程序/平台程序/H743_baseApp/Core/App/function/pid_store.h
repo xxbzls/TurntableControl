@@ -39,6 +39,8 @@ typedef struct {
     uint8_t cage_limit_deg; /* 稳台软限位回零角（°）：0=默认25°，有效范围 5~65°。 */
     uint16_t cage_recover_s; /* 稳台软限位自动恢复时间（s）：0=默认60s，有效范围 1~600s。 */
     uint8_t auto_start; /* 上电自动稳台统一开关：0=关闭（默认），1=开启（惯导/锁紧恢复后自动重投）。 */
+    uint16_t gyro_lpf_hz; /* C5 惯导陀螺二阶低通滤波器频率（Hz）：0=关闭，1~450=启用。 */
+    uint16_t gyro_notch_hz; /* C5 惯导陀螺二阶陷波器频率（Hz）：0=关闭，1~450=启用。 */
 } PIDStore_RollHoldTuning;
 typedef struct {
     PIDStore_Directions directions;

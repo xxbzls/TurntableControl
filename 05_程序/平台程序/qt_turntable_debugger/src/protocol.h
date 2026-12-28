@@ -203,6 +203,24 @@ struct DirProbeStatus {
     quint16 elapsedMs=0,requestId=0;
     double deltaDeg=0,peakV=0;
 };
+enum FilterType { FilterLowPass=1, FilterNotch=2 };
+struct FilterStatus {
+    quint8 axis=0; // 0=CH0, 2=CH2
+    quint8 result=0; // 0=OK, 1=INVALID_AXIS, 2=INVALID_RANGE
+    bool lpfEnabled=false;
+    bool notchEnabled=false;
+    quint32 lpfFreqHz=0;
+    quint32 notchFreqHz=0;
+    quint16 requestId=0;
+};
+struct PlatformTelemetryFrame {
+    quint32 tick=0;
+    double rollDeg=0,pitchDeg=0;
+    std::array<double,3> gyroDps{};
+    std::array<double,2> encoderDeg{}; // [0]=CH0, [1]=CH2
+    std::array<double,2> daVolts{}; // [0]=CH0, [1]=CH2
+    quint8 navStatus=0,insSequence=0,flags=0,counter=0;
+};
 struct CaptureSample {
     quint32 tick=0,rawPosition=0;
     quint16 sequence=0,flags=0;
@@ -218,7 +236,7 @@ struct CaptureChunk {
     QVector<CaptureSample> samples;
 };
 struct Packet {
-    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot, RollHold, DigitalStatus, InsAttitude, StabPid, DirProbe } kind = Text;
+    enum Kind { Feedback, Parameters, Text, Debug, Actual, Capture, Storage, Display, MechanicalZero, AngleLimit, Protection, AxisDirection, Overshoot, RollHold, DigitalStatus, InsAttitude, StabPid, DirProbe, GyroFilter, PlatformTelemetry } kind = Text;
     ActualParameters actual;
     PidStorageStatus storage;
     CaptureChunk capture;
@@ -235,6 +253,8 @@ struct Packet {
     DigitalIoStatus digitalStatus;
     StabPidStatus stabPid;
     DirProbeStatus dirProbe;
+    FilterStatus gyroFilter;
+    PlatformTelemetryFrame platformTelemetry;
     QByteArray raw;
     QString text;
     quint8 parameterId = 0;
@@ -285,6 +305,8 @@ QByteArray buildProtectionQuery(int axis,quint16 requestId);
 QByteArray buildDirectionConfig(int axis,DirectionKind kind,Direction direction);
 QByteArray buildDirectionQuery(int axis,quint16 requestId);
 QByteArray buildDirectionProbe(int axis,int action,quint16 requestId);
+QByteArray buildFilterConfig(int axis,bool enabled,FilterType type,quint32 freqHz);
+QByteArray buildFilterQuery(int axis,quint16 requestId=0);
 QByteArray buildRollHold(int action,int direction=0,int axis=2,int attitude=RollHoldRoll,
                          int rateTenths=0,int kpTenths=0);
 QByteArray buildRollHoldGainQuery(bool extendedRange=false);

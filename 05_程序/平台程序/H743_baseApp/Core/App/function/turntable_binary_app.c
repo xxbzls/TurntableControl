@@ -154,6 +154,10 @@ static float dir_probe_start_ins[3];
 static uint8_t dir_probe_start_ins_valid[3];
 static uint8_t ins_attitude_frame[TT_INS_ATTITUDE_STATS_STATUS_SIZE];
 static uint32_t last_ins_attitude_tick;
+static uint8_t platform_100hz_frame[TT_PLATFORM_100HZ_SIZE];
+static uint32_t last_platform_100hz_tick;
+static uint8_t platform_100hz_counter;
+#define PLATFORM_100HZ_PERIOD_MS 10u
 static uint8_t control_board_status_frame[TT_CONTROL_BOARD_STATUS_SIZE];
 static uint8_t telemetry_packet[TT_TELEMETRY_1K_SIZE+TT_CONTROL_BOARD_STATUS_SIZE];
 static uint8_t telemetry_counter;
@@ -220,6 +224,127 @@ static uint8_t hw_reset_high_ms;
 static uint8_t hw_reset_low_ms;
 static uint8_t hw_reset_latched;
 static uint8_t hw_reset_boot_seen_idle;
+
+/* 惯导陀螺输入端可配置二阶滤波器（C5 协议：01=二阶巴特沃斯低通，02=二阶陷波器，Fs=1000Hz）。
+ * 采用 Direct Form II Transposed 并带无扰初值装载，支持在线修改频率无阶跃冲击。 */
+#define GYRO_FILTER_FS_HZ       1000.0f
+#define GYRO_FILTER_LPF_Q       0.70710678f
+#define GYRO_FILTER_NOTCH_Q     5.0f
+#define GYRO_FILTER_TWO_PI      6.28318530718f
+typedef struct {
+    float b0,b1,b2,a1,a2;
+    float z1,z2;
+    uint16_t freq_hz;
+    uint8_t enabled,seeded;
+} GyroBiquad;
+typedef struct {
+    GyroBiquad lpf;
+    GyroBiquad notch;
+} GyroFilterBank;
+static GyroFilterBank gyro_filters[3];
+static TT_FilterReply filter_replies[COMMAND_QUEUE_SIZE];
+static uint8_t filter_reply_read,filter_reply_write;
+static uint8_t filter_reply_frame[TT_FILTER_REPLY_SIZE];
+
+static void gyro_biquad_compute(GyroBiquad *f,uint8_t type,uint16_t freq_hz)
+{
+    const float w0=GYRO_FILTER_TWO_PI*(float)freq_hz/GYRO_FILTER_FS_HZ;
+    const float c=cosf(w0),s=sinf(w0);
+    const float q=(type==TT_FILTER_NOTCH)?GYRO_FILTER_NOTCH_Q:GYRO_FILTER_LPF_Q;
+    const float alpha=s/(2.0f*q);
+    const float inv_a0=1.0f/(1.0f+alpha);
+    if(type==TT_FILTER_NOTCH){
+        f->b0=inv_a0;
+        f->b1=(-2.0f*c)*inv_a0;
+        f->b2=inv_a0;
+    }else{
+        const float one_minus_c=1.0f-c;
+        f->b0=(0.5f*one_minus_c)*inv_a0;
+        f->b1=one_minus_c*inv_a0;
+        f->b2=f->b0;
+    }
+    f->a1=(-2.0f*c)*inv_a0;
+    f->a2=(1.0f-alpha)*inv_a0;
+    f->freq_hz=freq_hz;
+    f->enabled=1u;
+    f->seeded=0u;
+    f->z1=0.0f;
+    f->z2=0.0f;
+}
+
+static uint8_t gyro_filter_configure(uint8_t axis,uint8_t type,uint8_t enabled,uint32_t freq_hz)
+{
+    if(axis!=0u&&axis!=2u)return TT_FILTER_INVALID_AXIS;
+    if(type!=TT_FILTER_LPF&&type!=TT_FILTER_NOTCH)return TT_FILTER_INVALID_RANGE;
+    GyroBiquad *const f=(type==TT_FILTER_NOTCH)?&gyro_filters[axis].notch:&gyro_filters[axis].lpf;
+    if(!enabled){
+        f->enabled=0u;
+        f->seeded=0u;
+        f->z1=0.0f;
+        f->z2=0.0f;
+        if(freq_hz<=TT_FILTER_ACTIVE_MAX_HZ)f->freq_hz=(uint16_t)freq_hz;
+        return TT_FILTER_OK;
+    }
+    if(freq_hz<1u||freq_hz>TT_FILTER_ACTIVE_MAX_HZ)return TT_FILTER_INVALID_RANGE;
+    gyro_biquad_compute(f,type,(uint16_t)freq_hz);
+    return TT_FILTER_OK;
+}
+
+static void gyro_filter_reset_state(uint8_t axis)
+{
+    if(axis>=3u)return;
+    gyro_filters[axis].lpf.seeded=0u;
+    gyro_filters[axis].lpf.z1=gyro_filters[axis].lpf.z2=0.0f;
+    gyro_filters[axis].notch.seeded=0u;
+    gyro_filters[axis].notch.z1=gyro_filters[axis].notch.z2=0.0f;
+}
+
+static float gyro_biquad_step(GyroBiquad *f,float x)
+{
+    if(!f->enabled)return x;
+    if(!f->seeded){
+        /* 无扰初始化：稳态直流增益为 1，直接置为平衡态，避免启用/切频瞬间阶跃跳变。 */
+        f->z1=(1.0f-f->b0)*x;
+        f->z2=(f->b2-f->a2)*x;
+        f->seeded=1u;
+        return x;
+    }
+    const float y=f->b0*x+f->z1;
+    f->z1=f->b1*x-f->a1*y+f->z2;
+    f->z2=f->b2*x-f->a2*y;
+    if(!isfinite(y)||!isfinite(f->z1)||!isfinite(f->z2)){
+        f->z1=0.0f;f->z2=0.0f;f->seeded=0u;
+        return x;
+    }
+    return y;
+}
+
+static float gyro_filter_apply(uint8_t axis,float x)
+{
+    if(axis>=3u)return x;
+    float y=gyro_biquad_step(&gyro_filters[axis].notch,x);
+    y=gyro_biquad_step(&gyro_filters[axis].lpf,y);
+    return y;
+}
+
+static void queue_filter_reply(uint8_t wire_axis,uint16_t request_id,uint8_t result)
+{
+    const uint8_t next=(uint8_t)((filter_reply_write+1u)%COMMAND_QUEUE_SIZE);
+    if(next==filter_reply_read)return;
+    TT_FilterReply *const r=&filter_replies[filter_reply_write];
+    memset(r,0,sizeof(*r));
+    r->axis=wire_axis;
+    r->result=result;
+    r->request_id=request_id;
+    if(wire_axis==1u||wire_axis==3u){
+        const GyroFilterBank *const bank=&gyro_filters[wire_axis-1u];
+        r->flags=(uint8_t)((bank->lpf.enabled?TT_FILTER_LPF_ENABLED:0u)|
+                           (bank->notch.enabled?TT_FILTER_NOTCH_ENABLED:0u));
+        r->lpf_freq_hz=bank->lpf.freq_hz;
+        r->notch_freq_hz=bank->notch.freq_hz;
+    }
+    filter_reply_write=next;
+}
 
 static int roll_axis_locked(uint8_t axis)
 {
@@ -690,6 +815,8 @@ static void storage_request(const TT_Event *e){
             .cage_limit_deg=roll_holds[a].cage_limit_deg,
             .cage_recover_s=roll_holds[a].cage_recover_s,
             .auto_start=roll_auto_start_enabled,
+            .gyro_lpf_hz=gyro_filters[a].lpf.enabled?gyro_filters[a].lpf.freq_hz:0u,
+            .gyro_notch_hz=gyro_filters[a].notch.enabled?gyro_filters[a].notch.freq_hz:0u,
         };
 #else
         storage_status(3u);storage_reply_pending=1;return;
@@ -958,6 +1085,10 @@ static void load_boot_axis_settings(uint8_t axis){
             roll_auto_start_enabled=1u;
         if(saved->stab_vel_kp>0.0f||saved->stab_vel_ki>0.0f)
             (void)VelCtrl_SetStabilizationPidAxis(axis,saved->stab_vel_kp,saved->stab_vel_ki,0.0f);
+        if(saved->gyro_lpf_hz>=1u&&saved->gyro_lpf_hz<=TT_FILTER_ACTIVE_MAX_HZ)
+            (void)gyro_filter_configure(axis,TT_FILTER_LPF,1u,saved->gyro_lpf_hz);
+        if(saved->gyro_notch_hz>=1u&&saved->gyro_notch_hz<=TT_FILTER_ACTIVE_MAX_HZ)
+            (void)gyro_filter_configure(axis,TT_FILTER_NOTCH,1u,saved->gyro_notch_hz);
         *applied|=STORAGE_SECTION_BIT(PID_STORE_SECTION_ROLL_HOLD);
     }
 #endif
@@ -1038,6 +1169,8 @@ void Binary_Init(void){
     hw_reset_low_ms=0u;
     hw_reset_latched=0u;
     hw_reset_boot_seen_idle=0u;
+    memset(gyro_filters,0,sizeof(gyro_filters));
+    filter_reply_read=filter_reply_write=0u;
     roll_last_lock_mask=0xffu;
     telemetry_1k_enabled=0u;
     telemetry_1k_applied_baud=0u;
@@ -1069,6 +1202,8 @@ void Binary_Init(void){
     memset(dir_probe_start_ins_valid,0,sizeof(dir_probe_start_ins_valid));
     roll_report_protocol=1u;
     last_ins_attitude_tick=0u;
+    last_platform_100hz_tick=0u;
+    platform_100hz_counter=0u;
     last_ins_status_tx_tick=0u;
     last_net_status_tx_tick=0u;
     for(a=0;a<3;++a){axis_state[a].motion_mode=9;axis_state[a].velocity_mode=1;axis_state[a].last_error=FPGA_IO_Ready()?0u:8u;}
@@ -1185,15 +1320,17 @@ static void stop_axis_on_fault(uint8_t axis,uint8_t error)
 
 static void stop_axis_on_lock(uint8_t axis)
 {
-    /* 机械锁紧属于外部联锁而非编码器硬件故障：立即停机归零，但不锁存 watchdog 报警，
-     * 避免解锁（DIN1/DIN5=1）后上位机“投入稳定闭环”按钮一直被反馈报警置灰卡死。 */
+    /* 机械锁紧属于外部联锁而非编码器硬件故障：立即停机归零，不锁存 watchdog 报警，
+     * 同时置位 roll_auto_suppressed[axis]，确保开锁后不会自动重新使能，必须按复位按钮（或人工操作）后才恢复。 */
     angle_limit[axis].recovery_armed=0u;
     cancel_queued_axis(axis,0);
     VelCtrl_SetTargetAxis(axis,0.0f);
     VelCtrl_EnableAxis(axis,0u);
     axis_state[axis].speed_stable_ms=0u;
+    roll_auto_suppressed[axis]=1u;
     reject_axis(axis,LOCK_INTERLOCK_FAULT);
     parameter_pending|=(uint8_t)(1u<<axis);
+    stab_pid_status_mask|=(uint8_t)(1u<<axis);
 }
 
 static int axis_enabled_or_pending(uint8_t axis)
@@ -2054,6 +2191,7 @@ static void roll_hold_exit(unsigned axis,uint8_t reason)
     hold->reason=reason;
     hold->command=0.0f;
     axis_state[axis].motion_mode=9u;
+    gyro_filter_reset_state((uint8_t)axis);
 #if VEL_CTRL_STABILIZATION_GYRO_FEEDBACK && TT_ROLL_HOLD_ATTITUDE_INTEGRAL
     hold->attitude_integral=0.0f;
     hold->attitude_quiet_ms=0u;
@@ -2180,7 +2318,8 @@ static float roll_gyro_damping(RollHold *hold, uint32_t now)
         return 0.0f;
     }
     if(!hold->gyro_valid||roll_input.sequence!=hold->gyro_seq){
-        hold->gyro_filtered+=ROLL_GYRO_FILTER_ALPHA*(rate-hold->gyro_filtered);
+        const float filtered_in=gyro_filter_apply((uint8_t)(hold-roll_holds),rate);
+        hold->gyro_filtered+=ROLL_GYRO_FILTER_ALPHA*(filtered_in-hold->gyro_filtered);
         hold->gyro_seq=roll_input.sequence;
         hold->gyro_valid=1u;
     }
@@ -2464,7 +2603,7 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
             if(reason==TT_ROLL_HOLD_LOCKED)stop_axis_on_lock(axis);
             else stop_axis_on_fault(axis,ROLL_HOLD_STOPPED_ON_FAULT);
         }else cancel_queued_axis(axis,0);
-        if(reason!=TT_ROLL_HOLD_INS_LOST&&reason!=TT_ROLL_HOLD_LOCKED)
+        if(reason!=TT_ROLL_HOLD_INS_LOST)
             roll_auto_suppressed[axis]=1u;
         roll_hold_exit(axis,reason);
         stab_pid_status_mask|=(uint8_t)(1u<<axis);
@@ -2665,10 +2804,11 @@ static void roll_hold_control(uint8_t axis,uint32_t now)
 #endif
     if(weight==0.0f){
         hold->rate_valid=0u;
+        gyro_filter_reset_state(axis);
     }else if(fresh_rate){
         const uint32_t span_ticks=hold->rate_valid?(roll_input.tick-hold->rate_tick):1u;
         rate_span=span_ticks==0u?1u:(span_ticks>20u?20u:(uint16_t)span_ticks);
-        const float attitude_rate=roll_input.attitude_rate_dps[hold->attitude];
+        const float attitude_rate=gyro_filter_apply(axis,roll_input.attitude_rate_dps[hold->attitude]);
         hold->rate_feedback=hold->rate_valid?hold->rate_feedback+
             ROLL_RATE_FEEDBACK_ALPHA*(attitude_rate-hold->rate_feedback):attitude_rate;
         hold->rate_tick=roll_input.tick;
@@ -2779,14 +2919,8 @@ static void handle_hw_reset_button(uint32_t now)
 {
     for(uint8_t a=0u;a<=2u;a=(uint8_t)(a+2u)){
         RollHold *const hold=&roll_holds[a];
-        const int caged=
-#if ROLL_HOLD_LIMIT_CAGE_SUPPORTED
-            (hold->state==TT_ROLL_HOLD_ACTIVE&&hold->cage_active);
-#else
-            0;
-#endif
-        if(roll_hold_owns_axis(a)&&!caged)continue;
-        if(caged)roll_hold_exit(a,TT_ROLL_HOLD_NONE);
+        /* 仅对已退出稳台的轴执行故障清除与重新投入；正在稳台中的轴严格保持原状态不动。 */
+        if(roll_hold_owns_axis(a))continue;
         cancel_queued_axis(a,0);
         if(dir_probe_reply[a].state==VEL_DIR_PROBE_RUNNING)VelCtrl_AbortDirectionProbeAxis(a);
         VelCtrl_SetTargetAxis(a,0.0f);
@@ -2986,6 +3120,18 @@ void Binary_BeforeControlAxes(void){
         }
         return;
     }
+    if(e.kind==0xc5){
+        const uint8_t result=(e.axis==1u||e.axis==3u)?
+            gyro_filter_configure((uint8_t)(e.axis-1u),e.selector,e.enabled,e.filter_freq_hz):
+            TT_FILTER_INVALID_AXIS;
+        queue_filter_reply(e.axis,0u,result);
+        return;
+    }
+    if(e.kind==0xe7){
+        const uint8_t result=(e.axis==1u||e.axis==3u)?TT_FILTER_OK:TT_FILTER_INVALID_AXIS;
+        queue_filter_reply(e.axis,e.filter_request_id,result);
+        return;
+    }
     if(e.kind==0xc8||e.kind==0xc9||e.kind==0xdd){
         TT_DirectionReply *const reply=reserve_direction_reply(&e);
         if(reply!=NULL){
@@ -3171,24 +3317,29 @@ static uint32_t encode_single_turn_1e7(uint32_t position,uint8_t enc_bits)
     return (uint32_t)scaled;
 }
 
-static uint16_t build_telemetry_1k(uint32_t now,const VelCtrl_Status_t vc[3])
+static void fill_telemetry_snapshot(uint32_t now,const VelCtrl_Status_t vc[3],uint8_t counter,TT_Telemetry1k *t)
 {
     const uint8_t ins_valid=(uint8_t)(roll_input.have_frame&&now-roll_input.tick<ROLL_TIMEOUT_MS);
+    t->tick=now;
+    for(unsigned i=0u;i<3u;++i)t->gyro_dps[i]=roll_input.have_frame?roll_input.gyro_dps[i]:0.0f;
+    t->roll_deg=roll_input.have_frame?roll_input.angle[TT_ROLL_HOLD_ROLL]:0.0f;
+    t->pitch_deg=roll_input.have_frame?roll_input.angle[TT_ROLL_HOLD_PITCH]:0.0f;
+    t->encoder_1e7[0]=encode_single_turn_1e7(FPGA_IO_ENC_Position(0u),bits[0]);
+    t->encoder_1e7[1]=encode_single_turn_1e7(FPGA_IO_ENC_Position(2u),bits[2]);
+    t->da_v[0]=FPGA_IO_DAC_Voltage(0u,vc[0].out_v);
+    t->da_v[1]=FPGA_IO_DAC_Voltage(2u,vc[2].out_v);
+    t->counter=counter;
+    t->nav_status=roll_input.status;
+    t->ins_sequence=roll_input.sequence;
+    t->flags=(uint8_t)((ins_valid?TT_TELEMETRY_INS_VALID:0u)|
+                       (vc[0].enabled?TT_TELEMETRY_CH0_ENABLED:0u)|
+                       (vc[2].enabled?TT_TELEMETRY_CH2_ENABLED:0u));
+}
+
+static uint16_t build_telemetry_1k(uint32_t now,const VelCtrl_Status_t vc[3])
+{
     TT_Telemetry1k t;
-    t.tick=now;
-    for(unsigned i=0u;i<3u;++i)t.gyro_dps[i]=roll_input.have_frame?roll_input.gyro_dps[i]:0.0f;
-    t.roll_deg=roll_input.have_frame?roll_input.angle[TT_ROLL_HOLD_ROLL]:0.0f;
-    t.pitch_deg=roll_input.have_frame?roll_input.angle[TT_ROLL_HOLD_PITCH]:0.0f;
-    t.encoder_1e7[0]=encode_single_turn_1e7(FPGA_IO_ENC_Position(0u),bits[0]);
-    t.encoder_1e7[1]=encode_single_turn_1e7(FPGA_IO_ENC_Position(2u),bits[2]);
-    t.da_v[0]=FPGA_IO_DAC_Voltage(0u,vc[0].out_v);
-    t.da_v[1]=FPGA_IO_DAC_Voltage(2u,vc[2].out_v);
-    t.counter=telemetry_counter;
-    t.nav_status=roll_input.status;
-    t.ins_sequence=roll_input.sequence;
-    t.flags=(uint8_t)((ins_valid?TT_TELEMETRY_INS_VALID:0u)|
-                      (vc[0].enabled?TT_TELEMETRY_CH0_ENABLED:0u)|
-                      (vc[2].enabled?TT_TELEMETRY_CH2_ENABLED:0u));
+    fill_telemetry_snapshot(now,vc,telemetry_counter,&t);
     TT_EncodeTelemetry1k(telemetry_packet,&t);
     return TT_TELEMETRY_1K_SIZE;
 }
@@ -3460,6 +3611,13 @@ static void after_control(int legacy_debug){
     }
     if(!legacy_debug){
         send_overshoot_report(now);
+        if(filter_reply_read!=filter_reply_write&&!Uart_tx_busy(UART_DEBUG_PORT)){
+            TT_EncodeFilterReply(filter_reply_frame,&filter_replies[filter_reply_read]);
+            if(Uart_try_send(UART_DEBUG_PORT,filter_reply_frame,TT_FILTER_REPLY_SIZE)){
+                filter_reply_read=(uint8_t)((filter_reply_read+1u)%COMMAND_QUEUE_SIZE);
+                return;
+            }
+        }
         if(dir_probe_status_mask&&!Uart_tx_busy(UART_DEBUG_PORT)){
             const unsigned axis=(dir_probe_status_mask&1u)?0u:2u;
             TT_EncodeDirProbeStatus(dir_probe_status_frame,&dir_probe_reply[axis]);
@@ -3483,6 +3641,18 @@ static void after_control(int legacy_debug){
             TT_EncodeStabPidStatus(stab_pid_status_frame,&s);
             if(Uart_try_send(UART_DEBUG_PORT,stab_pid_status_frame,TT_STAB_PID_STATUS_SIZE)){
                 stab_pid_status_mask&=(uint8_t)~(1u<<axis);
+                return;
+            }
+        }
+        if(roll_report_protocol>=7u&&now-last_platform_100hz_tick>=PLATFORM_100HZ_PERIOD_MS&&
+           !Uart_tx_busy(UART_DEBUG_PORT)){
+            TT_Telemetry1k t;
+            fill_telemetry_snapshot(now,vc,platform_100hz_counter,&t);
+            TT_EncodePlatform100Hz(platform_100hz_frame,&t);
+            if(Uart_try_send(UART_DEBUG_PORT,platform_100hz_frame,TT_PLATFORM_100HZ_SIZE)){
+                ++platform_100hz_counter;
+                last_platform_100hz_tick+=PLATFORM_100HZ_PERIOD_MS;
+                if(now-last_platform_100hz_tick>100u)last_platform_100hz_tick=now;
                 return;
             }
         }

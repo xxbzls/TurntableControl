@@ -342,6 +342,7 @@ private slots:
     void displayAverageIsWrapSafeAndOutputOnly();
     void controlBoardStatusStreamsAt100HzAnd1HzWithZeroWrapAndLimits();
     void hardwareResetButtonDebouncesAndRecoversStabilization();
+    void c5GyroFilterConfiguresAndPersistsInFlash();
     void init(){PIDFlashMock_Reset();rx.clear();tx.clear();insStatusTx.clear();netStatusTx.clear();velocity={};position={};velocity0={};position0={};std::memset(velocityPid,0,sizeof(velocityPid));std::memset(positionPid,0,sizeof(positionPid));std::memset(encoders,0,sizeof(encoders));for(auto &e:encoders){e.online=1;e.status=0xb;}tick=0;commandedAcceleration=commandedAcceleration0=0;fpgaReady=true;fpgaFault=uartBusy=false;uartStartFailures=0;digitalSnapshot={};enablePending.fill(false);deferEnable.fill(false);fpgaZeroCalls.fill(0);velocityRebaseCalls.fill(0);positionRebaseCalls.fill(0);stopFaultCalls.fill(0);daDirection=defaultDaDirection;measurementDirection=defaultMeasurementDirection;directionSafeDac.fill(0);directionDacWrites.fill(0);Binary_Init();}
     void pidStorageOnlineSaveAndBootLoad();
     void directionFlashSaveAndBootLoad();
@@ -3316,19 +3317,20 @@ void FirmwareTests::hardwareResetButtonDebouncesAndRecoversStabilization(){
     // 1) Stuck-high DIN3 from boot (disconnected switch) must NOT trigger reset.
     digitalSnapshot={resetMask,0u,0u,1u};
     for(int n=0;n<120;++n)attitudeTick(0.5f,0.0f,3u);
-    // Start CH0 stabilization manually to record its direction in RAM.
+    // Enable auto-start and start CH0 stabilization to verify unlock alone does NOT auto-re-engage.
+    overshootTick(tt::buildStabilizationCageLimit(1,0.0,0.0,nullptr,2));
     attitudeTick(0.5f,0.0f,3u,tt::buildRollHold(TT_ROLL_HOLD_START,1,0));
     QVERIFY(velocity0.enabled);
 
-    // 2) Lock CH0 (DIN1=0) -> stabilization exits cleanly, no watchdog latched.
+    // 2) Lock CH0 (DIN1=0) -> stabilization exits cleanly, no watchdog latched, auto-reengage suppressed.
     digitalSnapshot={uint8_t(1u<<5),0u,0u,1u};
     attitudeTick(0.5f,0.0f,3u);
     QCOMPARE(velocity0.enabled,quint8(0));
     QCOMPARE(velocity0.watchdog,quint8(0));
 
-    // 3) Unlock CH0 and hold idle DIN3=0 for 50 ms so boot_seen_idle latches.
+    // 3) Unlock CH0 and hold idle DIN3=0 for 300 ms (past boot delay/retry): MUST stay disabled until Reset!
     digitalSnapshot={idleMask,0u,0u,1u};
-    for(int n=0;n<50;++n)attitudeTick(0.5f,0.0f,3u);
+    for(int n=0;n<300;++n)attitudeTick(0.5f,0.0f,3u);
     QCOMPARE(velocity0.enabled,quint8(0));
 
     // 4) Short 40 ms glitch on DIN3=1 must NOT trigger reset.
@@ -3349,6 +3351,90 @@ void FirmwareTests::hardwareResetButtonDebouncesAndRecoversStabilization(){
     QCOMPARE(velocity0.enabled,quint8(0));
     for(int n=0;n<60;++n)attitudeTick(0.5f,0.0f,3u);
     QCOMPARE(velocity0.enabled,quint8(0));
+}
+
+void FirmwareTests::c5GyroFilterConfiguresAndPersistsInFlash(){
+    const auto takeFilterReply=[this](tt::FilterStatus *out){
+        for(int i=0;i<16;++i)Binary_AfterControlAxes();
+        tt::Parser parser;
+        bool found=false;
+        for(const auto &pkt:parser.feed(tx)){
+            if(pkt.kind==tt::Packet::GyroFilter){*out=pkt.gyroFilter;found=true;}
+        }
+        tx.clear();
+        return found;
+    };
+
+    // 1) Configure CH0 LPF = 80 Hz and Notch = 50 Hz via exact 20-byte C5 frames.
+    const QByteArray c5Lpf=tt::buildFilterConfig(1,true,tt::FilterLowPass,80u);
+    QCOMPARE(c5Lpf.size(),20);
+    QCOMPARE(quint8(c5Lpf[2]),quint8(0xc5));
+    QCOMPARE(quint8(c5Lpf[6]),quint8(1));
+    QCOMPARE(quint8(c5Lpf[7]),quint8(1));
+    QCOMPARE(quint8(c5Lpf[8]),quint8(1));
+    overshootTick(c5Lpf);
+    tt::FilterStatus rep{};
+    QVERIFY(takeFilterReply(&rep));
+    QCOMPARE(rep.axis,quint8(0));
+    QCOMPARE(rep.result,quint8(0));
+    QVERIFY(rep.lpfEnabled);
+    QVERIFY(!rep.notchEnabled);
+    QCOMPARE(rep.lpfFreqHz,80u);
+
+    overshootTick(tt::buildFilterConfig(1,true,tt::FilterNotch,50u));
+    QVERIFY(takeFilterReply(&rep));
+    QCOMPARE(rep.result,quint8(0));
+    QVERIFY(rep.lpfEnabled);
+    QVERIFY(rep.notchEnabled);
+    QCOMPARE(rep.lpfFreqHz,80u);
+    QCOMPARE(rep.notchFreqHz,50u);
+
+    // 2) Out-of-range frequency (>450 Hz when enabled) is rejected cleanly without changing active config.
+    overshootTick(tt::buildFilterConfig(1,true,tt::FilterLowPass,500u));
+    QVERIFY(takeFilterReply(&rep));
+    QCOMPARE(rep.result,quint8(TT_FILTER_INVALID_RANGE));
+    QCOMPARE(rep.lpfFreqHz,80u);
+
+    // 3) Verify Flash bit-packing round-trip for gyro_lpf_hz / gyro_notch_hz in PID_STORE_SECTION_ROLL_HOLD.
+    {
+        const float pid[6]={0.2f,15.f,0.f,5.f,0.f,15.f};
+        PIDStore_AxisSettings s{};
+        s.roll_hold_tuning.rate_limit_tenths=600u;
+        s.roll_hold_tuning.kp_tenths=300u;
+        s.roll_hold_tuning.near_boost_tenths=300u;
+        s.roll_hold_tuning.accel_tenths=1800u;
+        s.roll_hold_tuning.brake_tenths=1800u;
+        s.roll_hold_tuning.brake_slew_tenths=1800u;
+        s.roll_hold_tuning.preview_ms=10u;
+        s.roll_hold_tuning.engage_speed_tenths=50u;
+        s.roll_hold_tuning.saved_direction=2u;
+        s.roll_hold_tuning.cage_recover_s=60u;
+        s.roll_hold_tuning.auto_start=1u;
+        s.roll_hold_tuning.gyro_lpf_hz=80u;
+        s.roll_hold_tuning.gyro_notch_hz=50u;
+        QCOMPARE(PIDStore_SaveSection(0u,PID_STORE_SECTION_ROLL_HOLD,pid,&s),int(PID_STORE_OK));
+        PIDStore_Init();
+        PIDStore_AxisSettings loaded{};
+        QVERIFY(PIDStore_GetAxisSettings(0u,&loaded));
+        QCOMPARE(loaded.roll_hold_tuning.gyro_lpf_hz,uint16_t(80u));
+        QCOMPARE(loaded.roll_hold_tuning.gyro_notch_hz,uint16_t(50u));
+        QCOMPARE(loaded.roll_hold_tuning.rate_limit_tenths,uint16_t(600u));
+        QCOMPARE(loaded.roll_hold_tuning.kp_tenths,uint16_t(300u));
+        QCOMPARE(loaded.roll_hold_tuning.auto_start,uint8_t(1u));
+        QCOMPARE(loaded.roll_hold_tuning.cage_recover_s,uint16_t(60u));
+    }
+
+    // 4) E7 query & disable LPF via C5 enabled=0.
+    overshootTick(tt::buildFilterQuery(1,0x42u));
+    QVERIFY(takeFilterReply(&rep));
+    QCOMPARE(rep.requestId,quint16(0x42u));
+    QVERIFY(rep.lpfEnabled);
+    QVERIFY(rep.notchEnabled);
+    overshootTick(tt::buildFilterConfig(1,false,tt::FilterLowPass,0u));
+    QVERIFY(takeFilterReply(&rep));
+    QCOMPARE(rep.result,quint8(0));
+    QVERIFY(!rep.lpfEnabled);
+    QVERIFY(rep.notchEnabled);
 }
 
 QTEST_GUILESS_MAIN(FirmwareTests)

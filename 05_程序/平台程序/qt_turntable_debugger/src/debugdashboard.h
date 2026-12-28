@@ -19,6 +19,7 @@ public:
     explicit DebugDashboard(QWidget *parent=nullptr);
     void reset();
     void setAxis(int axis);
+    void setAxisLabels(const QString &ch0Name,const QString &ch2Name);
     void setTask(int task);
     void ingestTelemetry(const tt::Telemetry &data,double hostTime);
     void ingestDisplay(const tt::DisplayData &data,double hostTime);
@@ -89,6 +90,8 @@ private:
     QLabel *m_axisTitle,*m_liveStatus,*m_parameterStatus,*m_parameterNote,*m_statisticsNote,*m_positionDropouts;
     std::array<QLabel *,4> m_values;
     QWidget *m_motionCards,*m_attitudeReadouts,*m_platformAxisReadouts,*m_statisticsPanel;
+    std::array<QString,2> m_axisNames{{QStringLiteral("横滚轴 CH0"),QStringLiteral("俯仰轴 CH2")}};
+    std::array<QLabel *,2> m_platformAxisLabels{};
     std::array<std::array<QLabel *,2>,2> m_platformAxisValues;
     QLabel *m_insValues,*m_insLinkStats;
     QFrame *m_overshootCard;

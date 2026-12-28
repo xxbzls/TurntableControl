@@ -94,6 +94,8 @@ static int valid_roll_hold_tuning(const PIDStore_RollHoldTuning *tuning){
            (tuning->cage_limit_deg==0u||(tuning->cage_limit_deg>=5u&&tuning->cage_limit_deg<=65u))&&
            tuning->cage_recover_s<=600u&&
            tuning->auto_start<=1u&&
+           tuning->gyro_lpf_hz<=TT_FILTER_ACTIVE_MAX_HZ&&
+           tuning->gyro_notch_hz<=TT_FILTER_ACTIVE_MAX_HZ&&
            (tuning->engage_speed_tenths<=TT_ROLL_HOLD_ENGAGE_SPEED_MAX_TENTHS||
             tuning->engage_speed_tenths==PID_STORE_ENGAGE_SPEED_DEFAULT)&&
            isfinite(tuning->stab_vel_kp)&&tuning->stab_vel_kp>=0.0f&&tuning->stab_vel_kp<=10000.0f&&
@@ -259,12 +261,22 @@ static int encode_payload(uint8_t section,const float pid[6],
     case PID_STORE_SECTION_ROLL_HOLD: {
         const PIDStore_RollHoldTuning *const tuning=&settings->roll_hold_tuning;
         if(!valid_roll_hold_tuning(tuning))return 0;
+        const uint32_t lpf_hz=(uint32_t)(tuning->gyro_lpf_hz&0x1ffu);
+        const uint32_t notch_hz=(uint32_t)(tuning->gyro_notch_hz&0x1ffu);
         payload[0]=tuning->rate_limit_tenths|
+            (((notch_hz>>3)&0x0fu)<<11)|
             ((uint32_t)(tuning->auto_start&1u)<<15)|
             ((uint32_t)tuning->kp_tenths<<16)|
+            (((notch_hz>>7)&0x03u)<<26)|
             (((uint32_t)(tuning->cage_recover_s>>6)&0x0fu)<<28);
-        payload[1]=tuning->near_boost_tenths|((uint32_t)tuning->accel_tenths<<16);
-        payload[2]=tuning->brake_tenths|((uint32_t)tuning->brake_slew_tenths<<16);
+        payload[1]=tuning->near_boost_tenths|
+            ((lpf_hz&0x07u)<<13)|
+            ((uint32_t)tuning->accel_tenths<<16)|
+            (((lpf_hz>>3)&0x07u)<<29);
+        payload[2]=tuning->brake_tenths|
+            (((lpf_hz>>6)&0x07u)<<13)|
+            ((uint32_t)tuning->brake_slew_tenths<<16)|
+            ((notch_hz&0x07u)<<29);
         const uint32_t cage_encoded=tuning->cage_limit_deg==0u?0u:(uint32_t)(tuning->cage_limit_deg-4u);
         payload[3]=(uint32_t)tuning->preview_ms|
             ((uint32_t)(tuning->saved_direction&3u)<<8)|
@@ -347,17 +359,23 @@ static int load_section(PIDStore_Config *config,unsigned index,uint8_t section,c
         float skp=0.0f,ski=0.0f;
         memcpy(&skp,&payload[4],sizeof(skp));
         memcpy(&ski,&payload[5],sizeof(ski));
+        const uint16_t lpf_hz=(uint16_t)(((payload[1]>>13)&0x07u)|
+            (((payload[1]>>29)&0x07u)<<3)|(((payload[2]>>13)&0x07u)<<6));
+        const uint16_t notch_hz=(uint16_t)(((payload[2]>>29)&0x07u)|
+            (((payload[0]>>11)&0x0fu)<<3)|(((payload[0]>>26)&0x03u)<<7));
         settings.roll_hold_tuning=(PIDStore_RollHoldTuning){
-            .rate_limit_tenths=(uint16_t)(payload[0]&0x7fffu),.kp_tenths=(uint16_t)((payload[0]>>16)&0x0fffu),
-            .near_boost_tenths=(uint16_t)payload[1],.accel_tenths=(uint16_t)(payload[1]>>16),
-            .brake_tenths=(uint16_t)payload[2],.brake_slew_tenths=(uint16_t)(payload[2]>>16),
+            .rate_limit_tenths=(uint16_t)(payload[0]&0x7ffu),.kp_tenths=(uint16_t)((payload[0]>>16)&0x3ffu),
+            .near_boost_tenths=(uint16_t)(payload[1]&0x1fffu),.accel_tenths=(uint16_t)((payload[1]>>16)&0x1fffu),
+            .brake_tenths=(uint16_t)(payload[2]&0x1fffu),.brake_slew_tenths=(uint16_t)((payload[2]>>16)&0x1fffu),
             .preview_ms=(uint8_t)payload[3],
             .engage_speed_tenths=engage_encoded==0u?PID_STORE_ENGAGE_SPEED_DEFAULT:(uint16_t)(engage_encoded-1u),
             .stab_vel_kp=skp,.stab_vel_ki=ski,
             .saved_direction=(uint8_t)((payload[3]>>8)&3u),
             .cage_limit_deg=cage_encoded==0u?0u:(uint8_t)(cage_encoded+4u),
             .cage_recover_s=recover_s,
-            .auto_start=(uint8_t)((payload[0]>>15)&1u)
+            .auto_start=(uint8_t)((payload[0]>>15)&1u),
+            .gyro_lpf_hz=lpf_hz,
+            .gyro_notch_hz=notch_hz
         };
         break;
     }

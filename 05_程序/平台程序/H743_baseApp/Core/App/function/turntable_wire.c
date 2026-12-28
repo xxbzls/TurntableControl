@@ -43,6 +43,7 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
         if(id==0xc7)length=TT_ZERO_REQUEST_SIZE;
         if(id==0xc3)length=TT_LIMIT_C3_SIZE;
         if(id==0xc4)length=TT_PROTECTION_C4_SIZE;
+        if(id==0xc5)length=TT_FILTER_C5_SIZE;
         if(id==0xd9)length=TT_LIMIT_REQUEST_SIZE;
         if(id==0xdb)length=TT_PROTECTION_QUERY_SIZE;
         if(id==0xc8||id==0xc9)length=TT_DIRECTION_CONFIG_SIZE;
@@ -56,11 +57,12 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
         }
         if(id==0xe2)length=TT_DIGITAL_QUERY_SIZE;
         if(id==0xe6)length=TT_DIR_PROBE_REQUEST_SIZE;
+        if(id==0xe7)length=TT_FILTER_QUERY_SIZE;
         if(!length){drop(p);continue;}
         if(p->size<length)return 0;
         if(id==0xc1){uint8_t x=0;for(i=2;i<=16;++i)x^=p->data[i];
             if(p->data[3]!=1||p->data[4]!=20||p->data[5]!=0||x!=p->data[17]||p->data[18]!=0xaa||p->data[19]!=0xbb){++p->bad_checksum;drop(p);continue;}
-        }else if(id==0xc3||id==0xc4||id==0xc7){
+        }else if(id==0xc3||id==0xc4||id==0xc5||id==0xc7){
             if(sum(p->data,2u,15u)!=p->data[15]){++p->bad_checksum;drop(p);continue;}
         }else if(id==0xc8||id==0xc9){
             if(sum(p->data,2u,11u)!=p->data[11]){++p->bad_checksum;drop(p);continue;}
@@ -95,6 +97,20 @@ int TT_Feed(TT_Parser *p,uint8_t byte,TT_Event *e){
                 }
                 e->axis=p->data[6];e->enabled=p->data[7];e->selector=p->data[8];
                 e->protection_threshold=read_le32(p->data+9);
+            }
+            else if(id==0xc5){
+                if(p->data[7]>1u||(p->data[8]!=TT_FILTER_LPF&&p->data[8]!=TT_FILTER_NOTCH)||
+                   p->data[13]||p->data[14]||p->data[16]||p->data[17]||p->data[18]||p->data[19]){
+                    drop(p);continue;
+                }
+                e->axis=p->data[6];e->enabled=p->data[7];e->selector=p->data[8];
+                e->filter_freq_hz=read_le32(p->data+9);
+                if(e->filter_freq_hz>TT_FILTER_WIRE_MAX_HZ){drop(p);continue;}
+            }
+            else if(id==0xe7){
+                e->axis=p->data[6];
+                e->filter_request_id=(uint16_t)(p->data[7]|((uint16_t)p->data[8]<<8));
+                if(p->data[9]||p->data[10]){drop(p);continue;}
             }
             else if(id==0xd9){
                 e->axis=p->data[6];e->selector=p->data[7];
@@ -415,6 +431,20 @@ void TT_EncodeTelemetry1k(uint8_t out[TT_TELEMETRY_1K_SIZE],const TT_Telemetry1k
     out[48]=sum(out,2u,48u);
 }
 
+void TT_EncodePlatform100Hz(uint8_t out[TT_PLATFORM_100HZ_SIZE],const TT_Telemetry1k *t)
+{
+    memset(out,0,TT_PLATFORM_100HZ_SIZE);
+    out[0]=out[1]=0xa5u;out[2]=0xe9u;out[3]=1u;
+    put_le16(out+4,TT_PLATFORM_100HZ_SIZE);
+    put_le32(out+6,t->tick);
+    put_float(out+10,t->roll_deg);put_float(out+14,t->pitch_deg);
+    put_float(out+18,t->gyro_dps[0]);put_float(out+22,t->gyro_dps[1]);put_float(out+26,t->gyro_dps[2]);
+    put_le32(out+30,t->encoder_1e7[0]);put_le32(out+34,t->encoder_1e7[1]);
+    put_float(out+38,t->da_v[0]);put_float(out+42,t->da_v[1]);
+    out[46]=t->nav_status;out[47]=t->ins_sequence;out[48]=t->flags;out[49]=t->counter;
+    out[51]=sum(out,2u,51u);
+}
+
 void TT_EncodeStabPidStatus(uint8_t out[TT_STAB_PID_STATUS_SIZE],const TT_StabPidStatus *s)
 {
     memset(out,0,TT_STAB_PID_STATUS_SIZE);
@@ -438,6 +468,18 @@ void TT_EncodeDirProbeStatus(uint8_t out[TT_DIR_PROBE_STATUS_SIZE],const TT_DirP
     out[18]=s->da_dir;out[19]=s->meas_dir;
     put_le16(out+20,s->request_id);
     out[22]=s->ins_dir;
+    out[23]=sum(out,2u,23u);
+}
+
+void TT_EncodeFilterReply(uint8_t out[TT_FILTER_REPLY_SIZE],const TT_FilterReply *reply)
+{
+    memset(out,0,TT_FILTER_REPLY_SIZE);
+    out[0]=out[1]=0xa5u;out[2]=0xe8u;out[3]=1u;
+    put_le16(out+4,TT_FILTER_REPLY_SIZE);
+    out[6]=reply->axis;out[7]=reply->result;out[8]=reply->flags;
+    put_le32(out+10,reply->lpf_freq_hz);
+    put_le32(out+14,reply->notch_freq_hz);
+    put_le16(out+18,reply->request_id);
     out[23]=sum(out,2u,23u);
 }
 
